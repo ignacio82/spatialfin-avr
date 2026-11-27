@@ -1,3 +1,4 @@
+use crate::sendspin_ws::SendspinWsEndpointConfig;
 use avr_protocol::auth::PairedClientRecord;
 use avr_protocol::{LcrScreenPlane, RoomProfileResponse, RoomSpeakerConfig};
 use base64::Engine;
@@ -31,6 +32,8 @@ pub struct PersistedSendspinKeys {
     pub server_noise_priv_b64: String,
     pub server_noise_pub_b64: String,
     pub endpoints: Vec<SendspinEndpointKey>,
+    #[serde(default)]
+    pub ws_endpoints: Vec<SendspinWsEndpointConfig>,
 }
 
 pub struct AvrStorage {
@@ -110,6 +113,7 @@ impl AvrStorage {
             server_noise_priv_b64: b64.encode(kp.private),
             server_noise_pub_b64: b64.encode(kp.public),
             endpoints: Vec::new(),
+            ws_endpoints: Vec::new(),
         };
         self.save_sendspin_keys(&keys)?;
         Ok(keys)
@@ -158,6 +162,64 @@ impl AvrStorage {
             client_noise_pub_b64: client_pub_b64,
             psk_b64,
         })
+    }
+
+    /// Registers or updates a standard Sendspin 1.0 WebSocket speaker endpoint in both
+    /// `sendspin_keys.json` (`ws_endpoints`) and `avr_state.json` (`room_profile.speakers`).
+    pub fn upsert_ws_endpoint(
+        &self,
+        default_room_name: &str,
+        ep: SendspinWsEndpointConfig,
+    ) -> std::io::Result<(PersistedAvrState, PersistedSendspinKeys)> {
+        let mut keys = self.load_or_init_sendspin_keys()?;
+        keys.ws_endpoints.retain(|e| e.client_id != ep.client_id);
+        keys.ws_endpoints.push(ep.clone());
+        self.save_sendspin_keys(&keys)?;
+
+        let mut state = self.load_or_init_state(default_room_name)?;
+        let provisioned: std::collections::HashSet<&str> = keys
+            .endpoints
+            .iter()
+            .map(|e| e.client_id.as_str())
+            .chain(keys.ws_endpoints.iter().map(|e| e.client_id.as_str()))
+            .collect();
+
+        state
+            .room_profile
+            .speakers
+            .retain(|sp| provisioned.contains(sp.client_id.as_str()) && sp.client_id != ep.client_id);
+
+        for (idx, role) in ep.roles.iter().enumerate() {
+            let mut sp = default_speaker(
+                role,
+                &ep.client_id,
+                idx as u32,
+                "wifi_sendspin_ws",
+                [0.0, 0.0, -2.5],
+            );
+            sp.fixed_hw_delay_us = ep.fixed_hw_delay_us;
+            state.room_profile.speakers.push(sp);
+        }
+
+        let spk_count = state.room_profile.speakers.len();
+        let has_lfe = state
+            .room_profile
+            .speakers
+            .iter()
+            .any(|s| s.role.to_ascii_uppercase().starts_with("LFE"));
+        if !has_lfe {
+            state.room_profile.layout = match spk_count {
+                1 => "1.0".to_string(),
+                2 => "2.0".to_string(),
+                _ => state.room_profile.layout.clone(),
+            };
+        }
+        if state.room_profile.layout == "1.0" {
+            state.room_profile.lcr_screen_plane = None;
+        }
+        state.room_profile.room_profile_version += 1;
+        self.save_state(&state)?;
+        Ok((state, keys))
     }
 }
 

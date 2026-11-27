@@ -49,3 +49,21 @@ fn sink_clock_filter_tracks_linear_drift() {
     let expected = 20_000_000 + 500_000 + (25.0 * 20.0) as i64;
     assert!((mapped - expected).abs() < 200, "mapped={} expected={}", mapped, expected);
 }
+
+#[test]
+fn sink_jitter_buffer_holds_until_play_at_avr_us_and_releases_on_time() {
+    let mut jb = SinkJitterBuffer::new(2, 600);
+    let clock = SinkClockFilter::default(); // 0 offset
+    let samples = vec![0.5_f32; 480 * 2]; // 10 ms stereo
+    jb.push_timed_interleaved(1_000_000, &samples);
+
+    // 50 ms early -> held as silence, buffer intact
+    let early = jb.pop_frames_at(480, 950_000, &clock);
+    assert!(early.iter().all(|&s| s == 0.0));
+    assert_eq!(jb.buffered_frames(), 480);
+
+    // At T_play (1_000_000) -> releases real samples
+    let on_time = jb.pop_frames_at(480, 1_000_000, &clock);
+    assert!(on_time.iter().all(|&s| (s - 0.5).abs() < 1e-5));
+    assert_eq!(jb.buffered_frames(), 0);
+}

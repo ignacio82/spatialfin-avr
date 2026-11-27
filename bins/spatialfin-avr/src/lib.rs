@@ -6,6 +6,7 @@ pub mod ingest;
 pub mod ma_bridge;
 pub mod runtime;
 pub mod sendspin;
+pub mod sendspin_ws;
 pub mod spatial;
 pub mod storage;
 pub mod truehd_vbap;

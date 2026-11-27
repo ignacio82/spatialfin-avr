@@ -108,10 +108,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let io = pcm.io_i32()?;
 
     loop {
-        let block = jitter
-            .lock()
-            .map(|mut j| j.pop_frames(480))
-            .unwrap_or_else(|_| vec![0.0; 480 * args.channels]);
+        let block = {
+            let clk = clock.lock().map(|c| c.clone()).unwrap_or_default();
+            jitter
+                .lock()
+                .map(|mut j| j.pop_frames_at(480, avr_protocol::clock_boottime_us(), &clk))
+                .unwrap_or_else(|_| vec![0.0; 480 * args.channels])
+        };
         let s32 = pack_interleaved_s32le(&block);
         if let Err(e) = io.writei(&s32) {
             warn!("ALSA writei underrun/error ({e}) — attempting EPIPE recovery");

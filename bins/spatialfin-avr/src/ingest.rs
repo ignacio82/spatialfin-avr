@@ -249,3 +249,991 @@ pub mod ffmpeg_native {
         dict
     }
 }
+
+/// Decoded audio chunk at canonical `48 kHz` (`BUS_SAMPLE_RATE_HZ`) in interleaved `f32`.
+#[derive(Debug, Clone)]
+pub struct DecodedAudioChunk {
+    pub pts_us: i64,
+    pub sample_rate_hz: u32,
+    pub channels: u16,
+    pub interleaved_48k: Vec<f32>,
+}
+
+/// Continuous streaming audio decoder interface consumed by `runtime.rs`.
+pub trait AudioSourceStream: Send {
+    fn next_chunk_48k(&mut self) -> Result<Option<DecodedAudioChunk>, String>;
+    fn codec_name(&self) -> &str;
+}
+
+/// Stateful streaming 48 kHz resampler handling arbitrary input frame counts without boundary clicks.
+pub struct StreamingResampler48k {
+    source_rate_hz: u32,
+    channels: usize,
+    resampler: Option<FftFixedInOut<f32>>,
+    pending_planar: Vec<Vec<f32>>,
+}
+
+impl StreamingResampler48k {
+    pub fn new(source_rate_hz: u32, channels: usize) -> Result<Self, String> {
+        if channels == 0 {
+            return Err("Audio stream has 0 channels".to_string());
+        }
+        let resampler = if source_rate_hz == BUS_SAMPLE_RATE_HZ {
+            None
+        } else {
+            Some(
+                FftFixedInOut::<f32>::new(
+                    source_rate_hz as usize,
+                    BUS_SAMPLE_RATE_HZ as usize,
+                    1024,
+                    channels,
+                )
+                .map_err(|e| format!("Streaming rubato init failed: {e}"))?,
+            )
+        };
+        Ok(Self {
+            source_rate_hz,
+            channels,
+            resampler,
+            pending_planar: vec![Vec::new(); channels],
+        })
+    }
+
+    pub fn push_interleaved(&mut self, interleaved: &[f32]) -> Result<Vec<f32>, String> {
+        if self.resampler.is_none() {
+            return Ok(interleaved.to_vec());
+        }
+        let res = self.resampler.as_mut().unwrap();
+        let frames = interleaved.len() / self.channels;
+        for f in 0..frames {
+            for ch in 0..self.channels {
+                self.pending_planar[ch].push(interleaved[f * self.channels + ch]);
+            }
+        }
+        let mut out_interleaved = Vec::new();
+        loop {
+            let needed = res.input_frames_next();
+            if self.pending_planar[0].len() < needed {
+                break;
+            }
+            let slice_buf: Vec<Vec<f32>> = self
+                .pending_planar
+                .iter_mut()
+                .map(|ch_vec| ch_vec.drain(..needed).collect())
+                .collect();
+            let processed = res
+                .process(&slice_buf, None)
+                .map_err(|e| format!("Streaming rubato process failed: {e}"))?;
+            let out_frames = processed[0].len();
+            out_interleaved.reserve(out_frames * self.channels);
+            for f in 0..out_frames {
+                for ch in 0..self.channels {
+                    out_interleaved.push(processed[ch][f]);
+                }
+            }
+        }
+        Ok(out_interleaved)
+    }
+
+    pub fn flush(&mut self) -> Result<Vec<f32>, String> {
+        let Some(ref mut res) = self.resampler else {
+            return Ok(Vec::new());
+        };
+        let rem = self.pending_planar[0].len();
+        if rem == 0 {
+            return Ok(Vec::new());
+        }
+        let needed = res.input_frames_next();
+        for ch_vec in &mut self.pending_planar {
+            ch_vec.resize(needed, 0.0);
+        }
+        let slice_buf = std::mem::replace(&mut self.pending_planar, vec![Vec::new(); self.channels]);
+        let processed = res
+            .process(&slice_buf, None)
+            .map_err(|e| format!("Streaming rubato flush failed: {e}"))?;
+        let expected_out = ((rem as f64) * (BUS_SAMPLE_RATE_HZ as f64)
+            / (self.source_rate_hz as f64))
+            .round() as usize;
+        let out_frames = processed[0].len().min(expected_out);
+        let mut out_interleaved = Vec::with_capacity(out_frames * self.channels);
+        for f in 0..out_frames {
+            for ch in 0..self.channels {
+                out_interleaved.push(processed[ch][f]);
+            }
+        }
+        Ok(out_interleaved)
+    }
+}
+
+/// Opens a continuous streaming decoder (`FfmpegAudioDecoder` when built with `--features ffmpeg-native`,
+/// or `WavStreamDecoder` for host builds and WAV streams).
+///
+/// Must be called from a synchronous context (such as the dedicated `spatialfin-dsp-rt` OS thread)
+/// because `rt_handle.block_on(...)` drives the SSRF-pinned `reqwest` range client.
+pub fn open_audio_source_stream_blocking(
+    cfg: RangeReaderConfig,
+    codec_hint: String,
+    audio_stream_index: i32,
+    start_pts_us: i64,
+    rt_handle: tokio::runtime::Handle,
+) -> Result<Box<dyn AudioSourceStream>, String> {
+    let reader = rt_handle.block_on(HttpRangeIngestClient::connect(cfg))?;
+    #[cfg(feature = "ffmpeg-native")]
+    {
+        match ffmpeg_decoder::FfmpegAudioDecoder::open(
+            reader,
+            codec_hint,
+            audio_stream_index,
+            start_pts_us,
+            rt_handle,
+        ) {
+            Ok(dec) => Ok(Box::new(dec)),
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(feature = "ffmpeg-native"))]
+    {
+        let _ = audio_stream_index;
+        let dec = WavStreamDecoder::open(reader, codec_hint, start_pts_us, rt_handle)?;
+        Ok(Box::new(dec))
+    }
+}
+
+/// Chunked WAV HTTP Range streamer for host tests and uncompressed WAV sources.
+pub struct WavStreamDecoder {
+    reader: HttpRangeIngestClient,
+    rt_handle: tokio::runtime::Handle,
+    codec: String,
+    channels: u16,
+    sample_rate_hz: u32,
+    bits_per_sample: u16,
+    is_float: bool,
+    data_offset: u64,
+    data_end: u64,
+    cursor: u64,
+    next_pts_us: i64,
+    resampler: StreamingResampler48k,
+    flushed: bool,
+}
+
+impl WavStreamDecoder {
+    pub fn open(
+        mut reader: HttpRangeIngestClient,
+        codec_hint: String,
+        start_pts_us: i64,
+        rt_handle: tokio::runtime::Handle,
+    ) -> Result<Self, String> {
+        let header_len = reader
+            .content_length
+            .unwrap_or(64 * 1024)
+            .min(64 * 1024) as usize;
+        let hdr = rt_handle.block_on(reader.read_range(0, header_len))?;
+        if hdr.len() < 44 || &hdr[0..4] != b"RIFF" || &hdr[8..12] != b"WAVE" {
+            return Err("Stream is not WAV and ffmpeg-native feature is disabled".to_string());
+        }
+
+        let mut pos = 12usize;
+        let mut channels = 0u16;
+        let mut sample_rate_hz = 0u32;
+        let mut bits_per_sample = 0u16;
+        let mut audio_format = 1u16;
+        let mut data_offset = 0u64;
+        let mut data_size = 0u64;
+
+        while pos + 8 <= hdr.len() {
+            let chunk_id = &hdr[pos..pos + 4];
+            let chunk_size = u32::from_le_bytes(hdr[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            let body_start = pos + 8;
+            if chunk_id == b"fmt " && body_start + 16 <= hdr.len() {
+                audio_format = u16::from_le_bytes(hdr[body_start..body_start + 2].try_into().unwrap());
+                channels = u16::from_le_bytes(hdr[body_start + 2..body_start + 4].try_into().unwrap());
+                sample_rate_hz =
+                    u32::from_le_bytes(hdr[body_start + 4..body_start + 8].try_into().unwrap());
+                bits_per_sample =
+                    u16::from_le_bytes(hdr[body_start + 14..body_start + 16].try_into().unwrap());
+                if audio_format == 0xFFFE && body_start + 26 <= hdr.len() {
+                    audio_format =
+                        u16::from_le_bytes(hdr[body_start + 24..body_start + 26].try_into().unwrap());
+                }
+            } else if chunk_id == b"data" {
+                data_offset = body_start as u64;
+                data_size = chunk_size as u64;
+                break;
+            }
+            pos = body_start.saturating_add(chunk_size + (chunk_size % 2));
+        }
+
+        if data_offset == 0 || channels == 0 || sample_rate_hz == 0 {
+            return Err("Incomplete RIFF/WAVE header".to_string());
+        }
+        let is_float = audio_format == 3;
+        let frame_bytes = (channels as u64) * ((bits_per_sample as u64).max(8) / 8);
+        let available_size = reader
+            .content_length
+            .map(|cl| cl.saturating_sub(data_offset))
+            .unwrap_or(data_size)
+            .min(if data_size > 0 { data_size } else { u64::MAX });
+        let data_end = data_offset.saturating_add(available_size);
+
+        let skip_frames =
+            ((start_pts_us.max(0) as f64) * (sample_rate_hz as f64) / 1_000_000.0).round() as u64;
+        let cursor = data_offset
+            .saturating_add(skip_frames.saturating_mul(frame_bytes))
+            .min(data_end);
+        let resampler = StreamingResampler48k::new(sample_rate_hz, channels as usize)?;
+
+        Ok(Self {
+            reader,
+            rt_handle,
+            codec: codec_hint,
+            channels,
+            sample_rate_hz,
+            bits_per_sample,
+            is_float,
+            data_offset,
+            data_end,
+            cursor,
+            next_pts_us: start_pts_us.max(0),
+            resampler,
+            flushed: false,
+        })
+    }
+}
+
+impl AudioSourceStream for WavStreamDecoder {
+    fn codec_name(&self) -> &str {
+        &self.codec
+    }
+
+    fn next_chunk_48k(&mut self) -> Result<Option<DecodedAudioChunk>, String> {
+        let bytes_per_sample = (self.bits_per_sample as usize / 8).max(1);
+        let frame_bytes = bytes_per_sample * self.channels as usize;
+        if self.cursor >= self.data_end {
+            if !self.flushed {
+                self.flushed = true;
+                let tail = self.resampler.flush()?;
+                if !tail.is_empty() {
+                    return Ok(Some(DecodedAudioChunk {
+                        pts_us: self.next_pts_us,
+                        sample_rate_hz: BUS_SAMPLE_RATE_HZ,
+                        channels: self.channels,
+                        interleaved_48k: tail,
+                    }));
+                }
+            }
+            return Ok(None);
+        }
+
+        let want_frames = 2048usize;
+        let raw_want = (want_frames * frame_bytes).min((self.data_end - self.cursor) as usize);
+        let aligned = (raw_want / frame_bytes) * frame_bytes;
+        if aligned == 0 {
+            self.cursor = self.data_end;
+            return self.next_chunk_48k();
+        }
+
+        let raw = self.rt_handle.block_on(self.reader.read_range(self.cursor, aligned))?;
+        if raw.is_empty() {
+            self.cursor = self.data_end;
+            return self.next_chunk_48k();
+        }
+        let usable = (raw.len() / frame_bytes) * frame_bytes;
+        self.cursor += usable as u64;
+
+        let mut samples = Vec::with_capacity(usable / bytes_per_sample);
+        if self.is_float && self.bits_per_sample == 32 {
+            for b in raw[..usable].chunks_exact(4) {
+                samples.push(f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            }
+        } else if self.bits_per_sample == 16 {
+            for b in raw[..usable].chunks_exact(2) {
+                samples.push(i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0);
+            }
+        } else if self.bits_per_sample == 24 {
+            for b in raw[..usable].chunks_exact(3) {
+                let mut v = (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16);
+                if (v & 0x0080_0000) != 0 {
+                    v |= 0xFF00_0000;
+                }
+                samples.push((v as i32) as f32 / 8_388_608.0);
+            }
+        } else if self.bits_per_sample == 32 {
+            for b in raw[..usable].chunks_exact(4) {
+                samples.push(i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32 / 2_147_483_648.0);
+            }
+        } else {
+            return Err(format!("Unsupported WAV bit depth {}", self.bits_per_sample));
+        }
+
+        let _ = (self.data_offset, self.sample_rate_hz);
+        let chunk_pts = self.next_pts_us;
+        let out_48k = self.resampler.push_interleaved(&samples)?;
+        let out_frames = out_48k.len() / self.channels as usize;
+        self.next_pts_us += (out_frames as i64) * 1_000_000 / BUS_SAMPLE_RATE_HZ as i64;
+        if out_48k.is_empty() {
+            return self.next_chunk_48k();
+        }
+        Ok(Some(DecodedAudioChunk {
+            pts_us: chunk_pts,
+            sample_rate_hz: BUS_SAMPLE_RATE_HZ,
+            channels: self.channels,
+            interleaved_48k: out_48k,
+        }))
+    }
+}
+
+#[cfg(feature = "ffmpeg-native")]
+pub mod ffmpeg_decoder {
+    use super::{
+        decide_seek_action, AudioSourceStream, DecodedAudioChunk, HttpRangeIngestClient,
+        SeekAction, StreamingResampler48k, DEFAULT_RANGE_SKIP_THRESHOLD_BYTES,
+    };
+    use avr_protocol::BUS_SAMPLE_RATE_HZ;
+    use ffmpeg_sys_next::*;
+    use std::ffi::{c_char, c_int, c_void, CStr, CString};
+    use std::ptr;
+
+    const AVIO_BUF_SIZE: usize = 64 * 1024;
+    const HTTP_READAHEAD_SIZE: usize = 256 * 1024;
+    const SEEK_SET: c_int = 0;
+    const SEEK_CUR: c_int = 1;
+    const SEEK_END: c_int = 2;
+
+    struct AvioReaderState {
+        client: HttpRangeIngestClient,
+        rt_handle: tokio::runtime::Handle,
+        cache: Vec<u8>,
+        cache_start: u64,
+        pos: u64,
+        content_length: Option<u64>,
+    }
+
+    impl AvioReaderState {
+        fn read_into(&mut self, dst: &mut [u8]) -> Result<usize, String> {
+            if let Some(len) = self.content_length {
+                if self.pos >= len {
+                    return Ok(0);
+                }
+            }
+
+            let cache_end = self.cache_start.saturating_add(self.cache.len() as u64);
+            if self.pos < self.cache_start || self.pos >= cache_end {
+                let want = match self.content_length {
+                    Some(len) => HTTP_READAHEAD_SIZE.min((len - self.pos) as usize),
+                    None => HTTP_READAHEAD_SIZE,
+                };
+                if want == 0 {
+                    return Ok(0);
+                }
+                let data = self.rt_handle.block_on(self.client.read_range(self.pos, want))?;
+                if data.is_empty() {
+                    return Ok(0);
+                }
+                self.cache_start = self.pos;
+                self.cache = data;
+            }
+
+            let off = (self.pos - self.cache_start) as usize;
+            let avail = (self.cache.len() - off).min(dst.len());
+            dst[..avail].copy_from_slice(&self.cache[off..off + avail]);
+            self.pos += avail as u64;
+            Ok(avail)
+        }
+
+        fn seek_to(&mut self, offset: i64, whence: c_int) -> i64 {
+            if (whence & AVSEEK_SIZE) != 0 {
+                return self.content_length.map(|l| l as i64).unwrap_or(-1);
+            }
+            let base = whence & !AVSEEK_SIZE;
+            let target: i64 = match base {
+                SEEK_SET => offset,
+                SEEK_CUR => (self.pos as i64).saturating_add(offset),
+                SEEK_END => {
+                    let Some(len) = self.content_length else {
+                        return -1;
+                    };
+                    (len as i64).saturating_add(offset)
+                }
+                _ => return -1,
+            };
+            if target < 0 {
+                return -1;
+            }
+            let target_u64 = target as u64;
+            if let Some(len) = self.content_length {
+                if target_u64 > len {
+                    return -1;
+                }
+            }
+            let cache_end = self.cache_start.saturating_add(self.cache.len() as u64);
+            if target_u64 >= self.cache_start && target_u64 < cache_end {
+                self.pos = target_u64;
+                return target;
+            }
+            match decide_seek_action(self.pos, target_u64, DEFAULT_RANGE_SKIP_THRESHOLD_BYTES) {
+                SeekAction::NoOp => target,
+                SeekAction::ForwardDrain(_) | SeekAction::RangeRequest(_) => {
+                    self.pos = target_u64;
+                    self.cache.clear();
+                    self.cache_start = target_u64;
+                    target
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn avio_read_cb(opaque: *mut c_void, buf: *mut u8, buf_size: c_int) -> c_int {
+        if opaque.is_null() || buf.is_null() || buf_size <= 0 {
+            return AVERROR_EXTERNAL;
+        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let state = &mut *(opaque as *mut AvioReaderState);
+            let dst = std::slice::from_raw_parts_mut(buf, buf_size as usize);
+            match state.read_into(dst) {
+                Ok(0) => AVERROR_EOF,
+                Ok(n) => n as c_int,
+                Err(_) => AVERROR_EXTERNAL,
+            }
+        }))
+        .unwrap_or(AVERROR_EXTERNAL)
+    }
+
+    unsafe extern "C" fn avio_seek_cb(opaque: *mut c_void, offset: i64, whence: c_int) -> i64 {
+        if opaque.is_null() {
+            return -1;
+        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let state = &mut *(opaque as *mut AvioReaderState);
+            state.seek_to(offset, whence)
+        }))
+        .unwrap_or(-1)
+    }
+
+    unsafe extern "C" fn reject_io_open(
+        _s: *mut AVFormatContext,
+        _pb: *mut *mut AVIOContext,
+        _url: *const c_char,
+        _flags: c_int,
+        _options: *mut *mut AVDictionary,
+    ) -> c_int {
+        AVERROR_EXTERNAL
+    }
+
+    /// Continuous in-process FFmpeg audio decoder using a custom SSRF-pinned `AVIOContext`.
+    pub struct FfmpegAudioDecoder {
+        fmt_ctx: *mut AVFormatContext,
+        avio_ctx: *mut AVIOContext,
+        opaque_ptr: *mut AvioReaderState,
+        codec_ctx: *mut AVCodecContext,
+        pkt: *mut AVPacket,
+        frame: *mut AVFrame,
+        stream_index: c_int,
+        time_base: AVRational,
+        base_start_pts_us: i64,
+        trim_until_pts_us: i64,
+        next_pts_us: i64,
+        channels: u16,
+        codec_name: String,
+        resampler: Option<StreamingResampler48k>,
+        eof_fed: bool,
+        flushed: bool,
+    }
+
+    // SAFETY: `FfmpegAudioDecoder` owns all libav contexts exclusively and is moved onto a single
+    // dedicated `spatialfin-dsp-rt` thread (`AudioSourceStream: Send`).
+    unsafe impl Send for FfmpegAudioDecoder {}
+
+    impl FfmpegAudioDecoder {
+        pub fn open(
+            client: HttpRangeIngestClient,
+            codec_hint: String,
+            requested_stream_index: i32,
+            start_pts_us: i64,
+            rt_handle: tokio::runtime::Handle,
+        ) -> Result<Self, String> {
+            super::ffmpeg_native::init_ffmpeg()?;
+
+            let content_length = client.content_length;
+            let state = Box::new(AvioReaderState {
+                client,
+                rt_handle,
+                cache: Vec::new(),
+                cache_start: 0,
+                pos: 0,
+                content_length,
+            });
+            let opaque_ptr = Box::into_raw(state);
+
+            unsafe {
+                let io_buf = av_malloc(AVIO_BUF_SIZE) as *mut u8;
+                if io_buf.is_null() {
+                    drop(Box::from_raw(opaque_ptr));
+                    return Err("av_malloc failed for AVIO buffer".to_string());
+                }
+                let mut avio_ctx = avio_alloc_context(
+                    io_buf,
+                    AVIO_BUF_SIZE as c_int,
+                    0,
+                    opaque_ptr as *mut c_void,
+                    Some(avio_read_cb),
+                    None,
+                    Some(avio_seek_cb),
+                );
+                if avio_ctx.is_null() {
+                    av_free(io_buf as *mut c_void);
+                    drop(Box::from_raw(opaque_ptr));
+                    return Err("avio_alloc_context failed".to_string());
+                }
+                (*avio_ctx).seekable = AVIO_SEEKABLE_NORMAL as c_int;
+
+                let mut fmt_ctx = avformat_alloc_context();
+                if fmt_ctx.is_null() {
+                    av_freep(&mut (*avio_ctx).buffer as *mut _ as *mut c_void);
+                    avio_context_free(&mut avio_ctx);
+                    drop(Box::from_raw(opaque_ptr));
+                    return Err("avformat_alloc_context failed".to_string());
+                }
+                (*fmt_ctx).pb = avio_ctx;
+                (*fmt_ctx).flags |= AVFMT_FLAG_CUSTOM_IO as c_int;
+                (*fmt_ctx).io_open = Some(reject_io_open);
+
+                let mut fmt_opts: *mut AVDictionary = ptr::null_mut();
+                let k_proto = CString::new("protocol_whitelist").unwrap();
+                let v_proto = CString::new("file,pipe").unwrap();
+                av_dict_set(&mut fmt_opts, k_proto.as_ptr(), v_proto.as_ptr(), 0);
+
+                let open_ret = avformat_open_input(&mut fmt_ctx, ptr::null(), ptr::null(), &mut fmt_opts);
+                if !fmt_opts.is_null() {
+                    av_dict_free(&mut fmt_opts);
+                }
+                if open_ret < 0 {
+                    av_freep(&mut (*avio_ctx).buffer as *mut _ as *mut c_void);
+                    avio_context_free(&mut avio_ctx);
+                    drop(Box::from_raw(opaque_ptr));
+                    return Err(format!("avformat_open_input failed: {}", open_ret));
+                }
+
+                let cleanup_fail = |fmt_c: *mut *mut AVFormatContext,
+                                    avio_c: *mut *mut AVIOContext,
+                                    op: *mut AvioReaderState| {
+                    avformat_close_input(fmt_c);
+                    if !(*avio_c).is_null() {
+                        av_freep(&mut (**avio_c).buffer as *mut _ as *mut c_void);
+                        avio_context_free(avio_c);
+                    }
+                    drop(Box::from_raw(op));
+                };
+
+                if avformat_find_stream_info(fmt_ctx, ptr::null_mut()) < 0 {
+                    cleanup_fail(&mut fmt_ctx, &mut avio_ctx, opaque_ptr);
+                    return Err("avformat_find_stream_info failed".to_string());
+                }
+
+                let nb_streams = (*fmt_ctx).nb_streams as usize;
+                let streams = std::slice::from_raw_parts((*fmt_ctx).streams, nb_streams);
+                let chosen_idx: c_int = if requested_stream_index >= 0
+                    && (requested_stream_index as usize) < nb_streams
+                    && (*(*streams[requested_stream_index as usize]).codecpar).codec_type
+                        == AVMediaType::AVMEDIA_TYPE_AUDIO
+                {
+                    requested_stream_index as c_int
+                } else {
+                    let best = av_find_best_stream(
+                        fmt_ctx,
+                        AVMediaType::AVMEDIA_TYPE_AUDIO,
+                        -1,
+                        -1,
+                        ptr::null_mut(),
+                        0,
+                    );
+                    if best < 0 {
+                        cleanup_fail(&mut fmt_ctx, &mut avio_ctx, opaque_ptr);
+                        return Err("No audio stream found in media container".to_string());
+                    }
+                    best
+                };
+
+                for (idx, &st) in streams.iter().enumerate() {
+                    if idx as c_int != chosen_idx {
+                        (*st).discard = AVDiscard::AVDISCARD_ALL;
+                    }
+                }
+
+                let st = streams[chosen_idx as usize];
+                let time_base = (*st).time_base;
+                let codecpar = (*st).codecpar;
+                let decoder = avcodec_find_decoder((*codecpar).codec_id);
+                if decoder.is_null() {
+                    cleanup_fail(&mut fmt_ctx, &mut avio_ctx, opaque_ptr);
+                    return Err("No FFmpeg decoder available for audio codec".to_string());
+                }
+
+                let detected_codec = if !(*decoder).name.is_null() {
+                    CStr::from_ptr((*decoder).name)
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    codec_hint
+                };
+
+                let mut codec_ctx = avcodec_alloc_context3(decoder);
+                if codec_ctx.is_null() {
+                    cleanup_fail(&mut fmt_ctx, &mut avio_ctx, opaque_ptr);
+                    return Err("avcodec_alloc_context3 failed".to_string());
+                }
+                if avcodec_parameters_to_context(codec_ctx, codecpar) < 0 {
+                    avcodec_free_context(&mut codec_ctx);
+                    cleanup_fail(&mut fmt_ctx, &mut avio_ctx, opaque_ptr);
+                    return Err("avcodec_parameters_to_context failed".to_string());
+                }
+
+                let mut dec_opts: *mut AVDictionary = ptr::null_mut();
+                let k_drc = CString::new("drc_scale").unwrap();
+                let v_zero = CString::new("0").unwrap();
+                av_dict_set(&mut dec_opts, k_drc.as_ptr(), v_zero.as_ptr(), 0);
+                let open_dec = avcodec_open2(codec_ctx, decoder, &mut dec_opts);
+                if !dec_opts.is_null() {
+                    av_dict_free(&mut dec_opts);
+                }
+                if open_dec < 0 {
+                    avcodec_free_context(&mut codec_ctx);
+                    cleanup_fail(&mut fmt_ctx, &mut avio_ctx, opaque_ptr);
+                    return Err(format!("avcodec_open2 failed: {}", open_dec));
+                }
+
+                let pkt = av_packet_alloc();
+                let frame = av_frame_alloc();
+                if pkt.is_null() || frame.is_null() {
+                    if !pkt.is_null() {
+                        let mut p = pkt;
+                        av_packet_free(&mut p);
+                    }
+                    if !frame.is_null() {
+                        let mut f = frame;
+                        av_frame_free(&mut f);
+                    }
+                    avcodec_free_context(&mut codec_ctx);
+                    cleanup_fail(&mut fmt_ctx, &mut avio_ctx, opaque_ptr);
+                    return Err("Failed to allocate AVPacket/AVFrame".to_string());
+                }
+
+                let base_start_pts_us = if (*fmt_ctx).start_time != AV_NOPTS_VALUE {
+                    (*fmt_ctx).start_time
+                } else {
+                    0
+                };
+
+                let clamped_start = start_pts_us.max(0);
+                if clamped_start > 0 {
+                    let target_tb = av_rescale_q(
+                        clamped_start.saturating_add(base_start_pts_us),
+                        AVRational {
+                            num: 1,
+                            den: 1_000_000,
+                        },
+                        time_base,
+                    );
+                    if av_seek_frame(fmt_ctx, chosen_idx, target_tb, AVSEEK_FLAG_BACKWARD as c_int)
+                        >= 0
+                    {
+                        avcodec_flush_buffers(codec_ctx);
+                    }
+                }
+
+                let init_channels = (*codecpar).ch_layout.nb_channels.max(1) as u16;
+                Ok(Self {
+                    fmt_ctx,
+                    avio_ctx,
+                    opaque_ptr,
+                    codec_ctx,
+                    pkt,
+                    frame,
+                    stream_index: chosen_idx,
+                    time_base,
+                    base_start_pts_us,
+                    trim_until_pts_us: clamped_start,
+                    next_pts_us: clamped_start,
+                    channels: init_channels,
+                    codec_name: detected_codec,
+                    resampler: None,
+                    eof_fed: false,
+                    flushed: false,
+                })
+            }
+        }
+
+        unsafe fn extract_frame_interleaved_f32(&self) -> Result<(Vec<f32>, u16, u32), String> {
+            let nb_samples = (*self.frame).nb_samples.max(0) as usize;
+            let ch_count = (*self.frame)
+                .ch_layout
+                .nb_channels
+                .max((*self.codec_ctx).ch_layout.nb_channels)
+                .max(1) as usize;
+            let sample_rate = (*self.frame)
+                .sample_rate
+                .max((*self.codec_ctx).sample_rate)
+                .max(1) as u32;
+            let fmt = (*self.frame).format;
+            let mut out = vec![0.0_f32; nb_samples * ch_count];
+            if nb_samples == 0 {
+                return Ok((out, ch_count as u16, sample_rate));
+            }
+
+            if fmt == AVSampleFormat::AV_SAMPLE_FMT_FLTP as c_int {
+                for ch in 0..ch_count {
+                    let ptr = (*self.frame).extended_data.add(ch).read() as *const f32;
+                    if !ptr.is_null() {
+                        let plane = std::slice::from_raw_parts(ptr, nb_samples);
+                        for (s, &v) in plane.iter().enumerate() {
+                            out[s * ch_count + ch] = v;
+                        }
+                    }
+                }
+            } else if fmt == AVSampleFormat::AV_SAMPLE_FMT_FLT as c_int {
+                let ptr = (*self.frame).data[0] as *const f32;
+                if !ptr.is_null() {
+                    out.copy_from_slice(std::slice::from_raw_parts(ptr, nb_samples * ch_count));
+                }
+            } else if fmt == AVSampleFormat::AV_SAMPLE_FMT_S16P as c_int {
+                for ch in 0..ch_count {
+                    let ptr = (*self.frame).extended_data.add(ch).read() as *const i16;
+                    if !ptr.is_null() {
+                        let plane = std::slice::from_raw_parts(ptr, nb_samples);
+                        for (s, &v) in plane.iter().enumerate() {
+                            out[s * ch_count + ch] = v as f32 / 32768.0;
+                        }
+                    }
+                }
+            } else if fmt == AVSampleFormat::AV_SAMPLE_FMT_S16 as c_int {
+                let ptr = (*self.frame).data[0] as *const i16;
+                if !ptr.is_null() {
+                    let src = std::slice::from_raw_parts(ptr, nb_samples * ch_count);
+                    for (dst, &v) in out.iter_mut().zip(src.iter()) {
+                        *dst = v as f32 / 32768.0;
+                    }
+                }
+            } else if fmt == AVSampleFormat::AV_SAMPLE_FMT_S32P as c_int {
+                for ch in 0..ch_count {
+                    let ptr = (*self.frame).extended_data.add(ch).read() as *const i32;
+                    if !ptr.is_null() {
+                        let plane = std::slice::from_raw_parts(ptr, nb_samples);
+                        for (s, &v) in plane.iter().enumerate() {
+                            out[s * ch_count + ch] = v as f32 / 2_147_483_648.0;
+                        }
+                    }
+                }
+            } else if fmt == AVSampleFormat::AV_SAMPLE_FMT_S32 as c_int {
+                let ptr = (*self.frame).data[0] as *const i32;
+                if !ptr.is_null() {
+                    let src = std::slice::from_raw_parts(ptr, nb_samples * ch_count);
+                    for (dst, &v) in out.iter_mut().zip(src.iter()) {
+                        *dst = v as f32 / 2_147_483_648.0;
+                    }
+                }
+            } else if fmt == AVSampleFormat::AV_SAMPLE_FMT_DBLP as c_int {
+                for ch in 0..ch_count {
+                    let ptr = (*self.frame).extended_data.add(ch).read() as *const f64;
+                    if !ptr.is_null() {
+                        let plane = std::slice::from_raw_parts(ptr, nb_samples);
+                        for (s, &v) in plane.iter().enumerate() {
+                            out[s * ch_count + ch] = v as f32;
+                        }
+                    }
+                }
+            } else if fmt == AVSampleFormat::AV_SAMPLE_FMT_DBL as c_int {
+                let ptr = (*self.frame).data[0] as *const f64;
+                if !ptr.is_null() {
+                    let src = std::slice::from_raw_parts(ptr, nb_samples * ch_count);
+                    for (dst, &v) in out.iter_mut().zip(src.iter()) {
+                        *dst = v as f32;
+                    }
+                }
+            } else if fmt == AVSampleFormat::AV_SAMPLE_FMT_U8P as c_int {
+                for ch in 0..ch_count {
+                    let ptr = (*self.frame).extended_data.add(ch).read() as *const u8;
+                    if !ptr.is_null() {
+                        let plane = std::slice::from_raw_parts(ptr, nb_samples);
+                        for (s, &v) in plane.iter().enumerate() {
+                            out[s * ch_count + ch] = (v as f32 - 128.0) / 128.0;
+                        }
+                    }
+                }
+            } else if fmt == AVSampleFormat::AV_SAMPLE_FMT_U8 as c_int {
+                let ptr = (*self.frame).data[0] as *const u8;
+                if !ptr.is_null() {
+                    let src = std::slice::from_raw_parts(ptr, nb_samples * ch_count);
+                    for (dst, &v) in out.iter_mut().zip(src.iter()) {
+                        *dst = (v as f32 - 128.0) / 128.0;
+                    }
+                }
+            } else {
+                return Err(format!("Unsupported FFmpeg AVSampleFormat {}", fmt));
+            }
+
+            Ok((out, ch_count as u16, sample_rate))
+        }
+    }
+
+    impl AudioSourceStream for FfmpegAudioDecoder {
+        fn codec_name(&self) -> &str {
+            &self.codec_name
+        }
+
+        fn next_chunk_48k(&mut self) -> Result<Option<DecodedAudioChunk>, String> {
+            let eagain_neg = -libc_eagain();
+            unsafe {
+                loop {
+                    let rx_ret = avcodec_receive_frame(self.codec_ctx, self.frame);
+                    if rx_ret == 0 {
+                        let (mut raw_f32, chs, sr) = self.extract_frame_interleaved_f32()?;
+                        self.channels = chs;
+                        let nb_samples = raw_f32.len() / chs as usize;
+                        let frame_ts = if (*self.frame).best_effort_timestamp != AV_NOPTS_VALUE {
+                            av_rescale_q(
+                                (*self.frame).best_effort_timestamp,
+                                self.time_base,
+                                AVRational {
+                                    num: 1,
+                                    den: 1_000_000,
+                                },
+                            ) - self.base_start_pts_us
+                        } else if (*self.frame).pts != AV_NOPTS_VALUE {
+                            av_rescale_q(
+                                (*self.frame).pts,
+                                self.time_base,
+                                AVRational {
+                                    num: 1,
+                                    den: 1_000_000,
+                                },
+                            ) - self.base_start_pts_us
+                        } else {
+                            self.next_pts_us
+                        };
+                        av_frame_unref(self.frame);
+
+                        if nb_samples == 0 {
+                            continue;
+                        }
+
+                        // Pre-roll trim after backward seek
+                        if frame_ts < self.trim_until_pts_us {
+                            let frame_dur_us = (nb_samples as i64) * 1_000_000 / sr as i64;
+                            let end_ts = frame_ts + frame_dur_us;
+                            if end_ts <= self.trim_until_pts_us {
+                                continue;
+                            }
+                            let drop_us = self.trim_until_pts_us - frame_ts;
+                            let drop_samples =
+                                (((drop_us as f64) * (sr as f64) / 1_000_000.0).round() as usize)
+                                    .min(nb_samples);
+                            if drop_samples > 0 {
+                                raw_f32.drain(..drop_samples * chs as usize);
+                            }
+                            self.trim_until_pts_us = 0;
+                        }
+
+                        if raw_f32.is_empty() {
+                            continue;
+                        }
+                        if self.resampler.is_none() {
+                            self.resampler = Some(StreamingResampler48k::new(sr, chs as usize)?);
+                        }
+                        let res = self.resampler.as_mut().unwrap();
+                        let out_48k = res.push_interleaved(&raw_f32)?;
+                        if out_48k.is_empty() {
+                            continue;
+                        }
+                        let out_frames = out_48k.len() / chs as usize;
+                        let chunk_pts = self.next_pts_us.max(frame_ts);
+                        self.next_pts_us =
+                            chunk_pts + (out_frames as i64) * 1_000_000 / BUS_SAMPLE_RATE_HZ as i64;
+                        return Ok(Some(DecodedAudioChunk {
+                            pts_us: chunk_pts,
+                            sample_rate_hz: BUS_SAMPLE_RATE_HZ,
+                            channels: chs,
+                            interleaved_48k: out_48k,
+                        }));
+                    } else if rx_ret == AVERROR_EOF {
+                        if !self.flushed {
+                            self.flushed = true;
+                            if let Some(ref mut res) = self.resampler {
+                                let tail = res.flush()?;
+                                if !tail.is_empty() {
+                                    return Ok(Some(DecodedAudioChunk {
+                                        pts_us: self.next_pts_us,
+                                        sample_rate_hz: BUS_SAMPLE_RATE_HZ,
+                                        channels: self.channels,
+                                        interleaved_48k: tail,
+                                    }));
+                                }
+                            }
+                        }
+                        return Ok(None);
+                    } else if rx_ret != eagain_neg {
+                        return Err(format!("avcodec_receive_frame error: {}", rx_ret));
+                    }
+
+                    if self.eof_fed {
+                        return Ok(None);
+                    }
+
+                    // Pull packets until one matches `stream_index` or container hits EOF
+                    loop {
+                        let rd = av_read_frame(self.fmt_ctx, self.pkt);
+                        if rd == AVERROR_EOF {
+                            self.eof_fed = true;
+                            let _ = avcodec_send_packet(self.codec_ctx, ptr::null());
+                            break;
+                        }
+                        if rd < 0 {
+                            return Err(format!("av_read_frame error: {}", rd));
+                        }
+                        let is_target = (*self.pkt).stream_index == self.stream_index;
+                        if !is_target {
+                            av_packet_unref(self.pkt);
+                            continue;
+                        }
+                        let tx_ret = avcodec_send_packet(self.codec_ctx, self.pkt);
+                        av_packet_unref(self.pkt);
+                        if tx_ret < 0 && tx_ret != eagain_neg {
+                            return Err(format!("avcodec_send_packet error: {}", tx_ret));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    const fn libc_eagain() -> c_int {
+        11 // POSIX EAGAIN on Linux (x86_64 & aarch64)
+    }
+
+    impl Drop for FfmpegAudioDecoder {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.pkt.is_null() {
+                    av_packet_free(&mut self.pkt);
+                }
+                if !self.frame.is_null() {
+                    av_frame_free(&mut self.frame);
+                }
+                if !self.codec_ctx.is_null() {
+                    avcodec_free_context(&mut self.codec_ctx);
+                }
+                if !self.fmt_ctx.is_null() {
+                    avformat_close_input(&mut self.fmt_ctx);
+                }
+                if !self.avio_ctx.is_null() {
+                    av_freep(&mut (*self.avio_ctx).buffer as *mut _ as *mut c_void);
+                    avio_context_free(&mut self.avio_ctx);
+                }
+                if !self.opaque_ptr.is_null() {
+                    drop(Box::from_raw(self.opaque_ptr));
+                    self.opaque_ptr = ptr::null_mut();
+                }
+            }
+        }
+    }
+}

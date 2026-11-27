@@ -39,6 +39,15 @@ pub fn role_to_logical_index(role: &str) -> Option<usize> {
     }
 }
 
+/// Returns `true` for physical downmix speaker roles (`MONO`, `STEREO_L`, `STEREO_R`) that
+/// combine multiple logical bus channels when no dedicated surround/LFE speaker array is present.
+pub fn is_downmix_role(role: &str) -> bool {
+    matches!(
+        role.to_ascii_uppercase().as_str(),
+        "MONO" | "STEREO_L" | "STEREO_R"
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct LogicalAudioBlock {
     pub pts_us: i64,
@@ -115,6 +124,24 @@ impl SpatialRenderer for IdentityBedRenderer {
                         2 => {
                             block.channels[ROLE_FL][f] = interleaved[base];
                             block.channels[ROLE_FR][f] = interleaved[base + 1];
+                        }
+                        3 => {
+                            block.channels[ROLE_FL][f] = interleaved[base];
+                            block.channels[ROLE_FR][f] = interleaved[base + 1];
+                            block.channels[ROLE_FC][f] = interleaved[base + 2];
+                        }
+                        4 => {
+                            block.channels[ROLE_FL][f] = interleaved[base];
+                            block.channels[ROLE_FR][f] = interleaved[base + 1];
+                            block.channels[ROLE_SL][f] = interleaved[base + 2];
+                            block.channels[ROLE_SR][f] = interleaved[base + 3];
+                        }
+                        5 => {
+                            block.channels[ROLE_FL][f] = interleaved[base];
+                            block.channels[ROLE_FR][f] = interleaved[base + 1];
+                            block.channels[ROLE_FC][f] = interleaved[base + 2];
+                            block.channels[ROLE_SL][f] = interleaved[base + 3];
+                            block.channels[ROLE_SR][f] = interleaved[base + 4];
                         }
                         6 => {
                             // SMPTE 5.1: FL, FR, FC, LFE, SL, SR

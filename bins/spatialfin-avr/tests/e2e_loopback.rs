@@ -135,12 +135,16 @@ async fn end_to_end_jellyfin_http_through_dsp_and_noise_kkpsk2_to_sink_and_strea
     assert_eq!(live_hub.connected_peer_count(), 1, "spatialfin-sink failed to complete Noise KKpsk2 handshake");
 
     // 5. Launch real session pipeline: Mock Jellyfin -> IdentityBedRenderer -> TheaterDspEngine -> Noise TCP -> sink
+    let now_avr = clock_boottime_us();
     let pipeline = spawn_session_pipeline(PipelineLaunchParams {
         stream_url: format!("http://{}/Audio/e2e/stream", jf_addr),
         jellyfin_token: Some(RedactedSecret::new("e2e-jf-token".to_string())),
+        audio_stream_index: 0,
         source_codec: "pcm_s16le".to_string(),
         start_pts_us: 0,
-        t_play_avr_us: clock_boottime_us() + 200_000,
+        t_dac_0_avr_us: now_avr + 100_000,
+        t_play_avr_us: now_avr + 200_000,
+        sendspin_buffer_us: 600_000,
         room_profile: default_room_profile("E2E Room"),
         eq_profile: RoomEqProfile::default(),
         max_safe_volume: 0.9,
@@ -153,6 +157,8 @@ async fn end_to_end_jellyfin_http_through_dsp_and_noise_kkpsk2_to_sink_and_strea
             allowed_origins: vec![],
         },
         live_hub: live_hub.clone(),
+        live_control: None,
+        shared_drift: None,
     });
 
     // Wait for decrypted 4-ch PCM frames to populate SinkJitterBuffer

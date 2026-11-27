@@ -1,3 +1,4 @@
+use crate::sendspin_ws::{SendspinWsEndpointConfig, DEFAULT_WS_FIXED_HW_DELAY_US};
 use avr_protocol::ssrf::SsrfPolicy;
 use std::path::PathBuf;
 
@@ -12,6 +13,49 @@ pub struct AvrConfig {
     pub allow_loopback_jellyfin: bool,
     pub advertised_host: String,
     pub use_tls: bool,
+    pub sendspin_ws_targets: Vec<SendspinWsEndpointConfig>,
+}
+
+/// Parses `SPATIALFIN_AVR_SENDSPIN_WS_TARGETS` formatted as
+/// `client_id=ws://host:port/path:ROLE1,ROLE2;client2=ws://...`.
+pub fn parse_sendspin_ws_targets_env(raw: &str) -> Vec<SendspinWsEndpointConfig> {
+    raw.split(';')
+        .filter_map(|entry| {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let (client_id, rest) = trimmed.split_once('=')?;
+            let client_id = client_id.trim();
+            if client_id.is_empty() {
+                return None;
+            }
+            // Split off trailing `:ROLES` only after host:port/path (last `:` after `/` or port)
+            let (ws_url, roles_str) = match rest.rfind(':') {
+                Some(idx) if !rest[idx + 1..].contains('/') && !rest[idx + 1..].chars().all(|c| c.is_ascii_digit()) => {
+                    (&rest[..idx], &rest[idx + 1..])
+                }
+                _ => (rest, "MONO"),
+            };
+            let roles: Vec<String> = roles_str
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_uppercase())
+                .collect();
+            Some(SendspinWsEndpointConfig {
+                client_id: client_id.to_string(),
+                name: client_id.to_string(),
+                ws_url: ws_url.trim().to_string(),
+                roles: if roles.is_empty() {
+                    vec!["MONO".to_string()]
+                } else {
+                    roles
+                },
+                fixed_hw_delay_us: DEFAULT_WS_FIXED_HW_DELAY_US,
+            })
+        })
+        .collect()
 }
 
 impl AvrConfig {
@@ -46,6 +90,9 @@ impl AvrConfig {
         let use_tls = std::env::var("SPATIALFIN_AVR_USE_TLS")
             .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
             .unwrap_or(false);
+        let sendspin_ws_targets = std::env::var("SPATIALFIN_AVR_SENDSPIN_WS_TARGETS")
+            .map(|v| parse_sendspin_ws_targets_env(&v))
+            .unwrap_or_default();
 
         Self {
             port,
@@ -57,6 +104,7 @@ impl AvrConfig {
             allow_loopback_jellyfin,
             advertised_host,
             use_tls,
+            sendspin_ws_targets,
         }
     }
 

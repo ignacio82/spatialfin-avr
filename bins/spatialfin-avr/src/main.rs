@@ -29,12 +29,19 @@ use spatialfin_avr::calibration_tier2::{
     build_sweep_plan, solve_tier2_sweep, ActiveSweepPlan, CalibrationDraftState,
 };
 use spatialfin_avr::config::AvrConfig;
-use spatialfin_avr::dsp::{compute_causal_launch, RoomEqProfile, TheaterDspEngine};
+use spatialfin_avr::dsp::{
+    compute_causal_launch, RoomEqProfile, TheaterDspEngine, VideoDriftController,
+};
 use spatialfin_avr::ma_bridge::MusicAssistantHandoffAdapter;
-use spatialfin_avr::runtime::{spawn_session_pipeline, ActivePipelineHandle, PipelineLaunchParams};
+use spatialfin_avr::runtime::{
+    spawn_session_pipeline, ActivePipelineHandle, LiveRuntimeControl, PipelineLaunchParams,
+};
 use spatialfin_avr::sendspin::{
     spawn_sendspin_tcp_server, DownstreamEndpoint, EndpointEvent, SendspinDownstreamBridge,
     SendspinLiveHub,
+};
+use spatialfin_avr::sendspin_ws::{
+    SendspinWsEndpointConfig, SendspinWsSessionManager, DEFAULT_WS_FIXED_HW_DELAY_US,
 };
 use spatialfin_avr::storage::{AvrStorage, PersistedAvrState};
 use std::collections::BTreeMap;
@@ -72,6 +79,19 @@ enum Commands {
         #[arg(long, default_value_t = 12_000)]
         fixed_hw_delay_us: i64,
     },
+    /// Pair a standard Sendspin 1.0 WebSocket speaker (e.g. ESPHome Voice PE) in sendspin_keys.json & room_profile.
+    SendspinWsPair {
+        #[arg(long)]
+        client_id: String,
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, value_delimiter = ',', default_value = "MONO")]
+        roles: Vec<String>,
+        #[arg(long, default_value_t = DEFAULT_WS_FIXED_HW_DELAY_US)]
+        fixed_hw_delay_us: i64,
+    },
     /// Probe http://127.0.0.1:$SPATIALFIN_AVR_PORT/health for Docker HEALTHCHECK.
     Healthcheck,
 }
@@ -82,6 +102,7 @@ struct ActiveCinemaSession {
     barrier_seq: u64,
     state: String,
     source_codec: String,
+    audio_stream_index: i32,
     stream_url: String,
     jellyfin_token: Option<RedactedSecret>,
     target_pts_us: i64,
@@ -93,6 +114,7 @@ struct DaemonInner {
     persisted: PersistedAvrState,
     dsp: TheaterDspEngine,
     sendspin: SendspinDownstreamBridge,
+    ws_endpoints: Vec<SendspinWsEndpointConfig>,
     ma_bridge: MusicAssistantHandoffAdapter,
     active_session: Option<ActiveCinemaSession>,
     active_pipeline: Option<ActivePipelineHandle>,
@@ -110,7 +132,10 @@ struct AvrDaemonBackend {
     storage: AvrStorage,
     ssrf_policy: avr_protocol::ssrf::SsrfPolicy,
     live_hub: SendspinLiveHub,
-    inner: Mutex<DaemonInner>,
+    ws_manager: SendspinWsSessionManager,
+    live_control: Arc<LiveRuntimeControl>,
+    shared_drift: Arc<std::sync::Mutex<VideoDriftController>>,
+    inner: Arc<Mutex<DaemonInner>>,
     ws_tx: broadcast::Sender<WsEnvelope>,
 }
 
@@ -142,6 +167,7 @@ impl AvrDaemonBackend {
             g.ma_bridge.on_cinema_session_stop();
             sid
         };
+        self.ws_manager.disconnect_all().await;
         if let Some(sid) = released_sid {
             self.broadcast(
                 "session.released",
@@ -196,6 +222,11 @@ impl AvrDaemonBackend {
                 g.ma_bridge.on_cinema_session_stop();
             } else if let Some(ref s) = g.active_session {
                 let is_truehd = s.source_codec.eq_ignore_ascii_case("truehd");
+                let (drift_us, ppm) = self
+                    .shared_drift
+                    .lock()
+                    .map(|d| (d.last_drift_us(), d.current_ppm()))
+                    .unwrap_or((0, 0.0));
                 telemetry_to_send = Some((
                     s.session_id.clone(),
                     avr_protocol::TelemetrySessionPayload {
@@ -210,8 +241,8 @@ impl AvrDaemonBackend {
                         ),
                         fallback_active: false,
                         fallback_reason: None,
-                        drift_us: g.dsp.drift.last_drift_us(),
-                        resampler_ppm: g.dsp.drift.current_ppm(),
+                        drift_us,
+                        resampler_ppm: ppm,
                         dsp_group_delay_us: g.dsp.dsp_group_delay_us(),
                         master_volume: g.master_volume,
                         muted: g.muted,
@@ -263,6 +294,7 @@ impl AvrDaemonBackend {
         }
 
         if let Some((sid, reason)) = released {
+            self.ws_manager.disconnect_all().await;
             self.broadcast(
                 "session.released",
                 Some(sid),
@@ -329,14 +361,19 @@ impl ControlPlaneBackend for AvrDaemonBackend {
                 } else {
                     (None, "idle".to_string(), None, None, None)
                 };
+            let (drift_us, ppm) = self
+                .shared_drift
+                .lock()
+                .map(|d| (d.last_drift_us(), d.current_ppm()))
+                .unwrap_or((0, 0.0));
             AvrStatusResponse {
                 session_id,
                 state,
                 codec_active,
                 renderer_mode,
                 active_decode_chain: decode_chain,
-                drift_us: g.dsp.drift.last_drift_us(),
-                resampler_ppm: g.dsp.drift.current_ppm(),
+                drift_us,
+                resampler_ppm: ppm,
                 dsp_group_delay_us: g.dsp.dsp_group_delay_us(),
                 master_volume: g.master_volume,
                 muted: g.muted,
@@ -422,8 +459,61 @@ impl ControlPlaneBackend for AvrDaemonBackend {
         req: SessionStartRequest,
     ) -> BoxFuture<'_, Result<SessionStartOkPayload, BackendError>> {
         Box::pin(async move {
+            let (ws_endpoints, server_id, room_name) = {
+                let g = self.inner.lock().await;
+                if g.active_sweep.is_some() {
+                    return Err(BackendError::new(
+                        StatusCode::CONFLICT,
+                        "calibration_in_progress",
+                        "Calibration sweep is currently in progress",
+                    ));
+                }
+                if let Some(ref existing) = g.active_session {
+                    if existing.session_id != session_id && !req.force_takeover {
+                        return Err(BackendError::new(
+                            StatusCode::CONFLICT,
+                            "session_busy",
+                            format!("Room is active with session {}", existing.session_id),
+                        ));
+                    }
+                }
+                (
+                    g.ws_endpoints.clone(),
+                    g.persisted.server_id.clone(),
+                    g.persisted.room_profile.room_name.clone(),
+                )
+            };
+
+            let connected_ws = if !ws_endpoints.is_empty() {
+                let inner_hb = self.inner.clone();
+                let rt_handle = tokio::runtime::Handle::current();
+                self.ws_manager
+                    .connect_all(
+                        &ws_endpoints,
+                        &server_id,
+                        &room_name,
+                        &self.ssrf_policy,
+                        &self.live_hub,
+                        Arc::new(move |cid, skew_us, _underruns| {
+                            let inner_ref = inner_hb.clone();
+                            rt_handle.spawn(async move {
+                                let mut g = inner_ref.lock().await;
+                                g.sendspin.record_heartbeat(&cid, skew_us, Instant::now());
+                            });
+                        }),
+                    )
+                    .await
+            } else {
+                Vec::new()
+            };
+
             let mut g = self.inner.lock().await;
+            for cid in &connected_ws {
+                g.sendspin.mark_online(cid, true);
+            }
             if g.active_sweep.is_some() {
+                drop(g);
+                self.ws_manager.disconnect_all().await;
                 return Err(BackendError::new(
                     StatusCode::CONFLICT,
                     "calibration_in_progress",
@@ -431,18 +521,23 @@ impl ControlPlaneBackend for AvrDaemonBackend {
                 ));
             }
             if !g.sendspin.critical_front_roles_online() {
+                drop(g);
+                self.ws_manager.disconnect_all().await;
                 return Err(BackendError::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "speaker_offline_critical",
-                    "Critical front-stage speakers (FL/FC/FR) are offline",
+                    "Configured speakers are offline",
                 ));
             }
             if let Some(ref existing) = g.active_session {
                 if existing.session_id != session_id && !req.force_takeover {
+                    let existing_id = existing.session_id.clone();
+                    drop(g);
+                    self.ws_manager.disconnect_all().await;
                     return Err(BackendError::new(
                         StatusCode::CONFLICT,
                         "session_busy",
-                        format!("Room is active with session {}", existing.session_id),
+                        format!("Room is active with session {}", existing_id),
                     ));
                 }
             }
@@ -450,11 +545,20 @@ impl ControlPlaneBackend for AvrDaemonBackend {
             if g.ma_bridge.on_cinema_session_start() {
                 g.sendspin.stream_clear_all();
             }
-            g.dsp.drift.reset();
+            if let Ok(mut d) = self.shared_drift.lock() {
+                d.reset();
+            }
+            self.live_control.set_target_ppm(0.0);
             let codec = req.source_codec.unwrap_or_else(|| "flac".to_string());
             info!(
-                "session.start accepted session_id={} client_id={} codec={} target_pts_us={} force_takeover={}",
-                session_id, client_id, codec, req.target_pts_us, req.force_takeover
+                "session.start accepted session_id={} client_id={} codec={} audio_stream={} target_pts_us={} force_takeover={} ws_peers={}",
+                session_id,
+                client_id,
+                codec,
+                req.audio_stream_index,
+                req.target_pts_us,
+                req.force_takeover,
+                connected_ws.len()
             );
             g.active_session = Some(ActiveCinemaSession {
                 session_id,
@@ -462,6 +566,7 @@ impl ControlPlaneBackend for AvrDaemonBackend {
                 barrier_seq: 1,
                 state: "starting".to_string(),
                 source_codec: codec,
+                audio_stream_index: req.audio_stream_index,
                 stream_url: req.stream_url,
                 jellyfin_token: req.jellyfin_token,
                 target_pts_us: req.target_pts_us,
@@ -501,23 +606,29 @@ impl ControlPlaneBackend for AvrDaemonBackend {
         _req: SessionStopRequest,
     ) -> BoxFuture<'_, Result<SessionStopOkPayload, BackendError>> {
         Box::pin(async move {
-            let mut g = self.inner.lock().await;
-            if let Some(ref s) = g.active_session {
-                if !session_id.is_empty() && s.session_id != session_id {
-                    return Ok(SessionStopOkPayload { stopped: false });
+            let stopped = {
+                let mut g = self.inner.lock().await;
+                if let Some(ref s) = g.active_session {
+                    if !session_id.is_empty() && s.session_id != session_id {
+                        return Ok(SessionStopOkPayload { stopped: false });
+                    }
                 }
+                if let Some(p) = g.active_pipeline.take() {
+                    p.stop();
+                }
+                if let Some(mut s) = g.active_session.take() {
+                    info!("session.stop session_id={} reason={}", s.session_id, _req.reason);
+                    s.jellyfin_token = None;
+                }
+                g.sendspin.stream_clear_all();
+                self.live_hub.broadcast_stream_clear();
+                g.ma_bridge.on_cinema_session_stop();
+                true
+            };
+            if stopped {
+                self.ws_manager.disconnect_all().await;
             }
-            if let Some(p) = g.active_pipeline.take() {
-                p.stop();
-            }
-            if let Some(mut s) = g.active_session.take() {
-                info!("session.stop session_id={} reason={}", s.session_id, _req.reason);
-                s.jellyfin_token = None;
-            }
-            g.sendspin.stream_clear_all();
-            self.live_hub.broadcast_stream_clear();
-            g.ma_bridge.on_cinema_session_stop();
-            Ok(SessionStopOkPayload { stopped: true })
+            Ok(SessionStopOkPayload { stopped })
         })
     }
 
@@ -560,6 +671,7 @@ impl ControlPlaneBackend for AvrDaemonBackend {
             if let Some(codec) = req.source_codec {
                 s.source_codec = codec;
             }
+            s.audio_stream_index = req.audio_stream_index;
             if let Some(tok) = req.jellyfin_token {
                 s.jellyfin_token = Some(tok);
             }
@@ -615,7 +727,7 @@ impl ControlPlaneBackend for AvrDaemonBackend {
                 prev.cancel();
             }
             let now_us = clock_boottime_us();
-            let (_t_dac_0, t_play_avr_us, breakdown) = compute_causal_launch(
+            let (t_dac_0, t_play_avr_us, breakdown) = compute_causal_launch(
                 now_us,
                 40_000,
                 dsp_delay_us,
@@ -624,10 +736,13 @@ impl ControlPlaneBackend for AvrDaemonBackend {
                 0,
                 40_000,
             );
-            g.dsp.drift.reset();
-            g.dsp.drift.record_emitted(t_play_avr_us, req.actual_pts_us);
+            if let Ok(mut d) = self.shared_drift.lock() {
+                d.reset();
+                d.record_emitted(t_play_avr_us, req.actual_pts_us);
+            }
+            self.live_control.set_target_ppm(0.0);
 
-            // Launch dedicated OS ingest -> spatial -> DSP -> Sendspin Noise TCP thread
+            // Launch dedicated OS ingest -> spatial -> drift -> DSP -> Sendspin thread
             let launch_params = {
                 let Some(ref s) = g.active_session else {
                     return Err(BackendError::new(
@@ -639,9 +754,12 @@ impl ControlPlaneBackend for AvrDaemonBackend {
                 PipelineLaunchParams {
                     stream_url: s.stream_url.clone(),
                     jellyfin_token: s.jellyfin_token.clone(),
+                    audio_stream_index: s.audio_stream_index,
                     source_codec: codec.clone(),
                     start_pts_us: req.actual_pts_us,
+                    t_dac_0_avr_us: t_dac_0,
                     t_play_avr_us,
+                    sendspin_buffer_us: DEFAULT_SENDSPIN_BUFFER_US,
                     room_profile: g.persisted.room_profile.clone(),
                     eq_profile: g.active_eq_profile.clone(),
                     max_safe_volume: DEFAULT_MAX_SAFE_VOLUME,
@@ -650,6 +768,8 @@ impl ControlPlaneBackend for AvrDaemonBackend {
                     eq_bypass: g.dsp.eq_bypass(),
                     ssrf_policy: self.ssrf_policy.clone(),
                     live_hub: self.live_hub.clone(),
+                    live_control: Some(self.live_control.clone()),
+                    shared_drift: Some(self.shared_drift.clone()),
                 }
             };
             g.active_pipeline = Some(spawn_session_pipeline(launch_params));
@@ -681,6 +801,10 @@ impl ControlPlaneBackend for AvrDaemonBackend {
         req: PlaybackPauseRequest,
     ) -> BoxFuture<'_, Result<PlaybackPauseOkPayload, BackendError>> {
         Box::pin(async move {
+            info!(
+                "playback.pause session_id={} barrier_seq={} flush={}",
+                session_id, req.barrier_seq, req.flush
+            );
             let mut g = self.inner.lock().await;
             if let Some(ref mut s) = g.active_session {
                 if s.session_id == session_id {
@@ -732,20 +856,29 @@ impl ControlPlaneBackend for AvrDaemonBackend {
     ) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             let now_us = clock_boottime_us();
-            let resync = {
+            let valid_session = {
                 let mut g = self.inner.lock().await;
                 let Some(ref mut s) = g.active_session else { return };
                 if s.session_id != session_id || payload.barrier_seq != s.barrier_seq {
-                    return;
+                    false
+                } else {
+                    s.last_heartbeat = Instant::now();
+                    true
                 }
-                s.last_heartbeat = Instant::now();
-                let (drift_us, _ppm, emit) = g.dsp.drift.on_video_timing(
+            };
+            if !valid_session {
+                return;
+            }
+            let resync = {
+                let Ok(mut d) = self.shared_drift.lock() else { return };
+                let (drift_us, ppm, emit) = d.on_video_timing(
                     payload.media_pts_us,
                     payload.visible_avr_us,
                     payload.clock_uncertainty_us,
                     now_us,
                     0.5,
                 );
+                self.live_control.set_target_ppm(ppm);
                 if emit {
                     Some((payload.barrier_seq, drift_us))
                 } else {
@@ -776,6 +909,7 @@ impl ControlPlaneBackend for AvrDaemonBackend {
                 let (v, m) = g.dsp.set_volume(req.volume, req.muted);
                 g.master_volume = v;
                 g.muted = m;
+                self.live_control.set_volume(v, m);
                 (v, m, g.dsp.eq_bypass(), g.upmix_mode.clone())
             };
             self.broadcast(
@@ -804,6 +938,7 @@ impl ControlPlaneBackend for AvrDaemonBackend {
             let (delay_us, vol, muted, upmix) = {
                 let mut g = self.inner.lock().await;
                 let d = g.dsp.set_eq_bypass(req.bypass);
+                self.live_control.set_eq_bypass(req.bypass);
                 (d, g.master_volume, g.muted, g.upmix_mode.clone())
             };
             self.broadcast(
@@ -829,7 +964,11 @@ impl ControlPlaneBackend for AvrDaemonBackend {
         req: RoomSetUpmixModeRequest,
     ) -> BoxFuture<'_, Result<RoomSetUpmixModeOkPayload, BackendError>> {
         Box::pin(async move {
-            if req.mode != "native" && req.mode != "all_channel_stereo" && req.mode != "neural_height" {
+            if req.mode != "native"
+                && req.mode != "dts_height_upmix"
+                && req.mode != "all_channel_stereo"
+                && req.mode != "neural_height"
+            {
                 return Err(BackendError::new(
                     StatusCode::BAD_REQUEST,
                     "invalid_request",
@@ -1100,6 +1239,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&rec)?);
             return Ok(());
         }
+        Commands::SendspinWsPair {
+            client_id,
+            url,
+            name,
+            roles,
+            fixed_hw_delay_us,
+        } => {
+            let storage = AvrStorage::open(cfg.data_dir.clone())?;
+            let ep = SendspinWsEndpointConfig {
+                name: name.unwrap_or_else(|| client_id.clone()),
+                client_id,
+                ws_url: url,
+                roles: roles
+                    .into_iter()
+                    .map(|r| r.trim().to_ascii_uppercase())
+                    .filter(|r| !r.is_empty())
+                    .collect(),
+                fixed_hw_delay_us,
+            };
+            let (state, _keys) = storage.upsert_ws_endpoint(&cfg.room_name, ep.clone())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "paired_ws_endpoint": ep,
+                    "layout": state.room_profile.layout,
+                    "room_profile_version": state.room_profile.room_profile_version,
+                    "speakers": state.room_profile.speakers,
+                }))?
+            );
+            return Ok(());
+        }
         Commands::PairPin { token } => {
             let url = format!("http://127.0.0.1:{}/api/v1/pair/pin", cfg.port);
             let mut req = reqwest::Client::new().post(&url);
@@ -1145,16 +1315,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
 
     let mut sendspin = SendspinDownstreamBridge::new(cfg.sendspin_port);
-    // Register only Sendspin endpoints that have been provisioned in sendspin_keys.json.
-    // On a fresh/unprovisioned install (no paired physical sinks yet), sendspin stays empty so
-    // dry-run/standalone theater sessions work while still enforcing critical front-stage online
-    // checks once real FL/FC/FR sinks are provisioned via `spatialfin-avr sendspin-pair`.
-    {
+    let ws_endpoints: Vec<SendspinWsEndpointConfig> = {
         let keys_guard = keys.read().await;
+        let mut combined_ws = keys_guard.ws_endpoints.clone();
+        for env_ep in &cfg.sendspin_ws_targets {
+            if !combined_ws.iter().any(|w| w.client_id == env_ep.client_id) {
+                combined_ws.push(env_ep.clone());
+            }
+        }
         let provisioned_ids: std::collections::HashSet<&str> = keys_guard
             .endpoints
             .iter()
             .map(|e| e.client_id.as_str())
+            .chain(combined_ws.iter().map(|w| w.client_id.as_str()))
             .collect();
         let mut grouped: BTreeMap<String, (String, Vec<(String, u32)>)> = BTreeMap::new();
         for sp in &persisted.room_profile.speakers {
@@ -1171,7 +1344,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ep.online = false;
             sendspin.register_endpoint(ep);
         }
-    }
+        combined_ws
+    };
 
     let active_eq = RoomEqProfile::default();
     let dsp = TheaterDspEngine::new(
@@ -1181,16 +1355,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let ma_bridge = MusicAssistantHandoffAdapter::new(persisted.room_profile.room_name.clone());
     let live_hub = SendspinLiveHub::new();
+    let live_control = Arc::new(LiveRuntimeControl::new(0.75, false, false));
+    let shared_drift = Arc::new(std::sync::Mutex::new(VideoDriftController::default()));
 
     let (ws_tx, _) = broadcast::channel::<WsEnvelope>(256);
     let backend = Arc::new(AvrDaemonBackend {
         storage,
         ssrf_policy: cfg.ssrf_policy(),
         live_hub: live_hub.clone(),
-        inner: Mutex::new(DaemonInner {
+        ws_manager: SendspinWsSessionManager::new(),
+        live_control,
+        shared_drift,
+        inner: Arc::new(Mutex::new(DaemonInner {
             persisted: persisted.clone(),
             dsp,
             sendspin,
+            ws_endpoints,
             ma_bridge,
             active_session: None,
             active_pipeline: None,
@@ -1202,7 +1382,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             master_volume: 0.75,
             muted: false,
             upmix_mode: "native".to_string(),
-        }),
+        })),
         ws_tx: ws_tx.clone(),
     });
 

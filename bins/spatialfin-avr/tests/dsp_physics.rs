@@ -1,9 +1,10 @@
+use avr_protocol::{RoomProfileResponse, RoomSpeakerConfig};
 use spatialfin_avr::calibration_tier1::import_camilladsp_bundle;
 use spatialfin_avr::dsp::{
-    RoomEqProfile, TheaterDspEngine, VideoDriftController, DSP_BLOCK_FRAMES, LIMITER_CEILING_LINEAR,
-    LIMITER_LOOKAHEAD_US, MAX_RESAMPLER_PPM,
+    DriftMicroResampler, RoomEqProfile, TheaterDspEngine, VideoDriftController, DSP_BLOCK_FRAMES,
+    LIMITER_CEILING_LINEAR, LIMITER_LOOKAHEAD_US, MAX_RESAMPLER_PPM,
 };
-use spatialfin_avr::spatial::{LogicalAudioBlock, ROLE_FL, ROLE_LFE, ROLE_SL};
+use spatialfin_avr::spatial::{LogicalAudioBlock, ROLE_FC, ROLE_FL, ROLE_LFE, ROLE_SL};
 use spatialfin_avr::storage::default_room_profile;
 
 #[test]
@@ -112,4 +113,88 @@ pipeline:
     assert!(imported.response.ready_to_apply);
     assert!(imported.response.dsp_group_delay_us <= 100_000);
     assert!(imported.profile.channels.contains_key("FL"));
+}
+
+#[test]
+fn full_range_mono_downmix_preserves_bass_and_dialogue_and_caps_at_limiter() {
+    let profile = RoomProfileResponse {
+        schema_version: 1,
+        room_profile_version: 1,
+        room_name: "Big bedroom".to_string(),
+        layout: "1.0".to_string(),
+        lcr_screen_plane: None,
+        speakers: vec![RoomSpeakerConfig {
+            role: "MONO".to_string(),
+            client_id: "home-assistant-voice-091085".to_string(),
+            channel_index: 0,
+            transport_tier: "wifi_sendspin_ws".to_string(),
+            coord_m: vec![0.0, 0.0, -2.5],
+            fixed_hw_delay_us: 15_000,
+            room_geom_delay_us: 0,
+            trim_db: 0.0,
+            polarity_invert: false,
+            crossover_hz: 80,
+            crossover_slope_db_oct: 24,
+        }],
+    };
+    let mut dsp = TheaterDspEngine::new(&profile, RoomEqProfile::default(), 0.95);
+    dsp.set_volume(0.95, false);
+
+    // Low 50 Hz LFE/bass + 1 kHz dialogue center must both pass through cleanly
+    let mut peak = 0.0_f32;
+    for b in 0..8 {
+        let mut block = LogicalAudioBlock::silence(b * 10_000, 48_000, DSP_BLOCK_FRAMES);
+        for f in 0..DSP_BLOCK_FRAMES {
+            let idx = (b as usize * DSP_BLOCK_FRAMES + f) as f32;
+            block.channels[ROLE_LFE][f] = (2.0 * std::f32::consts::PI * 50.0 * idx / 48_000.0).sin() * 0.8;
+            block.channels[ROLE_FC][f] = (2.0 * std::f32::consts::PI * 1_000.0 * idx / 48_000.0).sin() * 0.8;
+        }
+        let out = dsp.process_block(&block);
+        assert_eq!(out.speaker_samples.len(), 1);
+        for &s in &out.speaker_samples[0].3 {
+            peak = peak.max(s.abs());
+        }
+    }
+    assert!(peak > 0.25, "Expected full-range MONO downmix peak > 0.25, got {}", peak);
+    assert!(peak <= LIMITER_CEILING_LINEAR + 1e-4);
+}
+
+#[test]
+fn drift_micro_resampler_tracks_plus_minus_100ppm_accurately_across_500_blocks() {
+    for ppm in [100.0, -100.0] {
+        let mut resampler = DriftMicroResampler::new();
+        let mut consumed_total = 0.0_f64;
+        let mut blocks_pulled = 0usize;
+        let mut sample_idx = 0usize;
+
+        while blocks_pulled < 500 {
+            let mut in_block = LogicalAudioBlock::silence(0, 48_000, DSP_BLOCK_FRAMES);
+            for f in 0..DSP_BLOCK_FRAMES {
+                in_block.channels[ROLE_FL][f] =
+                    (2.0 * std::f32::consts::PI * 440.0 * sample_idx as f32 / 48_000.0).sin() * 0.5;
+                sample_idx += 1;
+            }
+            resampler.push_block(&in_block);
+            while let Some((out_b, consumed)) = resampler.pull_480_frames(ppm, 0) {
+                consumed_total += consumed;
+                blocks_pulled += 1;
+                for &s in &out_b.channels[ROLE_FL] {
+                    assert!(s.is_finite() && s.abs() <= 0.6);
+                }
+                if blocks_pulled >= 500 {
+                    break;
+                }
+            }
+        }
+
+        let nominal = 500.0 * DSP_BLOCK_FRAMES as f64;
+        let expected = nominal * (1.0 + ppm * 1e-6);
+        assert!(
+            (consumed_total - expected).abs() < 1e-3,
+            "ppm={}: consumed {} vs expected {}",
+            ppm,
+            consumed_total,
+            expected
+        );
+    }
 }

@@ -103,6 +103,7 @@ pub struct SinkJitterBuffer {
     channels: usize,
     max_frames: usize,
     frames: VecDeque<f32>,
+    head_play_at_avr_us: Option<i64>,
 }
 
 impl SinkJitterBuffer {
@@ -112,19 +113,31 @@ impl SinkJitterBuffer {
             channels,
             max_frames,
             frames: VecDeque::with_capacity(max_frames * channels),
+            head_play_at_avr_us: None,
         }
     }
 
     pub fn push_interleaved(&mut self, samples: &[f32]) {
         let max_samples = self.max_frames * self.channels;
+        let sample_step_us = 1_000_000.0 / BUS_SAMPLE_RATE_HZ as f64;
         for &s in samples {
             if self.frames.len() >= max_samples {
                 for _ in 0..self.channels {
                     self.frames.pop_front();
                 }
+                if let Some(ref mut ts) = self.head_play_at_avr_us {
+                    *ts += sample_step_us.round() as i64;
+                }
             }
             self.frames.push_back(s);
         }
+    }
+
+    pub fn push_timed_interleaved(&mut self, play_at_avr_us: i64, samples: &[f32]) {
+        if self.frames.is_empty() || self.head_play_at_avr_us.is_none() {
+            self.head_play_at_avr_us = Some(play_at_avr_us);
+        }
+        self.push_interleaved(samples);
     }
 
     pub fn pop_frames(&mut self, requested_frames: usize) -> Vec<f32> {
@@ -133,11 +146,64 @@ impl SinkJitterBuffer {
         for _ in 0..needed {
             out.push(self.frames.pop_front().unwrap_or(0.0));
         }
+        if self.frames.is_empty() {
+            self.head_play_at_avr_us = None;
+        } else if let Some(ref mut ts) = self.head_play_at_avr_us {
+            *ts += (requested_frames as i64) * 1_000_000 / BUS_SAMPLE_RATE_HZ as i64;
+        }
         out
+    }
+
+    /// Pops `requested_frames` honoring `play_at_avr_us` against `clock`: holds silence while
+    /// future-dated (`> +2 ms`) and discards stale frames (`> 20 ms` late).
+    pub fn pop_frames_at(
+        &mut self,
+        requested_frames: usize,
+        now_local_us: i64,
+        clock: &SinkClockFilter,
+    ) -> Vec<f32> {
+        let ch = self.channels.max(1);
+        let now_avr_us = clock.local_to_avr_us(now_local_us);
+        let Some(mut head_ts) = self.head_play_at_avr_us else {
+            return self.pop_frames(requested_frames);
+        };
+
+        let frame_dur_us = 1_000_000 / BUS_SAMPLE_RATE_HZ as i64;
+        // Drop stale frames if late by > 20 ms
+        while now_avr_us - head_ts > 20_000 && self.frames.len() >= ch {
+            for _ in 0..ch {
+                self.frames.pop_front();
+            }
+            head_ts += frame_dur_us;
+        }
+        if self.frames.is_empty() {
+            self.head_play_at_avr_us = None;
+            return vec![0.0; requested_frames * ch];
+        }
+        self.head_play_at_avr_us = Some(head_ts);
+
+        // Hold silence if due more than 2 ms in the future
+        let wait_us = head_ts - now_avr_us;
+        if wait_us > 2_000 {
+            let block_us = (requested_frames as i64) * 1_000_000 / BUS_SAMPLE_RATE_HZ as i64;
+            if wait_us >= block_us {
+                return vec![0.0; requested_frames * ch];
+            }
+            let silent_frames = (((wait_us as f64) * BUS_SAMPLE_RATE_HZ as f64 / 1_000_000.0).round()
+                as usize)
+                .min(requested_frames);
+            let active_frames = requested_frames - silent_frames;
+            let mut out = vec![0.0; silent_frames * ch];
+            out.extend(self.pop_frames(active_frames));
+            return out;
+        }
+
+        self.pop_frames(requested_frames)
     }
 
     pub fn stream_clear(&mut self) {
         self.frames.clear();
+        self.head_play_at_avr_us = None;
     }
 
     pub fn buffered_frames(&self) -> usize {
@@ -213,12 +279,12 @@ pub async fn run_noise_sink_client(
                             c.update(t4_us, offset);
                         }
                     }
-                    Ok(SendspinWireFrame::AudioChunk { channels: pkt_ch, pcm_s24le, .. }) => {
+                    Ok(SendspinWireFrame::AudioChunk { play_at_avr_us, channels: pkt_ch, pcm_s24le, .. }) => {
                         let ch_use = (pkt_ch as usize).clamp(MIN_SINK_CHANNELS, MAX_SINK_CHANNELS);
                         match unpack_interleaved_s24le(&pcm_s24le, ch_use) {
                             Ok(samples) => {
                                 if let Ok(mut j) = jitter.lock() {
-                                    j.push_interleaved(&samples);
+                                    j.push_timed_interleaved(play_at_avr_us, &samples);
                                 }
                             }
                             Err(e) => warn!("spatialfin-sink bad audio chunk: {}", e),

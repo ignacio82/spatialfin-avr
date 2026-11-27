@@ -1,6 +1,6 @@
 use crate::spatial::{
-    LogicalAudioBlock, LOGICAL_BUS_CHANNELS, ROLE_BL, ROLE_BR, ROLE_FL, ROLE_FR, ROLE_LFE, ROLE_SL,
-    ROLE_SR,
+    LogicalAudioBlock, LOGICAL_BUS_CHANNELS, ROLE_BL, ROLE_BR, ROLE_FC, ROLE_FL, ROLE_FR,
+    ROLE_LFE, ROLE_SL, ROLE_SR, ROLE_TBL, ROLE_TBR, ROLE_TFL, ROLE_TFR,
 };
 use avr_protocol::{
     LeadBreakdownUs, RoomProfileResponse, RoomSpeakerConfig, BUS_SAMPLE_RATE_HZ,
@@ -497,6 +497,7 @@ pub struct TheaterDspEngine {
     main_lp: Vec<Lr4Filter>,
     lfe_apf: BiquadF64,
     channels: Vec<PhysicalChannelState>,
+    has_lfe_output: bool,
     eq_profile: RoomEqProfile,
     eq_bypass: bool,
     eq_wet_gain: f32,
@@ -535,11 +536,13 @@ impl TheaterDspEngine {
             .collect::<Vec<_>>();
 
         let out_count = channels.len();
+        let has_lfe_output = channels.iter().any(|c| c.is_lfe());
         Self {
             main_hp: vec![Lr4Filter::highpass(crossover_hz, fs); LOGICAL_BUS_CHANNELS],
             main_lp: vec![Lr4Filter::lowpass(crossover_hz, fs); LOGICAL_BUS_CHANNELS],
             lfe_apf: BiquadF64::allpass_2nd(crossover_hz, fs),
             channels,
+            has_lfe_output,
             eq_profile,
             eq_bypass: false,
             eq_wet_gain: 1.0,
@@ -600,6 +603,7 @@ impl TheaterDspEngine {
                 PhysicalChannelState::new(sp.clone(), eq_cfg, eq_delay)
             })
             .collect();
+        self.has_lfe_output = self.channels.iter().any(|c| c.is_lfe());
         self.scratch_outputs = vec![vec![0.0; DSP_BLOCK_FRAMES]; self.channels.len()];
     }
 
@@ -610,8 +614,13 @@ impl TheaterDspEngine {
                 self.scratch_logical[ch].resize(frames, 0.0);
             }
             for f in 0..frames {
-                // -10 dB mains pad relative to unity discrete LFE (+10 dB LFE discrete headroom)
-                let scale = if ch == ROLE_LFE { 1.0 } else { MAINS_HEADROOM_PAD_LINEAR };
+                // Only apply the -10 dB mains headroom pad when a physical LFE* output is present
+                // (+10 dB LFE headroom); full-range mono/stereo targets downmix without attenuation.
+                let scale = if !self.has_lfe_output || ch == ROLE_LFE {
+                    1.0
+                } else {
+                    MAINS_HEADROOM_PAD_LINEAR
+                };
                 self.scratch_logical[ch][f] = input.channels[ch][f] * scale;
             }
         }
@@ -648,21 +657,24 @@ impl TheaterDspEngine {
             }
         }
 
-        // Always-on 24 dB/oct LR4 bass management + 2nd-order LFE all-pass phase alignment
-        for f in 0..frames {
-            let mut bass_sum = 0.0_f32;
-            for ch in 0..LOGICAL_BUS_CHANNELS {
-                if ch == ROLE_LFE {
-                    continue;
+        // Always-on 24 dB/oct LR4 bass management when an LFE* subwoofer output is present;
+        // skipped for full-range single-speaker / 2.0 stereo targets so < 80 Hz bass is preserved.
+        if self.has_lfe_output {
+            for f in 0..frames {
+                let mut bass_sum = 0.0_f32;
+                for ch in 0..LOGICAL_BUS_CHANNELS {
+                    if ch == ROLE_LFE {
+                        continue;
+                    }
+                    let x = self.scratch_logical[ch][f];
+                    let hp = self.main_hp[ch].process(x);
+                    let lp = self.main_lp[ch].process(x);
+                    self.scratch_logical[ch][f] = hp;
+                    bass_sum += lp;
                 }
-                let x = self.scratch_logical[ch][f];
-                let hp = self.main_hp[ch].process(x);
-                let lp = self.main_lp[ch].process(x);
-                self.scratch_logical[ch][f] = hp;
-                bass_sum += lp;
+                let lfe_aligned = self.lfe_apf.process(self.scratch_logical[ROLE_LFE][f]);
+                self.scratch_logical[ROLE_LFE][f] = lfe_aligned + bass_sum;
             }
-            let lfe_aligned = self.lfe_apf.process(self.scratch_logical[ROLE_LFE][f]);
-            self.scratch_logical[ROLE_LFE][f] = lfe_aligned + bass_sum;
         }
 
         // Perceptual volume curve (quadratic taper, 0 when muted)
@@ -701,9 +713,17 @@ impl TheaterDspEngine {
             // Compute pre-limiter sample + track lookahead peaks (mains-linked, LFE-decoupled)
             for idx in 0..num_ch {
                 let ch = &mut self.channels[idx];
-                let logical_idx = crate::spatial::role_to_logical_index(&ch.config.role)
-                    .unwrap_or(ROLE_FL);
-                let raw_in = self.scratch_logical[logical_idx][f];
+                let raw_in = if ch.config.role.eq_ignore_ascii_case("MONO") {
+                    downmix_mono_sample(&self.scratch_logical, f)
+                } else if ch.config.role.eq_ignore_ascii_case("STEREO_L") {
+                    downmix_stereo_left_sample(&self.scratch_logical, f)
+                } else if ch.config.role.eq_ignore_ascii_case("STEREO_R") {
+                    downmix_stereo_right_sample(&self.scratch_logical, f)
+                } else {
+                    let logical_idx = crate::spatial::role_to_logical_index(&ch.config.role)
+                        .unwrap_or(ROLE_FL);
+                    self.scratch_logical[logical_idx][f]
+                };
 
                 // Wet path (biquads + optional FIR)
                 let mut wet_sample = raw_in;
@@ -794,5 +814,165 @@ impl TheaterDspEngine {
             frames,
             speaker_samples,
         }
+    }
+}
+
+#[inline]
+fn downmix_mono_sample(logical: &[Vec<f32>], f: usize) -> f32 {
+    let fl = logical[ROLE_FL][f];
+    let fr = logical[ROLE_FR][f];
+    let fc = logical[ROLE_FC][f];
+    let lfe = logical[ROLE_LFE][f];
+    let sl = logical[ROLE_SL][f];
+    let sr = logical[ROLE_SR][f];
+    let bl = logical[ROLE_BL][f];
+    let br = logical[ROLE_BR][f];
+    let tfl = logical[ROLE_TFL][f];
+    let tfr = logical[ROLE_TFR][f];
+    let tbl = logical[ROLE_TBL][f];
+    let tbr = logical[ROLE_TBR][f];
+    // ITU-R BS.775-3 / cinema-safe mono downmix preserving dialogue + full-range LFE gently
+    0.35 * (fl + fr)
+        + 0.50 * fc
+        + 0.25 * (sl + sr + bl + br)
+        + 0.18 * (tfl + tfr + tbl + tbr)
+        + 0.25 * lfe
+}
+
+#[inline]
+fn downmix_stereo_left_sample(logical: &[Vec<f32>], f: usize) -> f32 {
+    0.50 * logical[ROLE_FL][f]
+        + 0.3536 * logical[ROLE_FC][f]
+        + 0.3536 * (logical[ROLE_SL][f] + logical[ROLE_BL][f])
+        + 0.25 * (logical[ROLE_TFL][f] + logical[ROLE_TBL][f])
+        + 0.20 * logical[ROLE_LFE][f]
+}
+
+#[inline]
+fn downmix_stereo_right_sample(logical: &[Vec<f32>], f: usize) -> f32 {
+    0.50 * logical[ROLE_FR][f]
+        + 0.3536 * logical[ROLE_FC][f]
+        + 0.3536 * (logical[ROLE_SR][f] + logical[ROLE_BR][f])
+        + 0.25 * (logical[ROLE_TFR][f] + logical[ROLE_TBR][f])
+        + 0.20 * logical[ROLE_LFE][f]
+}
+
+#[inline]
+fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    if t.abs() < 1e-7 {
+        return p1;
+    }
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+/// Zero-allocation 12-channel cubic-Hermite continuous drift micro-resampler (`±100 ppm`).
+pub struct DriftMicroResampler {
+    ring: Vec<VecDeque<f32>>,
+    frac_pos: f64,
+    out_channels: Vec<Vec<f32>>,
+}
+
+impl Default for DriftMicroResampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DriftMicroResampler {
+    pub fn new() -> Self {
+        let mut ring = Vec::with_capacity(LOGICAL_BUS_CHANNELS);
+        for _ in 0..LOGICAL_BUS_CHANNELS {
+            let mut dq = VecDeque::with_capacity(4096);
+            dq.push_back(0.0); // Preload past-1 sample so ring[ch][1] is frame 0
+            ring.push(dq);
+        }
+        Self {
+            ring,
+            frac_pos: 0.0,
+            out_channels: vec![vec![0.0; DSP_BLOCK_FRAMES]; LOGICAL_BUS_CHANNELS],
+        }
+    }
+
+    pub fn reset(&mut self) {
+        for dq in &mut self.ring {
+            dq.clear();
+            dq.push_back(0.0);
+        }
+        self.frac_pos = 0.0;
+    }
+
+    pub fn buffered_frames(&self) -> usize {
+        self.ring[0].len().saturating_sub(1)
+    }
+
+    pub fn can_pull_480(&self) -> bool {
+        // Max step is 1.0001; over 480 frames need up to 480.05 + index 3 -> 486 elements in ring
+        self.ring[0].len() >= DSP_BLOCK_FRAMES + 6
+    }
+
+    pub fn push_block(&mut self, block: &LogicalAudioBlock) {
+        let chs = block.channels.len().min(LOGICAL_BUS_CHANNELS);
+        for ch in 0..chs {
+            self.ring[ch].extend(&block.channels[ch][..block.frames]);
+        }
+        for ch in chs..LOGICAL_BUS_CHANNELS {
+            let next_len = self.ring[ch].len() + block.frames;
+            self.ring[ch].resize(next_len, 0.0);
+        }
+    }
+
+    pub fn push_silence(&mut self, frames: usize) {
+        for ch in 0..LOGICAL_BUS_CHANNELS {
+            let next_len = self.ring[ch].len() + frames;
+            self.ring[ch].resize(next_len, 0.0);
+        }
+    }
+
+    /// Returns `Some((480-frame LogicalAudioBlock, exact_input_frames_consumed))` when enough
+    /// lookahead frames are buffered, or `None` if more input frames should be decoded first.
+    pub fn pull_480_frames(&mut self, ppm: f64, out_pts_us: i64) -> Option<(LogicalAudioBlock, f64)> {
+        if !self.can_pull_480() {
+            return None;
+        }
+        let clamped_ppm = ppm.clamp(-MAX_RESAMPLER_PPM, MAX_RESAMPLER_PPM);
+        let step = 1.0 + clamped_ppm * 1e-6;
+        let mut total_consumed = 0.0_f64;
+
+        for out in &mut self.out_channels {
+            if out.len() != DSP_BLOCK_FRAMES {
+                out.resize(DSP_BLOCK_FRAMES, 0.0);
+            }
+        }
+
+        for f in 0..DSP_BLOCK_FRAMES {
+            let t = self.frac_pos as f32;
+            for ch in 0..LOGICAL_BUS_CHANNELS {
+                let dq = &self.ring[ch];
+                self.out_channels[ch][f] = catmull_rom(dq[0], dq[1], dq[2], dq[3], t);
+            }
+            self.frac_pos += step;
+            total_consumed += step;
+            while self.frac_pos >= 1.0 {
+                for ch in 0..LOGICAL_BUS_CHANNELS {
+                    self.ring[ch].pop_front();
+                }
+                self.frac_pos -= 1.0;
+            }
+        }
+
+        Some((
+            LogicalAudioBlock {
+                pts_us: out_pts_us,
+                sample_rate_hz: BUS_SAMPLE_RATE_HZ,
+                frames: DSP_BLOCK_FRAMES,
+                channels: self.out_channels.clone(),
+            },
+            total_consumed,
+        ))
     }
 }

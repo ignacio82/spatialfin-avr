@@ -91,6 +91,16 @@ impl SendspinDownstreamBridge {
         self.endpoints.insert(endpoint.client_id.clone(), endpoint);
     }
 
+    pub fn mark_online(&mut self, client_id: &str, online: bool) {
+        if let Some(ep) = self.endpoints.get_mut(client_id) {
+            ep.online = online;
+            if online {
+                ep.last_heartbeat = Instant::now();
+                ep.degraded_crossfade = false;
+            }
+        }
+    }
+
     pub fn record_heartbeat(&mut self, client_id: &str, clock_skew_us: i64, now: Instant) -> Vec<EndpointEvent> {
         let mut events = Vec::new();
         if let Some(ep) = self.endpoints.get_mut(client_id) {
@@ -144,9 +154,9 @@ impl SendspinDownstreamBridge {
         cleared
     }
 
-    /// Checks whether critical front-stage roles (`FL`, `FC`, `FR`) are online before `session.start`.
+    /// Checks whether critical front-stage roles (`FL`, `FC`, `FR`, `MONO`, `STEREO_L`, `STEREO_R`) are online before `session.start`.
     pub fn critical_front_roles_online(&self) -> bool {
-        let required = ["FL", "FC", "FR"];
+        let required = ["FL", "FC", "FR", "MONO", "STEREO_L", "STEREO_R"];
         if self.endpoints.is_empty() {
             return true;
         }
@@ -300,14 +310,23 @@ impl SendspinLiveHub {
         self.peers.lock().map(|g| g.len()).unwrap_or(0)
     }
 
-    /// Non-blocking fan-out of encrypted 24-bit interleaved PCM chunks to live TCP endpoints.
-    pub fn send_audio_chunks(
+    pub fn current_clear_seq(&self) -> u64 {
+        self.clear_seq.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Non-blocking fan-out of encrypted 24-bit interleaved PCM chunks to live endpoints,
+    /// dropping stale blocks if a `stream/clear` epoch transition occurred concurrently.
+    pub fn send_audio_chunks_for_epoch(
         &self,
+        expected_clear_seq: u64,
         pts_us: i64,
         play_at_avr_us: i64,
         packets: HashMap<String, (u32, Vec<u8>)>,
     ) {
         let Ok(g) = self.peers.lock() else { return };
+        if self.clear_seq.load(std::sync::atomic::Ordering::SeqCst) != expected_clear_seq {
+            return;
+        }
         for (client_id, (channels, pcm_s24le)) in packets {
             if let Some(tx) = g.get(&client_id) {
                 let _ = tx.try_send(avr_protocol::sendspin_wire::SendspinWireFrame::AudioChunk {
@@ -321,18 +340,32 @@ impl SendspinLiveHub {
         }
     }
 
+    /// Non-blocking fan-out of encrypted 24-bit interleaved PCM chunks to live TCP endpoints.
+    pub fn send_audio_chunks(
+        &self,
+        pts_us: i64,
+        play_at_avr_us: i64,
+        packets: HashMap<String, (u32, Vec<u8>)>,
+    ) {
+        self.send_audio_chunks_for_epoch(self.current_clear_seq(), pts_us, play_at_avr_us, packets);
+    }
+
     /// Broadcasts `StreamClear` to every live endpoint immediately (`< 15 ms` stop flush).
     pub fn broadcast_stream_clear(&self) -> u64 {
+        let Ok(g) = self.peers.lock() else {
+            return self
+                .clear_seq
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+        };
         let seq = self
             .clear_seq
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
-        if let Ok(g) = self.peers.lock() {
-            for tx in g.values() {
-                let _ = tx.try_send(avr_protocol::sendspin_wire::SendspinWireFrame::StreamClear {
-                    seq,
-                });
-            }
+        for tx in g.values() {
+            let _ = tx.try_send(avr_protocol::sendspin_wire::SendspinWireFrame::StreamClear {
+                seq,
+            });
         }
         seq
     }
