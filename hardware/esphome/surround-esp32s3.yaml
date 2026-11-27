@@ -1,0 +1,30 @@
+# DIY Hobbyist Optional (Soldering Required): ESP32-S3-16R8 + PCM5102A
+# NOTE: ESP32-S3 is 2.4 GHz-only (degraded wireless density; keep Galaxy XR on 6 GHz).
+# MANDATORY HARDWARE: Solder an external ~10 kOhm pull-down resistor from PCM5102A XSMT to GND.
+# Conflict-free GPIOs avoid Octal-PSRAM pins GPIO26-37.
+
+esphome:
+  name: spk-surround-s3
+  friendly_name: "Theater Surround (ESP32-S3 2.4GHz)"
+
+esp32:
+  variant: esp32s3
+  framework:
+    type: esp-idf
+
+wifi:
+  ssid: !secret wifi_24ghz_ssid
+  password: !secret wifi_24ghz_password
+  power_save_mode: none
+
+substitutions:
+  i2s_bclk_pin: GPIO4
+  i2s_lrclk_pin: GPIO5
+  i2s_dout_pin: GPIO6
+  dac_xsmt_mute_pin: GPIO7
+
+output:
+  - platform: gpio
+    id: dac_xsmt_mute
+    pin: ${dac_xsmt_mute_pin}
+    inverted: false

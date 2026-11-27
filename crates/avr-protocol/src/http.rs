@@ -1,0 +1,732 @@
+use crate::auth::{AuthError, AuthManager, PairedClientRecord};
+use crate::ssrf::SsrfPolicy;
+use crate::{
+    validate_calibration_chime, AvrStatusResponse, CalibrationApplyRequest,
+    CalibrationApplyResponse, CalibrationBundleResponse, CalibrationCenterSnapOkPayload,
+    CalibrationCenterSnapPayload, CalibrationChimeRequest, CalibrationRevertResponse,
+    CalibrationSweepAbortResponse, CalibrationSweepStartRequest, CalibrationSweepStartResponse,
+    CalibrationSweepUploadMetadata, CalibrationSweepUploadResponse, ClientRevokeResponse,
+    HealthResponse, HelloOkPayload, HttpErrorResponse, PairClaimRequest, PairClaimResponse,
+    PairPinResponse, PlaybackLoadOkPayload, PlaybackLoadRequest, PlaybackPauseOkPayload,
+    PlaybackPauseRequest, PlaybackReadyOkPayload, PlaybackReadyRequest, PlaybackStallRequest,
+    PlaybackVideoTimingPayload, RoomProfileResponse, RoomSetEqBypassOkPayload,
+    RoomSetEqBypassRequest, RoomSetUpmixModeOkPayload, RoomSetUpmixModeRequest,
+    RoomSetVolumeOkPayload, RoomSetVolumeRequest, SessionHeartbeatPayload, SessionStartOkPayload,
+    SessionStartRequest, SessionStopOkPayload, SessionStopRequest, WsEnvelope,
+    MAX_MULTIPART_UPLOAD_BYTES, PROTOCOL_VERSION,
+};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{broadcast, Mutex};
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+#[derive(Debug, Clone)]
+pub struct BackendError {
+    pub status: StatusCode,
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
+    pub details: Option<serde_json::Value>,
+}
+
+impl BackendError {
+    pub fn new(status: StatusCode, code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code: code.into(),
+            message: message.into(),
+            retryable: false,
+            details: None,
+        }
+    }
+
+    pub fn retryable(mut self) -> Self {
+        self.retryable = true;
+        self
+    }
+
+    pub fn into_http_response(self) -> Response {
+        (
+            self.status,
+            Json(HttpErrorResponse {
+                error_code: self.code,
+                message: self.message,
+                retryable: self.retryable,
+                details: self.details,
+            }),
+        )
+            .into_response()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UploadedSweepFiles {
+    pub sweep_id: String,
+    pub wav_path: PathBuf,
+    pub umik_cal_txt: Option<String>,
+    pub metadata: CalibrationSweepUploadMetadata,
+}
+
+#[derive(Debug, Clone)]
+pub struct UploadedBundleFiles {
+    pub config_yaml: String,
+    pub fir_wavs: Vec<(String, Vec<u8>)>,
+}
+
+/// Core server backend implemented by `bins/spatialfin-avr` (or mocks in unit tests).
+pub trait ControlPlaneBackend: Send + Sync {
+    fn info(&self) -> BoxFuture<'_, HelloOkPayload>;
+    fn status(&self) -> BoxFuture<'_, AvrStatusResponse>;
+    fn get_room_profile(&self) -> BoxFuture<'_, (RoomProfileResponse, String)>;
+    fn put_room_profile(
+        &self,
+        if_match: Option<String>,
+        profile: RoomProfileResponse,
+    ) -> BoxFuture<'_, Result<(RoomProfileResponse, String), BackendError>>;
+
+    fn on_clients_changed(&self, clients: Vec<PairedClientRecord>) -> BoxFuture<'_, ()>;
+    fn is_cinema_session_active(&self) -> BoxFuture<'_, bool>;
+
+    // WS session/playback RPC hooks
+    fn session_start(
+        &self,
+        client_id: String,
+        session_id: String,
+        req: SessionStartRequest,
+    ) -> BoxFuture<'_, Result<SessionStartOkPayload, BackendError>>;
+    fn session_heartbeat(
+        &self,
+        session_id: String,
+        payload: SessionHeartbeatPayload,
+    ) -> BoxFuture<'_, ()>;
+    fn session_stop(
+        &self,
+        session_id: String,
+        req: SessionStopRequest,
+    ) -> BoxFuture<'_, Result<SessionStopOkPayload, BackendError>>;
+    fn playback_load(
+        &self,
+        session_id: String,
+        req: PlaybackLoadRequest,
+    ) -> BoxFuture<'_, Result<PlaybackLoadOkPayload, BackendError>>;
+    fn playback_ready(
+        &self,
+        session_id: String,
+        req: PlaybackReadyRequest,
+    ) -> BoxFuture<'_, Result<PlaybackReadyOkPayload, BackendError>>;
+    fn playback_pause(
+        &self,
+        session_id: String,
+        req: PlaybackPauseRequest,
+    ) -> BoxFuture<'_, Result<PlaybackPauseOkPayload, BackendError>>;
+    fn playback_stall(
+        &self,
+        session_id: String,
+        req: PlaybackStallRequest,
+    ) -> BoxFuture<'_, Result<(), BackendError>>;
+    fn playback_video_timing(
+        &self,
+        session_id: String,
+        payload: PlaybackVideoTimingPayload,
+    ) -> BoxFuture<'_, ()>;
+
+    // Room controls
+    fn set_volume(
+        &self,
+        req: RoomSetVolumeRequest,
+    ) -> BoxFuture<'_, Result<RoomSetVolumeOkPayload, BackendError>>;
+    fn set_eq_bypass(
+        &self,
+        req: RoomSetEqBypassRequest,
+    ) -> BoxFuture<'_, Result<RoomSetEqBypassOkPayload, BackendError>>;
+    fn set_upmix_mode(
+        &self,
+        req: RoomSetUpmixModeRequest,
+    ) -> BoxFuture<'_, Result<RoomSetUpmixModeOkPayload, BackendError>>;
+
+    // Calibration controls
+    fn play_chime(&self, req: CalibrationChimeRequest) -> BoxFuture<'_, Result<(), BackendError>>;
+    fn play_center_snap(
+        &self,
+        req: CalibrationCenterSnapPayload,
+    ) -> BoxFuture<'_, Result<CalibrationCenterSnapOkPayload, BackendError>>;
+    fn start_sweep(
+        &self,
+        req: CalibrationSweepStartRequest,
+    ) -> BoxFuture<'_, Result<CalibrationSweepStartResponse, BackendError>>;
+    fn abort_sweep(
+        &self,
+        sweep_id: String,
+    ) -> BoxFuture<'_, Result<CalibrationSweepAbortResponse, BackendError>>;
+    fn upload_sweep(
+        &self,
+        files: UploadedSweepFiles,
+    ) -> BoxFuture<'_, Result<CalibrationSweepUploadResponse, BackendError>>;
+    fn upload_bundle(
+        &self,
+        bundle: UploadedBundleFiles,
+    ) -> BoxFuture<'_, Result<CalibrationBundleResponse, BackendError>>;
+    fn apply_calibration(
+        &self,
+        req: CalibrationApplyRequest,
+    ) -> BoxFuture<'_, Result<CalibrationApplyResponse, BackendError>>;
+    fn revert_calibration(&self) -> BoxFuture<'_, Result<CalibrationRevertResponse, BackendError>>;
+}
+
+pub struct ControlPlaneState {
+    pub started_at: Instant,
+    pub advertised_host: String,
+    pub advertised_port: u16,
+    pub use_tls: bool,
+    pub temp_dir: PathBuf,
+    pub ssrf_policy: SsrfPolicy,
+    pub auth: Mutex<AuthManager>,
+    pub backend: Arc<dyn ControlPlaneBackend>,
+    pub ws_events_tx: broadcast::Sender<WsEnvelope>,
+    pub ws_observer_count: std::sync::atomic::AtomicUsize,
+}
+
+pub fn build_router(state: Arc<ControlPlaneState>) -> Router {
+    Router::new()
+        .route("/health", get(health_handler))
+        .route("/api/v1/info", get(info_handler))
+        .route("/api/v1/pair/pin", post(pair_pin_handler))
+        .route("/api/v1/pair/claim", post(pair_claim_handler))
+        .route("/api/v1/clients/{client_id}", delete(revoke_client_handler))
+        .route("/api/v1/status", get(status_handler))
+        .route("/api/v1/room/profile", get(get_room_profile_handler).put(put_room_profile_handler))
+        .route("/api/v1/calibration/chime", post(calibration_chime_handler))
+        .route("/api/v1/calibration/center-snap", post(calibration_center_snap_handler))
+        .route("/api/v1/calibration/sweeps", post(calibration_sweep_start_handler))
+        .route("/api/v1/calibration/sweeps/{sweep_id}", delete(calibration_sweep_abort_handler))
+        .route(
+            "/api/v1/calibration/sweeps/{sweep_id}/upload",
+            post(calibration_sweep_upload_handler)
+                .layer(DefaultBodyLimit::max(MAX_MULTIPART_UPLOAD_BYTES as usize + 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/calibration/bundles",
+            post(calibration_bundle_upload_handler)
+                .layer(DefaultBodyLimit::max(MAX_MULTIPART_UPLOAD_BYTES as usize + 1024 * 1024)),
+        )
+        .route("/api/v1/calibration/apply", post(calibration_apply_handler))
+        .route("/api/v1/calibration/revert", post(calibration_revert_handler))
+        .route("/ws/v1/control", get(crate::ws::ws_upgrade_handler))
+        .with_state(state)
+}
+
+pub async fn authorize_headers(
+    state: &ControlPlaneState,
+    headers: &HeaderMap,
+) -> Result<String, Response> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or("");
+    let auth = state.auth.lock().await;
+    auth.verify_bearer(token).ok_or_else(|| {
+        BackendError::new(
+            StatusCode::UNAUTHORIZED,
+            "auth_invalid",
+            "Missing or invalid Bearer token",
+        )
+        .into_http_response()
+    })
+}
+
+async fn health_handler(State(state): State<Arc<ControlPlaneState>>) -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "ok".to_string(),
+        uptime_s: state.started_at.elapsed().as_secs(),
+    })
+}
+
+async fn info_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    Json(state.backend.info().await).into_response()
+}
+
+async fn pair_pin_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    let mut auth = state.auth.lock().await;
+    match auth.arm_pin(&state.advertised_host, state.advertised_port, state.use_tls) {
+        Ok((pin, qr_uri, expires_at_s)) => Json(PairPinResponse {
+            pin,
+            qr_uri,
+            expires_at_s,
+        })
+        .into_response(),
+        Err(AuthError::PairingDisabled) => BackendError::new(
+            StatusCode::FORBIDDEN,
+            "pairing_disabled",
+            "Pairing is disabled while static SPATIALFIN_AVR_TOKEN is configured",
+        )
+        .into_http_response(),
+        Err(_) => BackendError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "Failed to arm pairing PIN",
+        )
+        .into_http_response(),
+    }
+}
+
+async fn pair_claim_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    extensions: axum::http::Extensions,
+    Json(req): Json<PairClaimRequest>,
+) -> Response {
+    let peer_ip = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip())
+        .unwrap_or_else(|| IpAddr::from([127, 0, 0, 1]));
+
+    let (token, server_id, clients_snapshot) = {
+        let mut auth = state.auth.lock().await;
+        match auth.claim_pin(peer_ip, &req.pin, &req.client_id, &req.client_name) {
+            Ok((tok, _rec)) => (tok, auth.server_id().to_string(), auth.paired_clients()),
+            Err(AuthError::PairingDisabled) => {
+                return BackendError::new(
+                    StatusCode::FORBIDDEN,
+                    "pairing_disabled",
+                    "Pairing is disabled while static SPATIALFIN_AVR_TOKEN is configured",
+                )
+                .into_http_response();
+            }
+            Err(AuthError::RateLimited { retry_after_s }) => {
+                let mut resp = BackendError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
+                    "Too many failed pairing attempts",
+                )
+                .retryable()
+                .into_http_response();
+                if let Ok(val) = HeaderValue::from_str(&retry_after_s.to_string()) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, val);
+                }
+                return resp;
+            }
+            Err(AuthError::PinExpired) => {
+                return BackendError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "pin_expired",
+                    "Pairing PIN has expired; arm a new PIN on the AVR host",
+                )
+                .retryable()
+                .into_http_response();
+            }
+            Err(AuthError::PinInvalid) | Err(AuthError::Unauthorized) => {
+                return BackendError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "pin_invalid",
+                    "Invalid pairing PIN",
+                )
+                .into_http_response();
+            }
+        }
+    };
+
+    state.backend.on_clients_changed(clients_snapshot).await;
+    Json(PairClaimResponse {
+        avr_token: token,
+        server_id,
+        client_id: req.client_id,
+        protocol_version: PROTOCOL_VERSION,
+    })
+    .into_response()
+}
+
+async fn revoke_client_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Path(client_id): Path<String>,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    let (revoked, snapshot) = {
+        let mut auth = state.auth.lock().await;
+        let ok = auth.revoke_client(&client_id);
+        (ok, auth.paired_clients())
+    };
+    if revoked {
+        state.backend.on_clients_changed(snapshot).await;
+    }
+    Json(ClientRevokeResponse { revoked }).into_response()
+}
+
+async fn status_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    Json(state.backend.status().await).into_response()
+}
+
+async fn get_room_profile_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    let (profile, etag) = state.backend.get_room_profile().await;
+    let mut resp = Json(profile).into_response();
+    if let Ok(val) = HeaderValue::from_str(&etag) {
+        resp.headers_mut().insert(header::ETAG, val);
+    }
+    resp
+}
+
+async fn put_room_profile_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Json(profile): Json<RoomProfileResponse>,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    let if_match = headers
+        .get(header::IF_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    match state.backend.put_room_profile(if_match, profile).await {
+        Ok((updated, etag)) => {
+            let mut resp = Json(updated).into_response();
+            if let Ok(val) = HeaderValue::from_str(&etag) {
+                resp.headers_mut().insert(header::ETAG, val);
+            }
+            resp
+        }
+        Err(err) => err.into_http_response(),
+    }
+}
+
+async fn calibration_chime_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Json(req): Json<CalibrationChimeRequest>,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    if state.backend.is_cinema_session_active().await {
+        return BackendError::new(
+            StatusCode::CONFLICT,
+            "session_busy",
+            "Stop active cinema playback before running calibration chimes",
+        )
+        .into_http_response();
+    }
+    if let Err(v) = validate_calibration_chime(&req) {
+        return BackendError::new(StatusCode::BAD_REQUEST, v.code, v.message).into_http_response();
+    }
+    match state.backend.play_chime(req).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => err.into_http_response(),
+    }
+}
+
+async fn calibration_center_snap_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Json(req): Json<CalibrationCenterSnapPayload>,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    match state.backend.play_center_snap(req).await {
+        Ok(ok) => Json(ok).into_response(),
+        Err(err) => err.into_http_response(),
+    }
+}
+
+async fn calibration_sweep_start_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Json(req): Json<CalibrationSweepStartRequest>,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    if state.backend.is_cinema_session_active().await {
+        return BackendError::new(
+            StatusCode::CONFLICT,
+            "session_busy",
+            "Stop active cinema playback before starting calibration sweeps",
+        )
+        .into_http_response();
+    }
+    match state.backend.start_sweep(req).await {
+        Ok(ok) => Json(ok).into_response(),
+        Err(err) => err.into_http_response(),
+    }
+}
+
+async fn calibration_sweep_abort_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Path(sweep_id): Path<String>,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    match state.backend.abort_sweep(sweep_id).await {
+        Ok(ok) => Json(ok).into_response(),
+        Err(err) => err.into_http_response(),
+    }
+}
+
+async fn calibration_sweep_upload_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Path(sweep_id): Path<String>,
+    mut multipart: Multipart,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    if state.backend.is_cinema_session_active().await {
+        return BackendError::new(
+            StatusCode::CONFLICT,
+            "session_busy",
+            "Stop active cinema playback before uploading calibration sweeps",
+        )
+        .into_http_response();
+    }
+
+    let _ = tokio::fs::create_dir_all(&state.temp_dir).await;
+    let wav_path = state
+        .temp_dir
+        .join(format!("upload_{}_{}.wav", sweep_id, uuid::Uuid::new_v4()));
+    let mut got_wav = false;
+    let mut umik_cal_txt: Option<String> = None;
+    let mut metadata: Option<CalibrationSweepUploadMetadata> = None;
+    let mut total_bytes: u64 = 0;
+
+    while let Ok(Some(mut field)) = multipart.next_field().await {
+        let field_name = field.name().unwrap_or("").to_string();
+        match field_name.as_str() {
+            "recording_wav" => {
+                let mut file = match tokio::fs::File::create(&wav_path).await {
+                    Ok(f) => f,
+                    Err(e) => {
+                        return BackendError::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "io_error",
+                            format!("Failed creating sweep staging file: {e}"),
+                        )
+                        .into_http_response();
+                    }
+                };
+                while let Ok(Some(chunk)) = field.chunk().await {
+                    total_bytes += chunk.len() as u64;
+                    if total_bytes > MAX_MULTIPART_UPLOAD_BYTES {
+                        let _ = tokio::fs::remove_file(&wav_path).await;
+                        return BackendError::new(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "payload_too_large",
+                            "Calibration sweep upload exceeded 64 MiB cap",
+                        )
+                        .into_http_response();
+                    }
+                    if let Err(e) = file.write_all(&chunk).await {
+                        let _ = tokio::fs::remove_file(&wav_path).await;
+                        return BackendError::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "io_error",
+                            format!("Write failure: {e}"),
+                        )
+                        .into_http_response();
+                    }
+                }
+                let _ = file.flush().await;
+                got_wav = true;
+            }
+            "umik_cal_txt" => {
+                if let Ok(txt) = field.text().await {
+                    umik_cal_txt = Some(txt);
+                }
+            }
+            "metadata_json" => {
+                if let Ok(raw) = field.text().await {
+                    metadata = serde_json::from_str(&raw).ok();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !got_wav {
+        let _ = tokio::fs::remove_file(&wav_path).await;
+        return BackendError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Missing recording_wav multipart field",
+        )
+        .into_http_response();
+    }
+
+    let meta = metadata.unwrap_or(CalibrationSweepUploadMetadata {
+        mic_angle_deg: 90,
+        mic_serial: "unknown".to_string(),
+        capture_platform: "unknown".to_string(),
+    });
+    let result = state
+        .backend
+        .upload_sweep(UploadedSweepFiles {
+            sweep_id,
+            wav_path: wav_path.clone(),
+            umik_cal_txt,
+            metadata: meta,
+        })
+        .await;
+    let _ = tokio::fs::remove_file(&wav_path).await;
+
+    match result {
+        Ok(ok) => Json(ok).into_response(),
+        Err(err) => err.into_http_response(),
+    }
+}
+
+async fn calibration_bundle_upload_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    if state.backend.is_cinema_session_active().await {
+        return BackendError::new(
+            StatusCode::CONFLICT,
+            "session_busy",
+            "Stop active cinema playback before uploading calibration bundles",
+        )
+        .into_http_response();
+    }
+
+    let mut config_yaml: Option<String> = None;
+    let mut fir_wavs: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    while let Ok(Some(field)) = multipart.next_field().await {
+        let name = field.name().unwrap_or("").to_string();
+        let file_name = field.file_name().map(String::from);
+        let bytes = match field.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                return BackendError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    format!("Malformed multipart payload: {e}"),
+                )
+                .into_http_response();
+            }
+        };
+        total_bytes += bytes.len() as u64;
+        if total_bytes > MAX_MULTIPART_UPLOAD_BYTES {
+            return BackendError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "Calibration bundle upload exceeded 64 MiB cap",
+            )
+            .into_http_response();
+        }
+        if name == "config_yaml" {
+            config_yaml = String::from_utf8(bytes.to_vec()).ok();
+        } else if name == "fir_wavs" || name == "fir_wavs[]" {
+            let fname = file_name.unwrap_or_else(|| format!("fir_{}.wav", fir_wavs.len()));
+            fir_wavs.push((fname, bytes.to_vec()));
+        }
+    }
+
+    let Some(yaml) = config_yaml else {
+        return BackendError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Missing config_yaml multipart field",
+        )
+        .into_http_response();
+    };
+
+    match state
+        .backend
+        .upload_bundle(UploadedBundleFiles {
+            config_yaml: yaml,
+            fir_wavs,
+        })
+        .await
+    {
+        Ok(ok) => Json(ok).into_response(),
+        Err(err) => err.into_http_response(),
+    }
+}
+
+async fn calibration_apply_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Json(req): Json<CalibrationApplyRequest>,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    if state.backend.is_cinema_session_active().await {
+        return BackendError::new(
+            StatusCode::CONFLICT,
+            "session_busy",
+            "Stop active cinema playback before applying calibration",
+        )
+        .into_http_response();
+    }
+    match state.backend.apply_calibration(req).await {
+        Ok(ok) => Json(ok).into_response(),
+        Err(err) => err.into_http_response(),
+    }
+}
+
+async fn calibration_revert_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    if state.backend.is_cinema_session_active().await {
+        return BackendError::new(
+            StatusCode::CONFLICT,
+            "session_busy",
+            "Stop active cinema playback before reverting calibration",
+        )
+        .into_http_response();
+    }
+    match state.backend.revert_calibration().await {
+        Ok(ok) => Json(ok).into_response(),
+        Err(err) => err.into_http_response(),
+    }
+}

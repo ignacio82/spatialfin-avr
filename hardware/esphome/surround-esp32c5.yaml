@@ -1,0 +1,35 @@
+# DIY Hobbyist Optional (Soldering Required): Waveshare ESP32-C5-WIFI6-KIT + PCM5102A
+# Subject to Phase 0A 2-hour 24-bit/48 kHz FLAC soak (>= 40 KiB min free internal heap, 0 WDT).
+# MANDATORY HARDWARE: Solder an external ~10 kOhm pull-down resistor from PCM5102A XSMT to GND
+# to eliminate boot-ROM floating-GPIO thumps before firmware initializes mute_pin.
+
+esphome:
+  name: spk-surround-c5
+  friendly_name: "Theater Surround (ESP32-C5 5GHz)"
+
+esp32:
+  variant: esp32c5
+  framework:
+    type: esp-idf
+
+wifi:
+  ssid: !secret wifi_5ghz_ssid
+  password: !secret wifi_5ghz_password
+  power_save_mode: none
+
+# Conflict-free I2S + XSMT mute GPIOs (avoiding strapping/JTAG pins)
+substitutions:
+  i2s_bclk_pin: GPIO4
+  i2s_lrclk_pin: GPIO5
+  i2s_dout_pin: GPIO6
+  dac_xsmt_mute_pin: GPIO7
+
+output:
+  - platform: gpio
+    id: dac_xsmt_mute
+    pin: ${dac_xsmt_mute_pin}
+    inverted: false
+
+esphome_on_shutdown:
+  then:
+    - output.turn_off: dac_xsmt_mute

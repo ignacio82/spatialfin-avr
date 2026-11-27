@@ -1,0 +1,792 @@
+pub mod auth;
+pub mod http;
+pub mod mdns;
+pub mod sendspin_wire;
+pub mod ssrf;
+pub mod ws;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fmt;
+use zeroize::Zeroizing;
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const BUS_SAMPLE_RATE_HZ: u32 = 48_000;
+pub const DEFAULT_SENDSPIN_BUFFER_US: i64 = 600_000;
+pub const DEFAULT_MAX_SAFE_VOLUME: f64 = 0.9;
+pub const DEFAULT_HEARTBEAT_TTL_MS: u64 = 6_000;
+pub const DEFAULT_PAUSE_IDLE_RELEASE_MS: u64 = 600_000;
+pub const DEFAULT_VIDEO_TIMING_CADENCE_HZ: u32 = 2;
+pub const MAX_WS_FRAME_BYTES: usize = 256 * 1024;
+pub const MAX_MULTIPART_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_WS_OBSERVERS: usize = 16;
+pub const MAX_SPEAKER_SLOTS: usize = 16;
+pub const MAX_DSP_GROUP_DELAY_US: i64 = 100_000;
+pub const MAX_EQ_GROUP_DELAY_US: i64 = 95_000;
+pub const MAX_CALIBRATION_GAIN_DBFS: f64 = -12.0;
+pub const MIN_CALIBRATION_GAIN_DBFS: f64 = -30.0;
+
+/// Spec 0 / Spec 1 13 universal software-decoded audio codec tokens.
+pub const UNIVERSAL_SOFTWARE_CODECS: &[&str] = &[
+    "aac",
+    "mp3",
+    "opus",
+    "vorbis",
+    "flac",
+    "alac",
+    "pcm",
+    "pcm_s16le",
+    "pcm_s24le",
+    "pcm_s32le",
+    "pcm_f32le",
+    "pcm_mulaw",
+    "pcm_alaw",
+];
+
+/// Spec 0 / Spec 1 6 surround/passthrough codec tokens.
+pub const ALL_PASSTHROUGH_CODECS: &[&str] = &[
+    "ac3",
+    "eac3",
+    "eac3-joc",
+    "truehd",
+    "dts",
+    "dts-hd",
+];
+
+/// Canonical 19-token Spec 0 union.
+pub fn all_canonical_codec_tokens() -> Vec<&'static str> {
+    let mut out = Vec::with_capacity(UNIVERSAL_SOFTWARE_CODECS.len() + ALL_PASSTHROUGH_CODECS.len());
+    out.extend_from_slice(ALL_PASSTHROUGH_CODECS);
+    out.extend_from_slice(UNIVERSAL_SOFTWARE_CODECS);
+    out
+}
+
+/// Phase 1-3 advertised codecs: 18 tokens (omitting `"eac3-joc"` so FFmpeg decodes E-AC-3 bed natively).
+pub fn default_advertised_codecs() -> Vec<String> {
+    all_canonical_codec_tokens()
+        .into_iter()
+        .filter(|c| *c != "eac3-joc")
+        .map(String::from)
+        .collect()
+}
+
+/// Samples Linux `CLOCK_BOOTTIME` in microseconds (fallback to monotonic on non-Linux).
+pub fn clock_boottime_us() -> i64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc_timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // CLOCK_BOOTTIME = 7 on Linux
+        const CLOCK_BOOTTIME: i32 = 7;
+        let rc = unsafe { clock_gettime(CLOCK_BOOTTIME, &mut ts) };
+        if rc == 0 {
+            return ts.tv_sec.saturating_mul(1_000_000) + (ts.tv_nsec / 1_000);
+        }
+    }
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct libc_timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn clock_gettime(clk_id: i32, tp: *mut libc_timespec) -> i32;
+}
+
+/// Secret wrapper that zeroes heap memory on drop and always formats as `"[REDACTED]"`.
+#[derive(Clone)]
+pub struct RedactedSecret(Zeroizing<String>);
+
+impl RedactedSecret {
+    pub fn new(value: String) -> Self {
+        Self(Zeroizing::new(value))
+    }
+
+    pub fn expose(&self) -> &str {
+        self.0.as_str()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for RedactedSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl fmt::Display for RedactedSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl PartialEq for RedactedSecret {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_str() == other.0.as_str()
+    }
+}
+
+impl Eq for RedactedSecret {}
+
+impl Serialize for RedactedSecret {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for RedactedSecret {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Ok(Self::new(s))
+    }
+}
+
+/// Spec 0 WS Envelope (never `deny_unknown_fields` for additive forward-compat).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WsEnvelope {
+    pub v: u32,
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub ts_us: i64,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HelloRequest {
+    pub client_id: String,
+    pub client_name: String,
+    pub form_factor: String,
+    pub app_version: String,
+    pub min_protocol_version: u32,
+    pub max_protocol_version: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HelloOkPayload {
+    pub protocol_version: u32,
+    pub server_id: String,
+    pub server_name: String,
+    pub software_version: String,
+    pub layout: String,
+    pub bus_sample_rate_hz: u32,
+    pub sendspin_buffer_us: i64,
+    pub max_safe_volume: f64,
+    pub heartbeat_ttl_ms: u64,
+    pub pause_idle_release_ms: u64,
+    pub video_timing_cadence_hz: u32,
+    pub supported_audio_codecs: Vec<String>,
+    #[serde(default)]
+    pub capabilities: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClockPingRequest {
+    pub t1_client_us: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClockPingOkPayload {
+    pub t1_client_us: i64,
+    pub t2_avr_rx_us: i64,
+    pub t3_avr_tx_us: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionStartRequest {
+    pub source_type: String,
+    pub stream_url: String,
+    pub stream_layout: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_source_id: Option<String>,
+    pub audio_stream_index: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_codec: Option<String>,
+    pub target_pts_us: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jellyfin_token: Option<RedactedSecret>,
+    #[serde(default)]
+    pub force_takeover: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionStartOkPayload {
+    pub accepted: bool,
+    pub barrier_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionHeartbeatPayload {
+    pub barrier_seq: u64,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionStopRequest {
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionStopOkPayload {
+    pub stopped: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionReleasedPayload {
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaybackLoadRequest {
+    pub barrier_seq: u64,
+    pub audio_stream_index: i32,
+    pub target_pts_us: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_layout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jellyfin_token: Option<RedactedSecret>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaybackLoadOkPayload {
+    pub barrier_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaybackReadyRequest {
+    pub barrier_seq: u64,
+    pub actual_pts_us: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeadBreakdownUs {
+    pub decode_prime_us: i64,
+    pub dsp_group_delay_us: i64,
+    pub max_air_flight_us: i64,
+    pub sendspin_buffer_us: i64,
+    pub max_uncompensated_hw_us: i64,
+    pub launch_margin_us: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaybackReadyOkPayload {
+    pub barrier_seq: u64,
+    pub actual_pts_us: i64,
+    pub t_play_avr_us: i64,
+    pub lead_breakdown_us: LeadBreakdownUs,
+    pub codec_active: String,
+    pub renderer_mode: String,
+    pub active_decode_chain: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaybackPauseRequest {
+    pub barrier_seq: u64,
+    pub flush: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaybackPauseOkPayload {
+    pub barrier_seq: u64,
+    pub flushed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaybackStallRequest {
+    pub barrier_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaybackVideoTimingPayload {
+    pub barrier_seq: u64,
+    pub media_pts_us: i64,
+    pub visible_avr_us: i64,
+    pub clock_uncertainty_us: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaybackResyncRequiredPayload {
+    pub barrier_seq: u64,
+    pub drift_us: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomSetVolumeRequest {
+    pub volume: f64,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomSetVolumeOkPayload {
+    pub master_volume: f64,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomSetEqBypassRequest {
+    pub bypass: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomSetEqBypassOkPayload {
+    pub eq_bypass: bool,
+    pub dsp_group_delay_us: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomSetUpmixModeRequest {
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomSetUpmixModeOkPayload {
+    pub upmix_mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomStateChangedPayload {
+    pub master_volume: f64,
+    pub muted: bool,
+    pub eq_bypass: bool,
+    pub upmix_mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LcrScreenPlane {
+    pub center_m: Vec<f64>,
+    pub width_m: f64,
+    pub height_m: f64,
+    pub normal_vec: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomSpeakerConfig {
+    pub role: String,
+    pub client_id: String,
+    pub channel_index: u32,
+    pub transport_tier: String,
+    pub coord_m: Vec<f64>,
+    pub fixed_hw_delay_us: i64,
+    pub room_geom_delay_us: i64,
+    pub trim_db: f64,
+    pub polarity_invert: bool,
+    pub crossover_hz: u32,
+    pub crossover_slope_db_oct: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomProfileResponse {
+    pub schema_version: u32,
+    pub room_profile_version: u32,
+    pub room_name: String,
+    pub layout: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lcr_screen_plane: Option<LcrScreenPlane>,
+    pub speakers: Vec<RoomSpeakerConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomProfileUpdatedPayload {
+    pub room_profile_version: u32,
+    pub layout: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalibrationChimeRequest {
+    pub role: String,
+    pub signal: String,
+    pub gain_dbfs: f64,
+    pub duration_ms: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalibrationCenterSnapPayload {
+    pub duration_ms: u32,
+    pub gain_dbfs: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalibrationCenterSnapOkPayload {
+    pub scheduled_avr_us: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalibrationLipSyncChirpPayload {
+    pub roles: Vec<String>,
+    pub mode: String,
+    pub start_avr_us: i64,
+    pub repeat_count: u32,
+    pub interval_ms: u32,
+    pub gain_dbfs: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalibrationLipSyncChirpOkPayload {
+    pub scheduled_avr_us: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalibrationSweepStartRequest {
+    pub roles: Vec<String>,
+    pub ref_role: String,
+    pub sweep_duration_s: f64,
+    pub gain_dbfs: f64,
+    pub sample_rate_hz: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalibrationSweepChannelSchedule {
+    pub role: String,
+    pub start_avr_us: i64,
+    pub end_avr_us: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalibrationSweepStartResponse {
+    pub sweep_id: String,
+    pub calibration_id: String,
+    pub t0_ref_avr_us: i64,
+    pub channel_schedule: Vec<CalibrationSweepChannelSchedule>,
+    pub tend_ref_avr_us: i64,
+    pub sample_rate_hz: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalibrationSweepAbortResponse {
+    pub aborted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalibrationSweepUploadMetadata {
+    pub mic_angle_deg: u32,
+    pub mic_serial: String,
+    pub capture_platform: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalibrationChannelResult {
+    pub role: String,
+    pub snr_db: f64,
+    pub clipped: bool,
+    pub total_delay_us: i64,
+    pub polarity_invert: bool,
+    pub trim_db: f64,
+    pub needs_remeasure: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalibrationSweepUploadResponse {
+    pub calibration_id: String,
+    pub ready_to_apply: bool,
+    pub clock_ratio_ppm: f64,
+    pub dsp_group_delay_us: i64,
+    pub channels: Vec<CalibrationChannelResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalibrationBundleResponse {
+    pub calibration_id: String,
+    pub ready_to_apply: bool,
+    pub dsp_group_delay_us: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalibrationApplyRequest {
+    pub calibration_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalibrationApplyResponse {
+    pub active_calibration_id: String,
+    pub dsp_group_delay_us: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalibrationRevertResponse {
+    pub active_calibration_id: String,
+    pub dsp_group_delay_us: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeakerTelemetry {
+    pub role: String,
+    pub client_id: String,
+    pub channel_index: u32,
+    pub online: bool,
+    pub degraded_crossfade: bool,
+    pub clock_skew_us: i64,
+    pub underruns: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wifi_rssi_dbm: Option<i32>,
+    pub codec: String,
+    pub bits_per_sample: u32,
+    pub sample_rate_hz: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetrySessionPayload {
+    pub state: String,
+    pub codec_active: String,
+    pub renderer_mode: String,
+    pub active_decode_chain: String,
+    pub fallback_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    pub drift_us: i64,
+    pub resampler_ppm: f64,
+    pub dsp_group_delay_us: i64,
+    pub master_volume: f64,
+    pub muted: bool,
+    pub eq_bypass: bool,
+    pub upmix_mode: String,
+    pub ma_zone_state: String,
+    pub speakers: Vec<SpeakerTelemetry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectedEndpointStatus {
+    pub client_id: String,
+    pub name: String,
+    pub channel_count: u32,
+    pub transport_tier: String,
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AvrStatusResponse {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub state: String,
+    #[serde(default)]
+    pub codec_active: Option<String>,
+    #[serde(default)]
+    pub renderer_mode: Option<String>,
+    #[serde(default)]
+    pub active_decode_chain: Option<String>,
+    pub drift_us: i64,
+    pub resampler_ppm: f64,
+    pub dsp_group_delay_us: i64,
+    pub master_volume: f64,
+    pub muted: bool,
+    pub eq_bypass: bool,
+    pub upmix_mode: String,
+    pub ma_zone_state: String,
+    pub speakers: Vec<SpeakerTelemetry>,
+    pub connected_endpoints: Vec<ConnectedEndpointStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub status: String,
+    pub uptime_s: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeakerDegradedPayload {
+    pub role: String,
+    pub client_id: String,
+    pub rerouted_to_roles: Vec<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeakerRestoredPayload {
+    pub role: String,
+    pub client_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecoderFallbackPayload {
+    pub from_chain: String,
+    pub to_chain: String,
+    pub codec_active: String,
+    pub renderer_mode: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaStateChangedPayload {
+    pub ma_zone_state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairPinResponse {
+    pub pin: String,
+    pub qr_uri: String,
+    pub expires_at_s: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairClaimRequest {
+    pub pin: String,
+    pub client_id: String,
+    pub client_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairClaimResponse {
+    pub avr_token: String,
+    pub server_id: String,
+    pub client_id: String,
+    pub protocol_version: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientRevokeResponse {
+    pub revoked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcErrorPayload {
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpErrorResponse {
+    pub error_code: String,
+    pub message: String,
+    pub retryable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolValidationError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl ProtocolValidationError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+pub fn validate_hello_request(req: &HelloRequest) -> Result<(), ProtocolValidationError> {
+    if req.min_protocol_version > PROTOCOL_VERSION || req.max_protocol_version < PROTOCOL_VERSION {
+        return Err(ProtocolValidationError::new(
+            "protocol_version_unsupported",
+            format!(
+                "Client protocol range {}..={} does not support v={}",
+                req.min_protocol_version, req.max_protocol_version, PROTOCOL_VERSION
+            ),
+        ));
+    }
+    if req.client_id.trim().is_empty() {
+        return Err(ProtocolValidationError::new(
+            "invalid_request",
+            "client_id must not be blank",
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_jellyfin_token(token: Option<&RedactedSecret>) -> Result<(), ProtocolValidationError> {
+    if let Some(secret) = token {
+        let raw = secret.expose();
+        if raw.contains('\r') || raw.contains('\n') || raw.contains('\0') {
+            return Err(ProtocolValidationError::new(
+                "invalid_request",
+                "jellyfin_token must not contain CR, LF, or NUL bytes",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_session_start(
+    req: &SessionStartRequest,
+    ssrf_policy: &ssrf::SsrfPolicy,
+) -> Result<(), ProtocolValidationError> {
+    if !req.source_type.eq_ignore_ascii_case("jellyfin") {
+        return Err(ProtocolValidationError::new(
+            "source_ineligible",
+            format!("Unsupported source_type '{}'; only 'jellyfin' is eligible", req.source_type),
+        ));
+    }
+    validate_jellyfin_token(req.jellyfin_token.as_ref())?;
+    ssrf::validate_stream_url_syntax(&req.stream_url, ssrf_policy)?;
+    Ok(())
+}
+
+pub fn validate_playback_load(
+    req: &PlaybackLoadRequest,
+    ssrf_policy: &ssrf::SsrfPolicy,
+) -> Result<(), ProtocolValidationError> {
+    validate_jellyfin_token(req.jellyfin_token.as_ref())?;
+    if let Some(url) = req.stream_url.as_deref() {
+        ssrf::validate_stream_url_syntax(url, ssrf_policy)?;
+    }
+    Ok(())
+}
+
+pub fn validate_calibration_chime(req: &CalibrationChimeRequest) -> Result<(), ProtocolValidationError> {
+    if !req.gain_dbfs.is_finite()
+        || req.gain_dbfs > MAX_CALIBRATION_GAIN_DBFS
+        || req.gain_dbfs < -60.0
+    {
+        return Err(ProtocolValidationError::new(
+            "invalid_request",
+            format!("gain_dbfs ({}) exceeds safe limit <= -12.0 dBFS", req.gain_dbfs),
+        ));
+    }
+    if req.signal != "chime" && req.signal != "pink_noise" {
+        return Err(ProtocolValidationError::new(
+            "invalid_request",
+            format!("Unsupported calibration signal '{}'", req.signal),
+        ));
+    }
+    if req.duration_ms == 0 || req.duration_ms > 10_000 {
+        return Err(ProtocolValidationError::new(
+            "invalid_request",
+            "duration_ms must be between 1 and 10000 ms",
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_calibration_bundle_delay(dsp_group_delay_us: i64) -> Result<(), ProtocolValidationError> {
+    if dsp_group_delay_us < 0 || dsp_group_delay_us > MAX_DSP_GROUP_DELAY_US {
+        return Err(ProtocolValidationError::new(
+            "calibration_delay_exceeded",
+            format!(
+                "dsp_group_delay_us ({}) exceeds maximum {} µs",
+                dsp_group_delay_us, MAX_DSP_GROUP_DELAY_US
+            ),
+        ));
+    }
+    Ok(())
+}

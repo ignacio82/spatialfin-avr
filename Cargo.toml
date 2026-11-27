@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/avr-protocol",
+    "bins/spatialfin-avr",
+    "bins/spatialfin-sink",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "ISC OR Apache-2.0"
+authors = ["Ignacio Martinez <ignacio@martinez.fyi>"]
+
+[workspace.dependencies]
+avr-protocol = { path = "crates/avr-protocol" }
+axum = { version = "0.8", features = ["ws", "multipart"] }
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive", "env"] }
+flacenc = "0.5"
+futures-util = "0.3"
+hex = "0.4"
+hound = "3.5"
+mdns-sd = "0.13"
+oamd = "0.1"
+rand = "0.9"
+realfft = "3.4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+rubato = "0.16"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
+snow = "0.9"
+socket2 = "0.5"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+truehd = "0.7"
+url = "2.5"
+uuid = { version = "1.12", features = ["v4"] }
+zeroize = { version = "1.8", features = ["derive"] }

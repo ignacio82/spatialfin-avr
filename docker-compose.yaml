@@ -1,0 +1,29 @@
+services:
+  spatialfin-avr:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: spatialfin-avr:latest
+    container_name: spatialfin-avr
+    restart: unless-stopped
+    network_mode: host
+    user: "1000:1000"
+    cap_drop:
+      - ALL
+    environment:
+      SPATIALFIN_AVR_PORT: "1984"
+      SPATIALFIN_AVR_SENDSPIN_PORT: "8937"
+      SPATIALFIN_AVR_DATA_DIR: "/data"
+      SPATIALFIN_AVR_ROOM_NAME: "Living Room Theater"
+      SPATIALFIN_ALLOW_LOOPBACK_JELLYFIN: "false"
+      RUST_LOG: "info"
+    volumes:
+      - spatialfin-avr-data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "3"
+
+volumes:
+  spatialfin-avr-data:

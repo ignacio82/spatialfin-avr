@@ -1,0 +1,23 @@
+[Unit]
+Description=SpatialFin Viewing-Room N-Channel Sendspin ALSA Sink
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=spatialfin
+Group=audio
+ExecStart=/usr/local/bin/spatialfin-sink \
+  --channels 4 \
+  --alsa-device hw:0,0 \
+  --client-id pi-front-dac \
+  --server-host 192.168.1.10 \
+  --port 8937 \
+  --psk-file /etc/spatialfin-sink/psk.json
+Restart=always
+RestartSec=2
+LimitMEMLOCK=infinity
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

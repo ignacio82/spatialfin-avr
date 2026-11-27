@@ -1,0 +1,29 @@
+# Solder-Free Recommended: Stereo PoE Home Assistant Connect AUX-2 (ESPHome 2026.4+)
+# Uses integrated mute circuitry (no external PCM5102A XSMT resistor required).
+# Reserve static_delay strictly for fixed_hw_delay_us; keep room_geom_delay_us in spatialfin-avr.
+
+esphome:
+  name: spk-surround-poe
+  friendly_name: "Theater Surround Pair (PoE)"
+
+ethernet:
+  type: IP101
+  mdc_pin: GPIO23
+  mdio_pin: GPIO18
+  clk:
+    pin: GPIO0
+    mode: CLK_EXT_IN
+
+logger:
+  level: INFO
+
+api:
+
+ota:
+  - platform: esphome
+
+# Configure Sendspin 1.0 Noise KKpsk2 credentials from `spatialfin-avr sendspin-pair`
+substitutions:
+  sendspin_server: "192.168.1.10"
+  sendspin_port: "8937"
+  fixed_hw_delay_ms: "12"

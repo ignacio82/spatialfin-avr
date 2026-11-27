@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  schema-and-cargo-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Spec 0 Schema SHA256SUMS
+        run: |
+          cd schemas/theater-audio/v1
+          sha256sum -c SHA256SUMS
+
+      - name: Install ALSA dev headers for spatialfin-sink
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run avr-protocol Spec 0 contract tests
+        run: cargo test -p avr-protocol --test protocol_contract
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate docker-compose.yaml
+        run: docker compose config -q
+
+      - name: Build multi-stage spatialfin-avr Docker image
+        run: docker build -f docker/Dockerfile -t spatialfin-avr:ci .
+
+      - name: Smoke test container UID 1000 and healthcheck
+        run: |
+          docker run --rm --entrypoint /bin/sh spatialfin-avr:ci -c '
+            test "$(id -u)" = "1000"
+            test "$(stat -c "%u:%g" /data)" = "1000:1000"
+            spatialfin-avr serve >/tmp/avr.log 2>&1 &
+            pid=$!
+            sleep 2
+            spatialfin-avr healthcheck
+            kill -INT "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+          '
