@@ -11,7 +11,9 @@ pub struct MdnsAdvertiser {
 
 impl MdnsAdvertiser {
     /// Registers `_spatialfin-avr._tcp.local.` with mandatory Spec 0 TXT keys
-    /// (`v=1`, `id`, `name`, `layout`, `auth=bearer`, `pair=pin|static`, `sw`).
+    /// (`v=1`, `id`, `name`, `layout`, `auth=bearer`, `pair=pin|static`, `sw`, `tls`).
+    /// When `advertised_host` is a concrete LAN IP (e.g. `192.168.1.90`), pins the mDNS
+    /// A/AAAA record to that exact IP instead of flooding Docker bridge/veth addresses.
     /// Logs a non-fatal warning if UDP `5353` cannot be bound (e.g., restricted container).
     pub fn start(
         server_id: &str,
@@ -20,6 +22,8 @@ impl MdnsAdvertiser {
         port: u16,
         static_auth: bool,
         software_version: &str,
+        advertised_host: Option<&str>,
+        use_tls: bool,
     ) -> Self {
         let daemon = match ServiceDaemon::new() {
             Ok(d) => d,
@@ -43,6 +47,7 @@ impl MdnsAdvertiser {
             if static_auth { "static" } else { "pin" }.to_string(),
         );
         props.insert("sw".to_string(), software_version.to_string());
+        props.insert("tls".to_string(), if use_tls { "1" } else { "0" }.to_string());
 
         let host_label = format!("{}.local.", server_id.replace(':', "-"));
         let instance_name = if room_name.trim().is_empty() {
@@ -51,22 +56,33 @@ impl MdnsAdvertiser {
             room_name
         };
 
+        let pinned_ip = advertised_host
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .and_then(|h| h.parse::<std::net::IpAddr>().ok());
+        let ip_str = pinned_ip.map(|ip| ip.to_string()).unwrap_or_default();
+
         match ServiceInfo::new(
             MDNS_SERVICE_TYPE,
             instance_name,
             &host_label,
-            "",
+            ip_str.as_str(),
             port,
             Some(props),
         ) {
-            Ok(info_rec) => {
-                let info_rec = info_rec.enable_addr_auto();
+            Ok(mut info_rec) => {
+                if pinned_ip.is_none() {
+                    info_rec = info_rec.enable_addr_auto();
+                }
                 let fullname = info_rec.get_fullname().to_string();
                 match daemon.register(info_rec) {
                     Ok(()) => {
                         info!(
-                            "Registered mDNS service {} on port {} (id={})",
-                            fullname, port, server_id
+                            "Registered mDNS service {} on {}:{} (id={})",
+                            fullname,
+                            if ip_str.is_empty() { "auto" } else { ip_str.as_str() },
+                            port,
+                            server_id
                         );
                         Self {
                             daemon: Some(daemon),

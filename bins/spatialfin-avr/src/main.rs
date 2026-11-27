@@ -1112,7 +1112,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             let resp = req.send().await?;
-            println!("{}", resp.text().await?);
+            let body = resp.text().await?;
+            println!("{}", body);
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&body) {
+                if let Some(qr_uri) = parsed.get("qr_uri").and_then(|v| v.as_str()) {
+                    if let Ok(code) = qrcode::QrCode::new(qr_uri.as_bytes()) {
+                        let rendered = code
+                            .render::<qrcode::render::unicode::Dense1x2>()
+                            .dark_color(qrcode::render::unicode::Dense1x2::Light)
+                            .light_color(qrcode::render::unicode::Dense1x2::Dark)
+                            .quiet_zone(true)
+                            .build();
+                        let pin_str = parsed.get("pin").and_then(|v| v.as_str()).unwrap_or("");
+                        eprintln!("\nScan in SpatialFin → Cast → Theater Audio (PIN: {}):\n{}\n", pin_str, rendered);
+                    }
+                }
+            }
             return Ok(());
         }
         Commands::Serve => {}
@@ -1233,6 +1248,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cfg.port,
         cfg.static_token.is_some(),
         env!("CARGO_PKG_VERSION"),
+        Some(cfg.advertised_host.as_str()).filter(|s| !s.trim().is_empty()),
+        cfg.use_tls,
     );
 
     let admin_secret = format!("adm-{}", uuid::Uuid::new_v4().simple());
