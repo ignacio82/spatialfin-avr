@@ -1,9 +1,12 @@
+pub mod calibration_audio;
 pub mod calibration_tier1;
 pub mod calibration_tier2;
 pub mod config;
 pub mod dsp;
 pub mod ingest;
+pub mod local_alsa;
 pub mod ma_bridge;
+pub mod multi_room;
 pub mod runtime;
 pub mod sendspin;
 pub mod sendspin_ws;

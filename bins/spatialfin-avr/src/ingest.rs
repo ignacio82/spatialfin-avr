@@ -250,13 +250,16 @@ pub mod ffmpeg_native {
     }
 }
 
-/// Decoded audio chunk at canonical `48 kHz` (`BUS_SAMPLE_RATE_HZ`) in interleaved `f32`.
+/// Decoded audio chunk at canonical `48 kHz` (`BUS_SAMPLE_RATE_HZ`) in interleaved `f32`,
+/// optionally carrying raw compressed TrueHD packets `(pts_us, bytes, is_major_sync)` for
+/// in-process TrueHD Atmos OAMD + 3D VBAP decoding with instant FFmpeg PCM bed fallback.
 #[derive(Debug, Clone)]
 pub struct DecodedAudioChunk {
     pub pts_us: i64,
     pub sample_rate_hz: u32,
     pub channels: u16,
     pub interleaved_48k: Vec<f32>,
+    pub raw_truehd_packets: Vec<(i64, Vec<u8>, bool)>,
 }
 
 /// Continuous streaming audio decoder interface consumed by `runtime.rs`.
@@ -518,6 +521,7 @@ impl AudioSourceStream for WavStreamDecoder {
                         sample_rate_hz: BUS_SAMPLE_RATE_HZ,
                         channels: self.channels,
                         interleaved_48k: tail,
+                        raw_truehd_packets: Vec::new(),
                     }));
                 }
             }
@@ -578,6 +582,7 @@ impl AudioSourceStream for WavStreamDecoder {
             sample_rate_hz: BUS_SAMPLE_RATE_HZ,
             channels: self.channels,
             interleaved_48k: out_48k,
+            raw_truehd_packets: Vec::new(),
         }))
     }
 }
@@ -735,6 +740,7 @@ pub mod ffmpeg_decoder {
         channels: u16,
         codec_name: String,
         resampler: Option<StreamingResampler48k>,
+        pending_raw_truehd: Vec<(i64, Vec<u8>, bool)>,
         eof_fed: bool,
         flushed: bool,
     }
@@ -956,6 +962,7 @@ pub mod ffmpeg_decoder {
                     channels: init_channels,
                     codec_name: detected_codec,
                     resampler: None,
+                    pending_raw_truehd: Vec::new(),
                     eof_fed: false,
                     flushed: false,
                 })
@@ -1147,11 +1154,13 @@ pub mod ffmpeg_decoder {
                         let chunk_pts = self.next_pts_us.max(frame_ts);
                         self.next_pts_us =
                             chunk_pts + (out_frames as i64) * 1_000_000 / BUS_SAMPLE_RATE_HZ as i64;
+                        let raw_truehd_packets = std::mem::take(&mut self.pending_raw_truehd);
                         return Ok(Some(DecodedAudioChunk {
                             pts_us: chunk_pts,
                             sample_rate_hz: BUS_SAMPLE_RATE_HZ,
                             channels: chs,
                             interleaved_48k: out_48k,
+                            raw_truehd_packets,
                         }));
                     } else if rx_ret == AVERROR_EOF {
                         if !self.flushed {
@@ -1159,11 +1168,14 @@ pub mod ffmpeg_decoder {
                             if let Some(ref mut res) = self.resampler {
                                 let tail = res.flush()?;
                                 if !tail.is_empty() {
+                                    let raw_truehd_packets =
+                                        std::mem::take(&mut self.pending_raw_truehd);
                                     return Ok(Some(DecodedAudioChunk {
                                         pts_us: self.next_pts_us,
                                         sample_rate_hz: BUS_SAMPLE_RATE_HZ,
                                         channels: self.channels,
                                         interleaved_48k: tail,
+                                        raw_truehd_packets,
                                     }));
                                 }
                             }
@@ -1192,6 +1204,30 @@ pub mod ffmpeg_decoder {
                         if !is_target {
                             av_packet_unref(self.pkt);
                             continue;
+                        }
+                        if self.codec_name.eq_ignore_ascii_case("truehd")
+                            && !(*self.pkt).data.is_null()
+                            && (*self.pkt).size > 0
+                        {
+                            let raw_slice = std::slice::from_raw_parts(
+                                (*self.pkt).data,
+                                (*self.pkt).size as usize,
+                            );
+                            let pkt_pts = if (*self.pkt).pts != AV_NOPTS_VALUE {
+                                av_rescale_q(
+                                    (*self.pkt).pts,
+                                    self.time_base,
+                                    AVRational {
+                                        num: 1,
+                                        den: 1_000_000,
+                                    },
+                                ) - self.base_start_pts_us
+                            } else {
+                                self.next_pts_us
+                            };
+                            let is_major = crate::truehd_vbap::is_truehd_major_sync(raw_slice);
+                            self.pending_raw_truehd
+                                .push((pkt_pts, raw_slice.to_vec(), is_major));
                         }
                         let tx_ret = avcodec_send_packet(self.codec_ctx, self.pkt);
                         av_packet_unref(self.pkt);

@@ -1,9 +1,24 @@
-use avr_protocol::CalibrationSweepStartRequest;
-use spatialfin_avr::calibration_tier2::{
-    build_sweep_plan, generate_log_sweep, generate_reference_chirp, optimize_lfe_phase_sum,
-    solve_tier2_sweep, REF_CHIRP_DURATION_S,
+use avr_protocol::sendspin_wire::SendspinWireFrame;
+use avr_protocol::{
+    clock_boottime_us, CalibrationSweepStartRequest, RoomProfileResponse, RoomSpeakerConfig,
+    BUS_SAMPLE_RATE_HZ, DEFAULT_SENDSPIN_BUFFER_US, MAX_CALIBRATION_GAIN_DBFS,
 };
+use spatialfin_avr::calibration_audio::{
+    build_sweep_signals, dbfs_to_safe_linear, generate_chime_signal,
+    generate_lipsync_chirp_signal, generate_pink_noise_signal, pack_role_audio_for_hub,
+    resolve_target_role, spawn_calibration_timeline, TimedRoleSignal,
+};
+use spatialfin_avr::calibration_tier2::{
+    build_sweep_plan, deconvolve_sweep_to_ir, generate_log_sweep, generate_reference_chirp,
+    optimize_lfe_phase_sum, solve_tier2_sweep, synthesize_bounded_peq, REF_CHIRP_DURATION_S,
+};
+use spatialfin_avr::dsp::{BiquadF64, ChannelEqConfig, RoomEqProfile};
+use spatialfin_avr::sendspin::SendspinLiveHub;
+use spatialfin_avr::storage::AvrStorage;
+use std::collections::HashMap;
 use std::f32::consts::PI;
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
 
 /// Synthesizes a mono recording with known `+35.0 ppm` free-running USB mic clock drift.
 fn synthesize_drifted_recording(clean: &[f32], drift_ppm: f64) -> Vec<f32> {
@@ -118,4 +133,231 @@ fn lfe_phase_sum_recovers_inverted_subwoofer_polarity_and_delay() {
         "Expected ~4000 µs delay alignment, got {} µs",
         best_delay_us
     );
+}
+
+#[test]
+fn calibration_signal_generators_enforce_safe_amplitude_duration_and_role_routing() {
+    let max_safe_amp = dbfs_to_safe_linear(MAX_CALIBRATION_GAIN_DBFS);
+
+    let chime = generate_chime_signal(BUS_SAMPLE_RATE_HZ, 400, 0.0); // requested > -12 dBFS gets clamped!
+    assert_eq!(chime.len(), (BUS_SAMPLE_RATE_HZ as usize * 400) / 1000);
+    let chime_peak = chime.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+    assert!(chime_peak > 0.05 && chime_peak <= max_safe_amp + 1e-4);
+
+    let pink = generate_pink_noise_signal(BUS_SAMPLE_RATE_HZ, 500, -24.0);
+    assert_eq!(pink.len(), (BUS_SAMPLE_RATE_HZ as usize * 500) / 1000);
+    let expected_24 = dbfs_to_safe_linear(-24.0);
+    let pink_peak = pink.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+    assert!((pink_peak - expected_24).abs() < 1e-3);
+
+    let chirp = generate_lipsync_chirp_signal(BUS_SAMPLE_RATE_HZ, "midband", -18.0);
+    assert_eq!(chirp.len(), (BUS_SAMPLE_RATE_HZ as usize * 40) / 1000);
+    let chirp_peak = chirp.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+    assert!(chirp_peak > 0.01 && chirp_peak <= dbfs_to_safe_linear(-18.0) + 1e-4);
+
+    let room = RoomProfileResponse {
+        schema_version: 1,
+        room_profile_version: 1,
+        room_name: "Test".into(),
+        layout: "2.0".into(),
+        lcr_screen_plane: None,
+        speakers: vec![
+            RoomSpeakerConfig {
+                role: "FL".into(),
+                client_id: "front-dac".into(),
+                channel_index: 0,
+                transport_tier: "wired".into(),
+                coord_m: vec![-1.0, 0.0, -2.5],
+                fixed_hw_delay_us: 10_000,
+                room_geom_delay_us: 0,
+                trim_db: 0.0,
+                polarity_invert: false,
+                crossover_hz: 80,
+                crossover_slope_db_oct: 24,
+            },
+            RoomSpeakerConfig {
+                role: "FR".into(),
+                client_id: "front-dac".into(),
+                channel_index: 1,
+                transport_tier: "wired".into(),
+                coord_m: vec![1.0, 0.0, -2.5],
+                fixed_hw_delay_us: 10_000,
+                room_geom_delay_us: 0,
+                trim_db: 0.0,
+                polarity_invert: false,
+                crossover_hz: 80,
+                crossover_slope_db_oct: 24,
+            },
+            RoomSpeakerConfig {
+                role: "SL".into(),
+                client_id: "rear-ws".into(),
+                channel_index: 0,
+                transport_tier: "wifi".into(),
+                coord_m: vec![-1.0, 0.0, 0.5],
+                fixed_hw_delay_us: 15_000,
+                room_geom_delay_us: 0,
+                trim_db: 0.0,
+                polarity_invert: false,
+                crossover_hz: 80,
+                crossover_slope_db_oct: 24,
+            },
+        ],
+    };
+    assert_eq!(resolve_target_role(&room, "fl", false), Some("FL".into()));
+    assert_eq!(resolve_target_role(&room, "FC", false), None);
+    assert_eq!(resolve_target_role(&room, "FC", true), Some("FL".into()));
+
+    let samples = vec![0.25_f32; 480];
+    let packed = pack_role_audio_for_hub(&room, Some("FR"), &samples, 480);
+    let (front_ch, front_bytes) = &packed["front-dac"];
+    assert_eq!(*front_ch, 2);
+    // ch0 (FL) must be zero, ch1 (FR) must be non-zero
+    assert_eq!(&front_bytes[0..3], &[0, 0, 0]);
+    assert_ne!(&front_bytes[3..6], &[0, 0, 0]);
+    // Unrelated endpoint receives silence so clock stays locked
+    let (rear_ch, rear_bytes) = &packed["rear-ws"];
+    assert_eq!(*rear_ch, 1);
+    assert!(rear_bytes.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn sweep_deconvolution_recovers_flat_ir_and_storage_persists_active_backup_eq() {
+    let fs = BUS_SAMPLE_RATE_HZ;
+    let sweep = generate_log_sweep(fs, 2.0, 0.25);
+    let mut rec = vec![0.0_f32; 2400 + sweep.len() + 2400];
+    rec[480..480 + sweep.len()].copy_from_slice(&sweep);
+
+    let ir = deconvolve_sweep_to_ir(&rec, &sweep);
+    let biquads = synthesize_bounded_peq(&ir, fs, &[]);
+    assert!(
+        biquads.len() <= 1,
+        "Expected near-flat deconvolved sweep IR without -3 dB/oct tilt, got {} biquads",
+        biquads.len()
+    );
+
+    let dir = std::env::temp_dir().join(format!("spatialfin_eq_persist_{}", uuid::Uuid::new_v4().simple()));
+    let storage = AvrStorage::open(dir.clone()).unwrap();
+    let mut channels = HashMap::new();
+    channels.insert(
+        "MONO".to_string(),
+        ChannelEqConfig {
+            role: "MONO".to_string(),
+            biquads: vec![BiquadF64::peaking(125.0, 2.8, -4.5, fs as f64)],
+            fir_taps: Vec::new(),
+            trim_db: -1.5,
+            polarity_invert: false,
+            room_geom_delay_us: 2_500,
+        },
+    );
+    let profile = RoomEqProfile {
+        calibration_id: "cal-persist-1".to_string(),
+        eq_group_delay_us: 0,
+        channels,
+    };
+    storage.save_active_eq_profile(&profile).unwrap();
+    storage.save_backup_eq_profile(&RoomEqProfile::default()).unwrap();
+
+    let loaded_active = storage.load_active_eq_profile();
+    let loaded_backup = storage.load_backup_eq_profile().unwrap();
+    assert_eq!(loaded_active.calibration_id, "cal-persist-1");
+    assert_eq!(loaded_active.channels["MONO"].biquads.len(), 1);
+    assert_eq!(loaded_backup.calibration_id, "tier0-default");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn spawn_calibration_timeline_streams_sweep_chunks_and_supports_abort() {
+    let hub = SendspinLiveHub::new();
+    let (tx, mut rx) = mpsc::channel::<SendspinWireFrame>(256);
+    hub.register_peer("mono-spk".to_string(), tx);
+
+    let room = RoomProfileResponse {
+        schema_version: 1,
+        room_profile_version: 1,
+        room_name: "Cal Room".into(),
+        layout: "1.0".into(),
+        lcr_screen_plane: None,
+        speakers: vec![RoomSpeakerConfig {
+            role: "MONO".into(),
+            client_id: "mono-spk".into(),
+            channel_index: 0,
+            transport_tier: "wifi_sendspin_ws".into(),
+            coord_m: vec![0.0, 0.0, -2.5],
+            fixed_hw_delay_us: 15_000,
+            room_geom_delay_us: 0,
+            trim_db: 0.0,
+            polarity_invert: false,
+            crossover_hz: 80,
+            crossover_slope_db_oct: 24,
+        }],
+    };
+
+    let now_us = clock_boottime_us();
+    let req = CalibrationSweepStartRequest {
+        roles: vec!["MONO".to_string()],
+        ref_role: "MONO".to_string(),
+        sweep_duration_s: 2.0,
+        gain_dbfs: -18.0,
+        sample_rate_hz: BUS_SAMPLE_RATE_HZ,
+        calibration_id: None,
+    };
+    let (plan, _) = build_sweep_plan(&req, now_us).unwrap();
+    let signals = build_sweep_signals(&plan);
+    assert_eq!(signals.len(), 3); // T_0 ref + 1 channel + T_end ref
+
+    // Verify natural completion on a short chime
+    let completed = Arc::new(Mutex::new(None::<bool>));
+    let c_ref = completed.clone();
+    let t_start = clock_boottime_us() + 50_000;
+    let t_end = t_start + 100_000;
+    let chime = generate_chime_signal(BUS_SAMPLE_RATE_HZ, 100, -18.0);
+    let _handle = spawn_calibration_timeline(
+        room.clone(),
+        vec![TimedRoleSignal {
+            role: "MONO".into(),
+            start_avr_us: t_start,
+            samples: chime,
+        }],
+        t_start,
+        t_end,
+        hub.clone(),
+        DEFAULT_SENDSPIN_BUFFER_US,
+        move |ok| {
+            *c_ref.lock().unwrap() = Some(ok);
+        },
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    let mut audio_count = 0usize;
+    while let Ok(frame) = rx.try_recv() {
+        if matches!(frame, SendspinWireFrame::AudioChunk { .. }) {
+            audio_count += 1;
+        }
+    }
+    assert!(audio_count >= 10, "Expected >=10 audio chunks for 100ms chime + tail, got {}", audio_count);
+    assert_eq!(*completed.lock().unwrap(), Some(true));
+
+    // Verify clean abort stops immediately with completed_naturally=false
+    let aborted = Arc::new(Mutex::new(None::<bool>));
+    let a_ref = aborted.clone();
+    let t2 = clock_boottime_us() + 50_000;
+    let handle2 = spawn_calibration_timeline(
+        room,
+        vec![TimedRoleSignal {
+            role: "MONO".into(),
+            start_avr_us: t2,
+            samples: generate_pink_noise_signal(BUS_SAMPLE_RATE_HZ, 2000, -18.0),
+        }],
+        t2,
+        t2 + 2_000_000,
+        hub,
+        DEFAULT_SENDSPIN_BUFFER_US,
+        move |ok| {
+            *a_ref.lock().unwrap() = Some(ok);
+        },
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    handle2.cancel();
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    assert_eq!(*aborted.lock().unwrap(), Some(false));
 }

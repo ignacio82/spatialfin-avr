@@ -579,6 +579,188 @@ pub struct ConnectedEndpointStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredSendspinSpeaker {
+    pub client_id: String,
+    pub name: String,
+    pub ws_url: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    pub service_type: String,
+    pub already_paired: bool,
+    pub assigned_roles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairedSpeakerEndpointInfo {
+    pub client_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_url: Option<String>,
+    pub transport_tier: String,
+    pub roles: Vec<String>,
+    pub fixed_hw_delay_us: i64,
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeakersListResponse {
+    pub layout: String,
+    pub room_profile_version: u32,
+    pub paired: Vec<PairedSpeakerEndpointInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeakersDiscoverResponse {
+    pub discovered: Vec<DiscoveredSendspinSpeaker>,
+    pub paired: Vec<PairedSpeakerEndpointInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeakerPairRequest {
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub ws_url: String,
+    pub roles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_hw_delay_us: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coord_m: Option<Vec<f64>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeakerPairResponse {
+    pub paired: PairedSpeakerEndpointInfo,
+    pub room_profile: RoomProfileResponse,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeakerUnpairResponse {
+    pub removed: bool,
+    pub client_id: String,
+    pub room_profile: RoomProfileResponse,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeakerProbeChimeRequest {
+    pub ws_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gain_dbfs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomSummary {
+    pub room_id: String,
+    pub room_name: String,
+    pub layout: String,
+    pub speaker_count: usize,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_session_id: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub output_kinds: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomsListResponse {
+    pub server_id: String,
+    pub active_room_id: String,
+    pub rooms: Vec<RoomSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateRoomRequest {
+    pub room_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateRoomRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub make_default: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteRoomResponse {
+    pub deleted: bool,
+    pub room_id: String,
+    pub active_room_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalAudioOutputDevice {
+    pub device_id: String,
+    pub name: String,
+    pub card_index: i32,
+    pub device_index: i32,
+    pub min_channels: u32,
+    pub max_channels: u32,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_room_id: Option<String>,
+    #[serde(default)]
+    pub assigned_roles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalOutputsDiscoverResponse {
+    pub alsa_supported: bool,
+    pub devices: Vec<LocalAudioOutputDevice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalOutputPairRequest {
+    pub device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub roles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_hw_delay_us: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalOutputProbeChimeRequest {
+    pub device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gain_dbfs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoiseEndpointProvisionRequest {
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub roles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_hw_delay_us: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoiseEndpointProvisionResponse {
+    pub paired: PairedSpeakerEndpointInfo,
+    pub psk_config: sendspin_wire::SinkPskFileConfig,
+    pub room_profile: RoomProfileResponse,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AvrStatusResponse {
     #[serde(default)]
     pub session_id: Option<String>,
@@ -763,7 +945,7 @@ pub fn validate_calibration_chime(req: &CalibrationChimeRequest) -> Result<(), P
             format!("gain_dbfs ({}) exceeds safe limit <= -12.0 dBFS", req.gain_dbfs),
         ));
     }
-    if req.signal != "chime" && req.signal != "pink_noise" {
+    if req.signal != "chime" && req.signal != "pink_noise" && req.signal != "pink_noise_burst" {
         return Err(ProtocolValidationError::new(
             "invalid_request",
             format!("Unsupported calibration signal '{}'", req.signal),
@@ -778,6 +960,66 @@ pub fn validate_calibration_chime(req: &CalibrationChimeRequest) -> Result<(), P
     Ok(())
 }
 
+pub fn validate_calibration_center_snap(
+    req: &CalibrationCenterSnapPayload,
+) -> Result<(), ProtocolValidationError> {
+    if !req.gain_dbfs.is_finite()
+        || req.gain_dbfs > MAX_CALIBRATION_GAIN_DBFS
+        || req.gain_dbfs < -60.0
+    {
+        return Err(ProtocolValidationError::new(
+            "invalid_request",
+            format!(
+                "gain_dbfs ({}) exceeds safe limit <= -12.0 dBFS",
+                req.gain_dbfs
+            ),
+        ));
+    }
+    if req.duration_ms == 0 || req.duration_ms > 5_000 {
+        return Err(ProtocolValidationError::new(
+            "invalid_request",
+            "duration_ms must be between 1 and 5000 ms",
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_calibration_lip_sync_chirp(
+    req: &CalibrationLipSyncChirpPayload,
+) -> Result<(), ProtocolValidationError> {
+    if req.roles.is_empty() {
+        return Err(ProtocolValidationError::new(
+            "invalid_request",
+            "roles must not be empty",
+        ));
+    }
+    if !req.gain_dbfs.is_finite()
+        || req.gain_dbfs > MAX_CALIBRATION_GAIN_DBFS
+        || req.gain_dbfs < -60.0
+    {
+        return Err(ProtocolValidationError::new(
+            "invalid_request",
+            format!(
+                "gain_dbfs ({}) exceeds safe limit <= -12.0 dBFS",
+                req.gain_dbfs
+            ),
+        ));
+    }
+    if req.repeat_count == 0 || req.repeat_count > 10 {
+        return Err(ProtocolValidationError::new(
+            "invalid_request",
+            "repeat_count must be between 1 and 10",
+        ));
+    }
+    if req.interval_ms < 100 || req.interval_ms > 5_000 {
+        return Err(ProtocolValidationError::new(
+            "invalid_request",
+            "interval_ms must be between 100 and 5000 ms",
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_calibration_bundle_delay(dsp_group_delay_us: i64) -> Result<(), ProtocolValidationError> {
     if dsp_group_delay_us < 0 || dsp_group_delay_us > MAX_DSP_GROUP_DELAY_US {
         return Err(ProtocolValidationError::new(
@@ -787,6 +1029,238 @@ pub fn validate_calibration_bundle_delay(dsp_group_delay_us: i64) -> Result<(), 
                 dsp_group_delay_us, MAX_DSP_GROUP_DELAY_US
             ),
         ));
+    }
+    Ok(())
+}
+
+pub const VALID_SPEAKER_ROLES: &[&str] = &[
+    "MONO", "STEREO_L", "STEREO_R", "FL", "FR", "FC", "LFE1", "LFE2", "SL", "SR", "BL", "BR",
+    "TFL", "TFR", "TBL", "TBR",
+];
+
+pub fn validate_speaker_pair_request(req: &SpeakerPairRequest) -> Result<(), ProtocolValidationError> {
+    let cid = req.client_id.trim();
+    if cid.is_empty()
+        || cid.len() > 128
+        || cid.contains('/')
+        || cid.contains('\\')
+        || cid.contains("..")
+        || cid.chars().any(|c| c.is_control())
+    {
+        return Err(ProtocolValidationError::new(
+            "invalid_request",
+            "client_id must be 1..=128 safe non-control characters without path separators",
+        ));
+    }
+    let url = req.ws_url.trim();
+    if url.is_empty() || url.contains('\r') || url.contains('\n') || url.contains('\0') {
+        return Err(ProtocolValidationError::new(
+            "invalid_request",
+            "ws_url must be a non-empty ws://, wss://, or mdns:// URI",
+        ));
+    }
+    if req.roles.is_empty() || req.roles.len() > 8 {
+        return Err(ProtocolValidationError::new(
+            "invalid_request",
+            "roles must contain between 1 and 8 speaker roles",
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for role in &req.roles {
+        let norm = role.trim().to_ascii_uppercase();
+        if !VALID_SPEAKER_ROLES.contains(&norm.as_str()) {
+            return Err(ProtocolValidationError::new(
+                "invalid_request",
+                format!("Unsupported speaker role '{}'", role),
+            ));
+        }
+        if !seen.insert(norm) {
+            return Err(ProtocolValidationError::new(
+                "invalid_request",
+                format!("Duplicate speaker role '{}' in pair request", role),
+            ));
+        }
+    }
+    if let Some(delay) = req.fixed_hw_delay_us {
+        if !(0..=250_000).contains(&delay) {
+            return Err(ProtocolValidationError::new(
+                "invalid_request",
+                "fixed_hw_delay_us must be between 0 and 250000 us",
+            ));
+        }
+    }
+    if let Some(ref coord) = req.coord_m {
+        if coord.len() != 3 || coord.iter().any(|v| !v.is_finite() || v.abs() > 50.0) {
+            return Err(ProtocolValidationError::new(
+                "invalid_request",
+                "coord_m must be 3 finite coordinates in [-50.0, 50.0] meters",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_speaker_probe_chime(
+    req: &SpeakerProbeChimeRequest,
+) -> Result<(), ProtocolValidationError> {
+    let url = req.ws_url.trim();
+    if url.is_empty() || url.contains('\r') || url.contains('\n') || url.contains('\0') {
+        return Err(ProtocolValidationError::new(
+            "invalid_request",
+            "ws_url must be a non-empty ws://, wss://, or mdns:// URI",
+        ));
+    }
+    if let Some(ref sig) = req.signal {
+        if sig != "chime" && sig != "pink_noise" && sig != "pink_noise_burst" {
+            return Err(ProtocolValidationError::new(
+                "invalid_request",
+                format!("Unsupported probe signal '{}'", sig),
+            ));
+        }
+    }
+    if let Some(gain) = req.gain_dbfs {
+        if !gain.is_finite() || gain > MAX_CALIBRATION_GAIN_DBFS || gain < -60.0 {
+            return Err(ProtocolValidationError::new(
+                "invalid_request",
+                format!("gain_dbfs ({}) exceeds safe limit <= -12.0 dBFS", gain),
+            ));
+        }
+    }
+    if let Some(dur) = req.duration_ms {
+        if dur == 0 || dur > 5_000 {
+            return Err(ProtocolValidationError::new(
+                "invalid_request",
+                "duration_ms must be between 1 and 5000 ms",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_room_name(name: &str) -> Result<(), ProtocolValidationError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 80 || trimmed.chars().any(|c| c.is_control()) {
+        return Err(ProtocolValidationError::new(
+            "invalid_request",
+            "room_name must be 1..=80 non-control characters",
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_roles_list(roles: &[String]) -> Result<(), ProtocolValidationError> {
+    if roles.is_empty() || roles.len() > 12 {
+        return Err(ProtocolValidationError::new(
+            "invalid_request",
+            "roles must contain between 1 and 12 speaker roles",
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for role in roles {
+        let norm = role.trim().to_ascii_uppercase();
+        if !VALID_SPEAKER_ROLES.contains(&norm.as_str()) {
+            return Err(ProtocolValidationError::new(
+                "invalid_request",
+                format!("Unsupported speaker role '{}'", role),
+            ));
+        }
+        if !seen.insert(norm) {
+            return Err(ProtocolValidationError::new(
+                "invalid_request",
+                format!("Duplicate speaker role '{}'", role),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_local_output_pair_request(
+    req: &LocalOutputPairRequest,
+) -> Result<(), ProtocolValidationError> {
+    let dev = req.device_id.trim();
+    if dev.is_empty()
+        || dev.len() > 128
+        || dev.contains("..")
+        || dev.chars().any(|c| c.is_control())
+    {
+        return Err(ProtocolValidationError::new(
+            "invalid_request",
+            "device_id must be a non-empty ALSA PCM device identifier (e.g. plughw:0,3)",
+        ));
+    }
+    validate_roles_list(&req.roles)?;
+    if let Some(delay) = req.fixed_hw_delay_us {
+        if !(0..=250_000).contains(&delay) {
+            return Err(ProtocolValidationError::new(
+                "invalid_request",
+                "fixed_hw_delay_us must be between 0 and 250000 us",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_local_output_probe_chime(
+    req: &LocalOutputProbeChimeRequest,
+) -> Result<(), ProtocolValidationError> {
+    let dev = req.device_id.trim();
+    if dev.is_empty() || dev.len() > 128 || dev.chars().any(|c| c.is_control()) {
+        return Err(ProtocolValidationError::new(
+            "invalid_request",
+            "device_id must be a valid ALSA device identifier",
+        ));
+    }
+    if let Some(ref sig) = req.signal {
+        if sig != "chime" && sig != "pink_noise" && sig != "pink_noise_burst" {
+            return Err(ProtocolValidationError::new(
+                "invalid_request",
+                format!("Unsupported probe signal '{}'", sig),
+            ));
+        }
+    }
+    if let Some(gain) = req.gain_dbfs {
+        if !gain.is_finite() || gain > MAX_CALIBRATION_GAIN_DBFS || gain < -60.0 {
+            return Err(ProtocolValidationError::new(
+                "invalid_request",
+                format!("gain_dbfs ({}) exceeds safe limit <= -12.0 dBFS", gain),
+            ));
+        }
+    }
+    if let Some(dur) = req.duration_ms {
+        if dur == 0 || dur > 5_000 {
+            return Err(ProtocolValidationError::new(
+                "invalid_request",
+                "duration_ms must be between 1 and 5000 ms",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_noise_provision_request(
+    req: &NoiseEndpointProvisionRequest,
+) -> Result<(), ProtocolValidationError> {
+    let cid = req.client_id.trim();
+    if cid.is_empty()
+        || cid.len() > 128
+        || cid.contains('/')
+        || cid.contains('\\')
+        || cid.contains("..")
+        || cid.chars().any(|c| c.is_control())
+    {
+        return Err(ProtocolValidationError::new(
+            "invalid_request",
+            "client_id must be 1..=128 safe non-control characters without path separators",
+        ));
+    }
+    validate_roles_list(&req.roles)?;
+    if let Some(delay) = req.fixed_hw_delay_us {
+        if !(0..=250_000).contains(&delay) {
+            return Err(ProtocolValidationError::new(
+                "invalid_request",
+                "fixed_hw_delay_us must be between 0 and 250000 us",
+            ));
+        }
     }
     Ok(())
 }

@@ -173,8 +173,8 @@ async fn end_to_end_jellyfin_http_through_dsp_and_noise_kkpsk2_to_sink_and_strea
         received_frames
     );
 
-    // Confirm audio is non-silent (real DSP signal flowed end-to-end)
-    let sample_window = jitter.lock().unwrap().pop_frames(480);
+    // Confirm audio is non-silent (real DSP signal flowed end-to-end past limiter + HW alignment + fade-in)
+    let sample_window = jitter.lock().unwrap().pop_frames(1920);
     let peak = sample_window.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
     assert!(peak > 0.01, "Expected non-silent decrypted PCM peak, got {}", peak);
 

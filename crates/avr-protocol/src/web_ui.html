@@ -1,0 +1,2069 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>SpatialFin AVR — Multi-Room Audio Control</title>
+  <style>
+    :root {
+      color-scheme: dark light;
+      --bg: #111318;
+      --surface: #181c23;
+      --surface-2: #202631;
+      --surface-3: #28303e;
+      --text: #e1e2e8;
+      --text-muted: #a9b1be;
+      --border: #333c4b;
+      --primary: #a4c9fe;
+      --on-primary: #00315c;
+      --primary-container: #1f4876;
+      --on-primary-container: #d3e3ff;
+      --secondary-container: #3c4758;
+      --on-secondary-container: #d8e3f8;
+      --success: #6ee4c5;
+      --success-bg: #0e473b;
+      --warn: #ffbe74;
+      --warn-bg: #5b3611;
+      --error: #ffb4ab;
+      --error-bg: #690005;
+      --radius-sm: 10px;
+      --radius-md: 16px;
+      --radius-lg: 22px;
+      --radius-pill: 9999px;
+      --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f8f9ff;
+        --surface: #ffffff;
+        --surface-2: #eef1f8;
+        --surface-3: #dfe2eb;
+        --text: #191c20;
+        --text-muted: #43474e;
+        --border: #c3c6cf;
+        --primary: #3a608f;
+        --on-primary: #ffffff;
+        --primary-container: #d3e3ff;
+        --on-primary-container: #001c39;
+        --secondary-container: #d8e3f8;
+        --on-secondary-container: #111c2b;
+        --success: #0d6b56;
+        --success-bg: #d5fff3;
+        --warn: #8a5100;
+        --warn-bg: #ffe5c6;
+        --error: #ba1a1a;
+        --error-bg: #ffdad6;
+      }
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scrollbar-gutter: stable;
+    }
+
+    body {
+      margin: 0;
+      min-block-size: 100dvh;
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.45;
+      background: var(--bg);
+      color: var(--text);
+    }
+
+    button, input, select, textarea {
+      font: inherit;
+      color: inherit;
+    }
+
+    :focus-visible {
+      outline: 3px solid var(--primary);
+      outline-offset: 2px;
+    }
+
+    .app-shell {
+      display: grid;
+      grid-template-rows: auto 1fr;
+      min-block-size: 100dvh;
+      max-inline-size: 1360px;
+      margin-inline: auto;
+      padding: 16px;
+      gap: 16px;
+    }
+
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: safe center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 20px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-inline-size: 0;
+    }
+
+    .brand-mark {
+      inline-size: 38px;
+      block-size: 38px;
+      border-radius: 12px;
+      background: var(--primary-container);
+      color: var(--on-primary-container);
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+      font-size: 15px;
+      flex-shrink: 0;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 600;
+    }
+
+    .brand-sub {
+      color: var(--text-muted);
+      font-size: 12px;
+      overflow-wrap: anywhere;
+    }
+
+    .topbar-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: var(--radius-pill);
+      font-size: 12px;
+      font-weight: 500;
+      background: var(--surface-2);
+      color: var(--text-muted);
+      border: 1px solid var(--border);
+    }
+
+    .pill.ok {
+      background: var(--success-bg);
+      color: var(--success);
+      border-color: transparent;
+    }
+
+    .pill.warn {
+      background: var(--warn-bg);
+      color: var(--warn);
+      border-color: transparent;
+    }
+
+    .pill.primary {
+      background: var(--primary-container);
+      color: var(--on-primary-container);
+      border-color: transparent;
+    }
+
+    .dot {
+      inline-size: 8px;
+      block-size: 8px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-block-size: 36px;
+      padding: 7px 14px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 120ms ease, border-color 120ms ease;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: var(--surface-3);
+      border-color: var(--primary);
+    }
+
+    .btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: var(--primary);
+      color: var(--on-primary);
+      border-color: transparent;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      filter: brightness(1.06);
+      background: var(--primary);
+    }
+
+    .btn-danger {
+      color: var(--error);
+      border-color: color-mix(in srgb, var(--error) 45%, transparent);
+      background: transparent;
+    }
+
+    .btn-danger:hover:not(:disabled) {
+      background: var(--error-bg);
+      border-color: var(--error);
+    }
+
+    .btn-sm {
+      min-block-size: 30px;
+      padding: 4px 10px;
+      font-size: 12px;
+    }
+
+    .banner {
+      padding: 12px 16px;
+      border-radius: var(--radius-md);
+      font-weight: 500;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .banner[hidden] {
+      display: none;
+    }
+
+    .banner.info {
+      background: var(--secondary-container);
+      color: var(--on-secondary-container);
+    }
+
+    .banner.error {
+      background: var(--error-bg);
+      color: var(--error);
+    }
+
+    .banner.success {
+      background: var(--success-bg);
+      color: var(--success);
+    }
+
+    /* Auth Gate */
+    .auth-wrap {
+      display: grid;
+      place-items: start center;
+      padding-block: 24px;
+    }
+
+    .auth-card {
+      inline-size: min(100%, 520px);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .auth-card h2 {
+      margin: 0;
+      font-size: 20px;
+    }
+
+    /* Main Workspace Grid */
+    .workspace {
+      display: grid;
+      grid-template-columns: 300px minmax(0, 1fr);
+      gap: 16px;
+      align-items: start;
+    }
+
+    @media (max-width: 900px) {
+      .workspace {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      min-inline-size: 0;
+    }
+
+    .card-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .card-header h2, .card-header h3 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+    }
+
+    .muted {
+      color: var(--text-muted);
+      font-size: 13px;
+      margin: 0;
+    }
+
+    .main-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-inline-size: 0;
+    }
+
+    /* Room Sidebar List */
+    .room-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .room-btn {
+      inline-size: 100%;
+      text-align: start;
+      padding: 12px 14px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .room-btn:hover {
+      border-color: var(--primary);
+    }
+
+    .room-btn[aria-current="true"] {
+      background: var(--primary-container);
+      color: var(--on-primary-container);
+      border-color: var(--primary);
+    }
+
+    .room-btn-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-weight: 600;
+    }
+
+    .room-btn-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      font-size: 12px;
+      opacity: 0.88;
+    }
+
+    /* Forms & Inputs */
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-inline-size: 0;
+    }
+
+    .field label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    .input, select.input {
+      inline-size: 100%;
+      min-block-size: 38px;
+      padding: 8px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+    }
+
+    .form-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: end;
+    }
+
+    .form-row > .field {
+      flex: 1 1 160px;
+    }
+
+    .form-grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+      gap: 10px;
+    }
+
+    fieldset {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 12px;
+      margin: 0;
+    }
+
+    legend {
+      padding-inline: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    .chip-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .chip-option {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .chip-option:has(input:checked) {
+      background: var(--primary-container);
+      color: var(--on-primary-container);
+      border-color: var(--primary);
+    }
+
+    .chip-option input {
+      accent-color: var(--primary);
+      margin: 0;
+    }
+
+    /* Output Source Tabs */
+    .tab-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      border-block-end: 1px solid var(--border);
+      padding-block-end: 10px;
+    }
+
+    .tab-btn {
+      padding: 7px 14px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    .tab-btn[aria-selected="true"] {
+      background: var(--primary);
+      color: var(--on-primary);
+      border-color: transparent;
+    }
+
+    .tab-panel[hidden] {
+      display: none;
+    }
+
+    /* Item Lists inside Cards */
+    .item-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .item-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .item-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .item-title {
+      font-weight: 600;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .item-sub {
+      color: var(--text-muted);
+      font-size: 12px;
+      overflow-wrap: anywhere;
+    }
+
+    .item-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .code-box {
+      margin: 0;
+      padding: 12px;
+      border-radius: var(--radius-sm);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+
+    .pin-display {
+      font-family: var(--font-mono);
+      font-size: 36px;
+      font-weight: 700;
+      letter-spacing: 0.18em;
+      text-align: center;
+      padding: 16px;
+      border-radius: var(--radius-md);
+      background: var(--primary-container);
+      color: var(--on-primary-container);
+    }
+
+    details {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 10px 12px;
+      background: var(--surface-2);
+    }
+
+    summary {
+      cursor: pointer;
+      font-weight: 600;
+    }
+
+    /* Native Modal Dialogs (per modern-web-guidance) */
+    dialog {
+      padding: 0;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      background: var(--surface);
+      color: var(--text);
+      inline-size: min(calc(100% - 32px), 460px);
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+    }
+
+    dialog:modal {
+      overscroll-behavior: contain;
+    }
+
+    dialog::backdrop {
+      background: rgba(0, 0, 0, 0.62);
+      overflow: hidden;
+      overscroll-behavior: contain;
+    }
+
+    .dialog-body {
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .dialog-body h1 {
+      margin: 0;
+      font-size: 18px;
+    }
+
+    .dialog-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-block-start: 4px;
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">SF</div>
+        <div>
+          <h1>SpatialFin AVR</h1>
+          <div id="server-subtitle" class="brand-sub">Checking AVR status…</div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="health-pill" class="pill"><span class="dot"></span><span id="health-text">Connecting</span></span>
+        <button id="btn-pair-device" type="button" class="btn" hidden>Pair SpatialFin Device</button>
+        <button id="btn-refresh" type="button" class="btn" hidden>Refresh</button>
+        <button id="btn-signout" type="button" class="btn btn-danger" hidden>Sign Out</button>
+      </div>
+    </header>
+
+    <div id="status-banner" class="banner info" role="status" aria-live="polite" hidden>
+      <span id="status-banner-text"></span>
+      <button id="btn-dismiss-banner" type="button" class="btn btn-sm">Dismiss</button>
+    </div>
+
+    <!-- Sign-in View -->
+    <main id="auth-view" class="auth-wrap" hidden>
+      <section class="auth-card" aria-labelledby="auth-heading">
+        <h2 id="auth-heading">Connect to SpatialFin AVR</h2>
+        <p class="muted">
+          Pair this browser using a 6-digit PIN from your SpatialFin app (or run
+          <code>docker exec spatialfin-avr spatialfin-avr pair-pin</code> on the host PC),
+          or sign in with an existing Bearer token.
+        </p>
+
+        <form id="form-pair-pin" aria-labelledby="pin-form-title">
+          <fieldset>
+            <legend id="pin-form-title">Pair Browser with 6-Digit PIN</legend>
+            <div class="form-row" style="margin-block-start: 8px;">
+              <div class="field">
+                <label for="input-pin">6-Digit Pairing PIN <span aria-hidden="true">*</span></label>
+                <input
+                  id="input-pin"
+                  name="pin"
+                  class="input"
+                  type="text"
+                  inputmode="numeric"
+                  autocomplete="one-time-code"
+                  autocapitalize="none"
+                  autocorrect="off"
+                  spellcheck="false"
+                  maxlength="6"
+                  pattern="[0-9]{6}"
+                  placeholder="123456"
+                  required
+                >
+              </div>
+              <div class="field">
+                <label for="input-browser-name">Browser Label</label>
+                <input
+                  id="input-browser-name"
+                  name="client_name"
+                  class="input"
+                  type="text"
+                  value="SpatialFin AVR Web UI"
+                  maxlength="48"
+                >
+              </div>
+            </div>
+            <div class="dialog-actions" style="margin-block-start: 12px;">
+              <button type="submit" class="btn btn-primary">Pair &amp; Sign In</button>
+            </div>
+          </fieldset>
+        </form>
+
+        <details>
+          <summary>Or Sign In with Existing / Static Bearer Token</summary>
+          <form id="form-token-login" style="margin-block-start: 12px;" aria-label="Sign in with Bearer token">
+            <div class="field">
+              <label for="input-bearer-token">Bearer Token <span aria-hidden="true">*</span></label>
+              <input
+                id="input-bearer-token"
+                name="token"
+                class="input"
+                type="password"
+                autocomplete="current-password"
+                autocapitalize="none"
+                autocorrect="off"
+                spellcheck="false"
+                placeholder="savr_tok_... or SPATIALFIN_AVR_TOKEN"
+                required
+              >
+            </div>
+            <div class="dialog-actions" style="margin-block-start: 10px;">
+              <button type="submit" class="btn btn-primary">Connect with Token</button>
+            </div>
+          </form>
+        </details>
+      </section>
+    </main>
+
+    <!-- Authenticated Multi-Room Workspace -->
+    <div id="workspace-view" class="workspace" hidden>
+      <!-- Sidebar: Rooms -->
+      <aside class="card" aria-labelledby="rooms-heading">
+        <div class="card-header">
+          <h2 id="rooms-heading">Rooms</h2>
+          <span id="rooms-count-pill" class="pill">0</span>
+        </div>
+        <p class="muted">
+          Saved on this server and automatically shared across every paired SpatialFin app (Pixel, Galaxy XR, TV).
+        </p>
+        <ul id="room-list" class="room-list"></ul>
+
+        <form id="form-create-room" aria-label="Create new room">
+          <div class="field">
+            <label for="input-new-room">Create New Room</label>
+            <div class="form-row">
+              <input
+                id="input-new-room"
+                name="room_name"
+                class="input"
+                type="text"
+                placeholder="e.g. Living Room, Family Room"
+                maxlength="64"
+                required
+              >
+              <button type="submit" class="btn btn-primary">+ Create</button>
+            </div>
+          </div>
+        </form>
+      </aside>
+
+      <!-- Main Room Detail Workspace -->
+      <main class="main-stack">
+        <!-- Room Summary & Controls -->
+        <section class="card" aria-labelledby="active-room-title">
+          <div class="card-header">
+            <div>
+              <h2 id="active-room-title">Select a Room</h2>
+              <p id="active-room-meta" class="muted">Loading room profile…</p>
+            </div>
+            <div class="item-actions">
+              <button id="btn-rename-room" type="button" class="btn btn-sm">Rename</button>
+              <button id="btn-make-default" type="button" class="btn btn-sm">Set Default</button>
+              <button id="btn-delete-room" type="button" class="btn btn-sm btn-danger">Delete Room</button>
+            </div>
+          </div>
+
+          <div class="form-row" style="justify-content: space-between;">
+            <fieldset style="flex: 1 1 260px;">
+              <legend>Test Chime / Noise Gain</legend>
+              <div class="chip-group" id="gain-presets">
+                <label class="chip-option"><input type="radio" name="chime_gain" value="-30"> -30 dBFS</label>
+                <label class="chip-option"><input type="radio" name="chime_gain" value="-24" checked> -24 dBFS</label>
+                <label class="chip-option"><input type="radio" name="chime_gain" value="-18"> -18 dBFS</label>
+                <label class="chip-option"><input type="radio" name="chime_gain" value="-12"> -12 dBFS</label>
+              </div>
+            </fieldset>
+            <div id="connected-endpoints-summary" class="muted" style="flex: 1 1 240px;"></div>
+          </div>
+        </section>
+
+        <!-- Paired Speakers & Outputs in Active Room -->
+        <section class="card" aria-labelledby="paired-heading">
+          <div class="card-header">
+            <div>
+              <h2 id="paired-heading">1. Assigned Outputs &amp; Channels</h2>
+              <p class="muted">Test individual channels with chimes/pink noise, tweak hardware delay or 3D speaker positions, or remove outputs.</p>
+            </div>
+          </div>
+          <div id="paired-speakers-list" class="item-list"></div>
+        </section>
+
+        <!-- Add Outputs: Sendspin WS | Local HDMI/ALSA | ESP32 Noise TCP -->
+        <section class="card" aria-labelledby="add-outputs-heading">
+          <div class="card-header">
+            <div>
+              <h2 id="add-outputs-heading">2. Add Outputs to This Room</h2>
+              <p class="muted">Mix LAN Sendspin speakers, direct PC HDMI/ALSA soundbars, or ESP32 7.1 Noise TCP arrays per room.</p>
+            </div>
+          </div>
+
+          <div class="tab-bar" role="tablist" aria-label="Audio output types">
+            <button type="button" class="tab-btn" role="tab" id="tab-ws" aria-controls="panel-ws" aria-selected="true">LAN Sendspin Speakers</button>
+            <button type="button" class="tab-btn" role="tab" id="tab-alsa" aria-controls="panel-alsa" aria-selected="false">Local PC / HDMI (ALSA)</button>
+            <button type="button" class="tab-btn" role="tab" id="tab-noise" aria-controls="panel-noise" aria-selected="false">ESP32 / Noise TCP (:8937)</button>
+          </div>
+
+          <!-- Tab 1: LAN Sendspin WS -->
+          <div id="panel-ws" class="tab-panel" role="tabpanel" aria-labelledby="tab-ws">
+            <div class="item-list">
+              <div class="card-header">
+                <span class="muted">Discover <code>_sendspin._tcp</code> speakers on your LAN or add by WebSocket URL.</span>
+                <button id="btn-scan-ws" type="button" class="btn btn-primary">Scan LAN Speakers</button>
+              </div>
+              <div id="discovered-ws-list" class="item-list"></div>
+
+              <details>
+                <summary>Add Speaker Manually by WebSocket URL</summary>
+                <form id="form-manual-ws" style="margin-block-start: 12px; display: flex; flex-direction: column; gap: 10px;">
+                  <div class="form-row">
+                    <div class="field">
+                      <label for="ws-manual-id">Client ID <span aria-hidden="true">*</span></label>
+                      <input id="ws-manual-id" class="input" type="text" placeholder="voice-bedroom-right" autocapitalize="none" autocorrect="off" spellcheck="false" required>
+                    </div>
+                    <div class="field">
+                      <label for="ws-manual-name">Friendly Name</label>
+                      <input id="ws-manual-name" class="input" type="text" placeholder="Big Bedroom Right">
+                    </div>
+                  </div>
+                  <div class="form-row">
+                    <div class="field" style="flex: 2 1 240px;">
+                      <label for="ws-manual-url">WebSocket URL <span aria-hidden="true">*</span></label>
+                      <input id="ws-manual-url" class="input" type="url" placeholder="ws://192.168.1.253:8928/sendspin" autocapitalize="none" autocorrect="off" spellcheck="false" required>
+                    </div>
+                    <div class="field">
+                      <label for="ws-manual-role">Speaker Role</label>
+                      <select id="ws-manual-role" class="input"></select>
+                    </div>
+                    <div class="field">
+                      <label for="ws-manual-delay">HW Delay (ms)</label>
+                      <input id="ws-manual-delay" class="input" type="text" inputmode="numeric" value="15">
+                    </div>
+                  </div>
+                  <div class="dialog-actions">
+                    <button id="btn-manual-ws-probe" type="button" class="btn">Identify (Chime)</button>
+                    <button type="submit" class="btn btn-primary">Pair Speaker</button>
+                  </div>
+                </form>
+              </details>
+            </div>
+          </div>
+
+          <!-- Tab 2: Local PC / HDMI ALSA -->
+          <div id="panel-alsa" class="tab-panel" role="tabpanel" aria-labelledby="tab-alsa" hidden>
+            <div class="item-list">
+              <div class="card-header">
+                <span class="muted">Enumerate local PC HDMI, Analog, or USB ALSA playback devices (e.g. direct HDMI soundbar).</span>
+                <button id="btn-scan-alsa" type="button" class="btn btn-primary">Scan Local Outputs</button>
+              </div>
+              <div id="local-alsa-list" class="item-list"></div>
+            </div>
+          </div>
+
+          <!-- Tab 3: ESP32 / Noise TCP -->
+          <div id="panel-noise" class="tab-panel" role="tabpanel" aria-labelledby="tab-noise" hidden>
+            <form id="form-provision-noise" style="display: flex; flex-direction: column; gap: 12px;">
+              <div class="form-row">
+                <div class="field">
+                  <label for="noise-client-id">Sink Client ID <span aria-hidden="true">*</span></label>
+                  <input id="noise-client-id" class="input" type="text" value="esp32-family-71" autocapitalize="none" autocorrect="off" spellcheck="false" required>
+                </div>
+                <div class="field">
+                  <label for="noise-name">Friendly Name</label>
+                  <input id="noise-name" class="input" type="text" value="Family Room ESP32">
+                </div>
+                <div class="field">
+                  <label for="noise-delay">HW Delay (ms)</label>
+                  <input id="noise-delay" class="input" type="text" inputmode="numeric" value="14">
+                </div>
+              </div>
+              <div class="chip-group">
+                <button type="button" class="btn btn-sm" data-noise-preset="FL,FR">Preset: 2.0 Stereo</button>
+                <button type="button" class="btn btn-sm" data-noise-preset="FL,FR,FC,LFE1">Preset: 3.1 LCR+Sub</button>
+                <button type="button" class="btn btn-sm" data-noise-preset="FL,FR,FC,LFE1,SL,SR">Preset: 5.1 Surround</button>
+                <button type="button" class="btn btn-sm" data-noise-preset="FL,FR,FC,LFE1,SL,SR,BL,BR">Preset: 7.1 Surround</button>
+              </div>
+              <fieldset>
+                <legend>Assigned Channel Roles</legend>
+                <div id="noise-roles-group" class="chip-group"></div>
+              </fieldset>
+              <div class="dialog-actions">
+                <button type="submit" class="btn btn-primary">Provision Noise PSK</button>
+              </div>
+            </form>
+
+            <div id="noise-psk-result" class="item-card" style="margin-block-start: 12px;" hidden>
+              <div class="item-top">
+                <strong>Provisioned Sink PSK JSON (copy to ESP32 / <code>spatialfin-sink</code>)</strong>
+                <div class="item-actions">
+                  <button id="btn-copy-psk" type="button" class="btn btn-sm">Copy JSON</button>
+                  <button id="btn-download-psk" type="button" class="btn btn-sm">Download .json</button>
+                </div>
+              </div>
+              <pre id="noise-psk-json" class="code-box"></pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- Card 3: Tier 1 Calibration Bundle Upload & Rollback -->
+        <section class="card" aria-labelledby="cal-heading">
+          <div class="card-header">
+            <div>
+              <h2 id="cal-heading">3. Room EQ Calibration (Tier 1 REW / Cavern Bundle)</h2>
+              <p class="muted">Upload a CamillaDSP <code>config.yml</code> and optional FIR <code>.wav</code> files for this room, or revert to the previous backup EQ.</p>
+            </div>
+            <button id="btn-revert-eq" type="button" class="btn btn-sm">Revert to Backup EQ</button>
+          </div>
+          <form id="form-upload-bundle" class="form-row">
+            <div class="field">
+              <label for="input-bundle-yaml">CamillaDSP config.yml <span aria-hidden="true">*</span></label>
+              <input id="input-bundle-yaml" class="input" type="file" accept=".yml,.yaml,text/yaml,text/plain" required>
+            </div>
+            <div class="field">
+              <label for="input-bundle-wavs">Optional FIR .wav files</label>
+              <input id="input-bundle-wavs" class="input" type="file" accept=".wav,audio/wav" multiple>
+            </div>
+            <button type="submit" class="btn btn-primary">Upload &amp; Stage EQ</button>
+          </form>
+          <div id="staged-bundle-box" class="item-card" hidden>
+            <div class="item-top">
+              <span id="staged-bundle-text"></span>
+              <button id="btn-apply-bundle" type="button" class="btn btn-primary btn-sm">Apply Staged EQ</button>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Native Modal: Rename Room -->
+  <dialog id="dialog-rename" aria-labelledby="dialog-rename-title">
+    <form method="dialog" class="dialog-body" id="form-rename-dialog">
+      <h1 id="dialog-rename-title">Rename Room</h1>
+      <div class="field">
+        <label for="input-rename-room">New Room Name</label>
+        <input id="input-rename-room" class="input" type="text" maxlength="64" required autofocus>
+      </div>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="btn">Cancel</button>
+        <button type="submit" value="save" class="btn btn-primary">Save Name</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Native Modal: Delete Room Confirmation -->
+  <dialog id="dialog-delete-room" aria-labelledby="dialog-delete-title">
+    <form method="dialog" class="dialog-body">
+      <h1 id="dialog-delete-title">Delete Room?</h1>
+      <p id="dialog-delete-desc" class="muted"></p>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="btn" autofocus>Cancel</button>
+        <button type="submit" value="delete" class="btn btn-danger">Delete Room</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Native Modal: Edit Speaker Coords / WS Role -->
+  <dialog id="dialog-edit-speaker" aria-labelledby="dialog-edit-spk-title">
+    <form method="dialog" class="dialog-body" id="form-edit-speaker">
+      <h1 id="dialog-edit-spk-title">Edit Speaker</h1>
+      <p id="dialog-edit-spk-sub" class="muted"></p>
+      <div id="edit-ws-fields" style="display: flex; flex-direction: column; gap: 10px;">
+        <div class="form-row">
+          <div class="field">
+            <label for="edit-spk-role">Role</label>
+            <select id="edit-spk-role" class="input"></select>
+          </div>
+          <div class="field">
+            <label for="edit-spk-delay">HW Delay (ms)</label>
+            <input id="edit-spk-delay" class="input" type="text" inputmode="numeric">
+          </div>
+        </div>
+      </div>
+      <fieldset>
+        <legend>3D Position Relative to Listening Position (meters)</legend>
+        <div class="form-grid-3" style="margin-block-start: 6px;">
+          <div class="field">
+            <label for="edit-coord-x">X (+Right / -Left)</label>
+            <input id="edit-coord-x" class="input" type="text" inputmode="decimal">
+          </div>
+          <div class="field">
+            <label for="edit-coord-y">Y (+Up / -Down)</label>
+            <input id="edit-coord-y" class="input" type="text" inputmode="decimal">
+          </div>
+          <div class="field">
+            <label for="edit-coord-z">Z (-Front / +Back)</label>
+            <input id="edit-coord-z" class="input" type="text" inputmode="decimal">
+          </div>
+        </div>
+      </fieldset>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="btn">Cancel</button>
+        <button type="submit" value="save" class="btn btn-primary">Save Changes</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Native Modal: Pair SpatialFin Device (Live PIN) -->
+  <dialog id="dialog-pair-pin" aria-labelledby="dialog-pair-title">
+    <form method="dialog" class="dialog-body">
+      <h1 id="dialog-pair-title">Pair a SpatialFin App</h1>
+      <p class="muted">Open SpatialFin on your phone, Galaxy XR, or TV → Cast → Pair Theater Audio and enter this single-use 6-digit PIN:</p>
+      <div id="live-pair-pin" class="pin-display">------</div>
+      <p id="live-pair-expiry" class="muted" style="text-align: center;"></p>
+      <div class="field">
+        <label for="live-pair-uri">Pairing URI (for QR / Companion)</label>
+        <input id="live-pair-uri" class="input" type="text" readonly>
+      </div>
+      <div class="dialog-actions">
+        <button id="btn-copy-pair-uri" type="button" class="btn">Copy URI</button>
+        <button type="submit" value="close" class="btn btn-primary" autofocus>Done</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script>
+    (() => {
+      const STORAGE_TOKEN_KEY = 'spatialfin_avr_web_token';
+      const STORAGE_CLIENT_ID_KEY = 'spatialfin_avr_web_client_id';
+      const AVAILABLE_ROLES = ['FL', 'FR', 'FC', 'LFE1', 'SL', 'SR', 'BL', 'BR', 'TFL', 'TFR', 'MONO', 'STEREO_L', 'STEREO_R'];
+      const LOCAL_LAYOUT_PRESETS = [
+        { label: '2.0 Stereo', roles: ['FL', 'FR'] },
+        { label: '3.1 LCR+Sub', roles: ['FL', 'FR', 'FC', 'LFE1'] },
+        { label: '5.1 Surround', roles: ['FL', 'FR', 'FC', 'LFE1', 'SL', 'SR'] },
+        { label: '7.1 Surround', roles: ['FL', 'FR', 'FC', 'LFE1', 'SL', 'SR', 'BL', 'BR'] },
+      ];
+
+      const state = {
+        token: localStorage.getItem(STORAGE_TOKEN_KEY) || '',
+        clientId: localStorage.getItem(STORAGE_CLIENT_ID_KEY) || '',
+        serverId: '',
+        rooms: [],
+        activeRoomId: '',
+        selectedRoomId: '',
+        roomProfile: null,
+        roomProfileEtag: null,
+        roomStatus: null,
+        pairedSpeakers: [],
+        discoveredWs: [],
+        localOutputsSupported: true,
+        localOutputs: [],
+        stagedCalibrationId: null,
+        lastPskJson: '',
+        editingSpeaker: null,
+      };
+
+      const $ = (id) => document.getElementById(id);
+
+      function showBanner(text, kind = 'info') {
+        const el = $('status-banner');
+        el.className = `banner ${kind}`;
+        $('status-banner-text').textContent = text;
+        el.hidden = false;
+      }
+
+      function hideBanner() {
+        $('status-banner').hidden = true;
+      }
+
+      function selectedGainDbfs() {
+        const checked = document.querySelector('input[name="chime_gain"]:checked');
+        return checked ? Number(checked.value) : -24;
+      }
+
+      async function api(path, opts = {}) {
+        const headers = new Headers(opts.headers || {});
+        if (state.token && !opts.noAuth) {
+          headers.set('Authorization', `Bearer ${state.token}`);
+        }
+        if (opts.roomId) {
+          headers.set('X-Avr-Room-Id', opts.roomId);
+        }
+        if (opts.json !== undefined) {
+          headers.set('Content-Type', 'application/json');
+        }
+        const res = await fetch(path, {
+          method: opts.method || 'GET',
+          headers,
+          body: opts.json !== undefined ? JSON.stringify(opts.json) : opts.body,
+        });
+        const text = await res.text();
+        let data = null;
+        try { data = text ? JSON.parse(text) : null; } catch (_) {}
+        if (!res.ok) {
+          if (res.status === 401 && !opts.noAuth) {
+            clearSession(false);
+            showBanner('Session expired or revoked — please pair or sign in again.', 'error');
+          }
+          const msg = (data && data.message) ? `${data.message} (${data.error_code || res.status})` : `HTTP ${res.status}`;
+          throw new Error(msg);
+        }
+        return { data, etag: res.headers.get('ETag') };
+      }
+
+      function clearSession(clearMsg = true) {
+        state.token = '';
+        localStorage.removeItem(STORAGE_TOKEN_KEY);
+        $('workspace-view').hidden = true;
+        $('auth-view').hidden = false;
+        $('btn-pair-device').hidden = true;
+        $('btn-refresh').hidden = true;
+        $('btn-signout').hidden = true;
+        if (clearMsg) hideBanner();
+      }
+
+      function enterWorkspace() {
+        $('auth-view').hidden = true;
+        $('workspace-view').hidden = false;
+        $('btn-pair-device').hidden = false;
+        $('btn-refresh').hidden = false;
+        $('btn-signout').hidden = false;
+      }
+
+      async function checkHealth() {
+        try {
+          const { data } = await api('/health', { noAuth: true });
+          $('health-pill').className = 'pill ok';
+          $('health-text').textContent = `Online · up ${data.uptime_s}s`;
+          $('server-subtitle').textContent = `${location.host}${state.serverId ? ' · ' + state.serverId : ''}`;
+        } catch (_) {
+          $('health-pill').className = 'pill warn';
+          $('health-text').textContent = 'Unreachable';
+        }
+      }
+
+      async function refreshAll(preserveSelected = true) {
+        try {
+          const { data: roomsResp } = await api('/api/v1/rooms');
+          state.serverId = roomsResp.server_id || '';
+          state.activeRoomId = roomsResp.active_room_id || '';
+          state.rooms = roomsResp.rooms || [];
+          if (!preserveSelected || !state.rooms.some((r) => r.room_id === state.selectedRoomId)) {
+            state.selectedRoomId = state.activeRoomId || (state.rooms[0] && state.rooms[0].room_id) || '';
+          }
+          $('server-subtitle').textContent = `${location.host} · ${state.serverId}`;
+          renderRoomsSidebar();
+          if (state.selectedRoomId) {
+            await refreshSelectedRoom();
+          }
+        } catch (err) {
+          showBanner(err.message, 'error');
+        }
+      }
+
+      async function refreshSelectedRoom() {
+        const rid = state.selectedRoomId;
+        if (!rid) return;
+        const [profRes, statusRes, spkRes] = await Promise.all([
+          api('/api/v1/room/profile', { roomId: rid }),
+          api('/api/v1/status', { roomId: rid }),
+          api('/api/v1/speakers', { roomId: rid }),
+        ]);
+        state.roomProfile = profRes.data;
+        state.roomProfileEtag = profRes.etag;
+        state.roomStatus = statusRes.data;
+        state.pairedSpeakers = (spkRes.data && spkRes.data.paired) || [];
+        renderSelectedRoom();
+      }
+
+      function renderRoomsSidebar() {
+        $('rooms-count-pill').textContent = String(state.rooms.length);
+        const list = $('room-list');
+        list.textContent = '';
+        state.rooms.forEach((room) => {
+          const li = document.createElement('li');
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'room-btn';
+          btn.setAttribute('aria-current', room.room_id === state.selectedRoomId ? 'true' : 'false');
+          btn.addEventListener('click', async () => {
+            state.selectedRoomId = room.room_id;
+            state.stagedCalibrationId = null;
+            $('staged-bundle-box').hidden = true;
+            renderRoomsSidebar();
+            try { await refreshSelectedRoom(); } catch (e) { showBanner(e.message, 'error'); }
+          });
+
+          const top = document.createElement('div');
+          top.className = 'room-btn-top';
+          const nameSpan = document.createElement('span');
+          nameSpan.textContent = room.room_name;
+          const layoutSpan = document.createElement('span');
+          layoutSpan.className = 'pill primary';
+          layoutSpan.textContent = room.layout;
+          top.append(nameSpan, layoutSpan);
+
+          const meta = document.createElement('div');
+          meta.className = 'room-btn-meta';
+          const parts = [`${room.speaker_count} ch`];
+          if (room.is_default) parts.push('Default');
+          if (room.state && room.state.toLowerCase() !== 'idle') parts.push(room.state);
+          if (room.output_kinds && room.output_kinds.length) parts.push(room.output_kinds.join(' + '));
+          meta.textContent = parts.join(' · ');
+
+          btn.append(top, meta);
+          li.append(btn);
+          list.append(li);
+        });
+      }
+
+      function renderSelectedRoom() {
+        const room = state.rooms.find((r) => r.room_id === state.selectedRoomId);
+        const prof = state.roomProfile;
+        if (!room || !prof) return;
+
+        $('active-room-title').textContent = `${prof.room_name} (${prof.layout})`;
+        const isPlaying = room.state && room.state.toLowerCase() !== 'idle';
+        $('active-room-meta').textContent =
+          `Room ID: ${room.room_id} · State: ${room.state || 'idle'} · Profile v${prof.room_profile_version}${room.is_default ? ' · Default Room' : ''}`;
+        $('btn-make-default').disabled = !!room.is_default;
+        $('btn-delete-room').disabled = state.rooms.length <= 1 || isPlaying;
+
+        const eps = (state.roomStatus && state.roomStatus.connected_endpoints) || [];
+        $('connected-endpoints-summary').textContent = eps.length
+          ? 'Endpoints: ' + eps.map((e) => `${e.name} (${e.channel_count}ch, ${e.online ? 'online' : 'offline'})`).join(', ')
+          : 'No active endpoints connected yet.';
+
+        renderPairedSpeakers();
+      }
+
+      function renderPairedSpeakers() {
+        const container = $('paired-speakers-list');
+        container.textContent = '';
+        const speakers = (state.roomProfile && state.roomProfile.speakers) || [];
+        if (!speakers.length) {
+          const p = document.createElement('p');
+          p.className = 'muted';
+          p.textContent = 'No outputs assigned to this room yet. Use Section 2 below to scan LAN Sendspin speakers, assign a local HDMI/ALSA output, or provision an ESP32 Noise sink.';
+          container.append(p);
+          return;
+        }
+
+        const removedOnce = new Set();
+        speakers.forEach((sp) => {
+          const meta = state.pairedSpeakers.find((p) => p.client_id === sp.client_id);
+          const wsUrl = meta && meta.ws_url && /^wss?:\/\//i.test(meta.ws_url) ? meta.ws_url : null;
+          const tier = (sp.transport_tier || (meta && meta.transport_tier) || '').toLowerCase();
+          const badgeLabel = tier.includes('alsa')
+            ? 'HDMI / ALSA'
+            : (tier.includes('ws') || wsUrl ? 'Sendspin WS' : 'ESP32 / Noise TCP');
+
+          const card = document.createElement('div');
+          card.className = 'item-card';
+
+          const top = document.createElement('div');
+          top.className = 'item-top';
+
+          const left = document.createElement('div');
+          const title = document.createElement('div');
+          title.className = 'item-title';
+
+          const roleBadge = document.createElement('span');
+          roleBadge.className = 'pill primary';
+          roleBadge.textContent = sp.role;
+
+          const nameText = document.createElement('span');
+          nameText.textContent = `${(meta && meta.name) || sp.client_id} (ch ${sp.channel_index})`;
+
+          const tierBadge = document.createElement('span');
+          tierBadge.className = 'pill';
+          tierBadge.textContent = badgeLabel;
+
+          title.append(roleBadge, nameText, tierBadge);
+
+          const sub = document.createElement('div');
+          sub.className = 'item-sub';
+          const coords = (sp.coord_m || [0, 0, 0]).map((n) => Number(n).toFixed(2)).join(', ');
+          sub.textContent = `Client ID: ${sp.client_id} · HW delay ${Math.round((sp.fixed_hw_delay_us || 0) / 1000)} ms · Coord (${coords} m)${meta && meta.ws_url ? ' · ' + meta.ws_url : ''}`;
+
+          left.append(title, sub);
+
+          const actions = document.createElement('div');
+          actions.className = 'item-actions';
+
+          const chimeBtn = document.createElement('button');
+          chimeBtn.type = 'button';
+          chimeBtn.className = 'btn btn-sm';
+          chimeBtn.textContent = 'Chime';
+          chimeBtn.addEventListener('click', () => playRoomSignal(sp.role, 'chime', 800));
+
+          const noiseBtn = document.createElement('button');
+          noiseBtn.type = 'button';
+          noiseBtn.className = 'btn btn-sm';
+          noiseBtn.textContent = 'Pink Noise';
+          noiseBtn.addEventListener('click', () => playRoomSignal(sp.role, 'pink_noise', 2000));
+
+          const editBtn = document.createElement('button');
+          editBtn.type = 'button';
+          editBtn.className = 'btn btn-sm';
+          editBtn.textContent = 'Edit';
+          editBtn.addEventListener('click', () => openEditSpeakerDialog(sp, meta, wsUrl));
+
+          actions.append(chimeBtn, noiseBtn, editBtn);
+
+          if (!removedOnce.has(sp.client_id)) {
+            removedOnce.add(sp.client_id);
+            const removeBtn = document.createElement('button');
+            removeBtn.type = 'button';
+            removeBtn.className = 'btn btn-sm btn-danger';
+            removeBtn.textContent = 'Remove Output';
+            removeBtn.addEventListener('click', async () => {
+              try {
+                await api(`/api/v1/speakers/${encodeURIComponent(sp.client_id)}`, {
+                  method: 'DELETE',
+                  roomId: state.selectedRoomId,
+                });
+                showBanner(`Removed ${sp.client_id} from room.`, 'success');
+                await refreshAll(true);
+              } catch (e) {
+                showBanner(e.message, 'error');
+              }
+            });
+            actions.append(removeBtn);
+          }
+
+          top.append(left, actions);
+          card.append(top);
+          container.append(card);
+        });
+      }
+
+      async function playRoomSignal(role, signal, durationMs) {
+        try {
+          await api('/api/v1/calibration/chime', {
+            method: 'POST',
+            roomId: state.selectedRoomId,
+            json: { role, signal, gain_dbfs: selectedGainDbfs(), duration_ms: durationMs },
+          });
+          showBanner(`Played ${signal} on ${role} at ${selectedGainDbfs()} dBFS.`, 'info');
+        } catch (e) {
+          showBanner(e.message, 'error');
+        }
+      }
+
+      function openEditSpeakerDialog(sp, meta, wsUrl) {
+        state.editingSpeaker = { sp, meta, wsUrl };
+        $('dialog-edit-spk-title').textContent = `Edit ${sp.role} · ${(meta && meta.name) || sp.client_id}`;
+        $('dialog-edit-spk-sub').textContent = wsUrl
+          ? `Sendspin WS (${wsUrl})`
+          : `Output ${sp.client_id} (${sp.transport_tier})`;
+        $('edit-ws-fields').hidden = !wsUrl;
+        if (wsUrl) {
+          $('edit-spk-role').value = sp.role;
+          $('edit-spk-delay').value = String(Math.round((sp.fixed_hw_delay_us || 15000) / 1000));
+        }
+        const c = sp.coord_m || [0, 0, -2.5];
+        $('edit-coord-x').value = String(c[0] ?? 0);
+        $('edit-coord-y').value = String(c[1] ?? 0);
+        $('edit-coord-z').value = String(c[2] ?? -2.5);
+        $('dialog-edit-speaker').showModal();
+      }
+
+      function renderDiscoveredWs() {
+        const container = $('discovered-ws-list');
+        container.textContent = '';
+        if (!state.discoveredWs.length) {
+          const p = document.createElement('p');
+          p.className = 'muted';
+          p.textContent = 'Click "Scan LAN Speakers" to discover _sendspin._tcp speakers, or expand "Add Speaker Manually" below.';
+          container.append(p);
+          return;
+        }
+        state.discoveredWs.forEach((disc) => {
+          const card = document.createElement('div');
+          card.className = 'item-card';
+
+          const top = document.createElement('div');
+          top.className = 'item-top';
+
+          const info = document.createElement('div');
+          const title = document.createElement('div');
+          title.className = 'item-title';
+          title.textContent = disc.name;
+          const sub = document.createElement('div');
+          sub.className = 'item-sub';
+          sub.textContent = `${disc.ws_url} · ${disc.already_paired ? 'Paired (' + disc.assigned_roles.join('/') + ')' : 'Unpaired'}`;
+          info.append(title, sub);
+
+          const actions = document.createElement('div');
+          actions.className = 'item-actions';
+
+          const roleSel = document.createElement('select');
+          roleSel.className = 'input';
+          roleSel.style.inlineSize = 'auto';
+          roleSel.setAttribute('aria-label', `Role for ${disc.name}`);
+          AVAILABLE_ROLES.forEach((r) => {
+            const opt = document.createElement('option');
+            opt.value = r;
+            opt.textContent = r;
+            roleSel.append(opt);
+          });
+          roleSel.value = (disc.assigned_roles && disc.assigned_roles[0]) || (state.pairedSpeakers.length ? 'FR' : 'FL');
+
+          const probeBtn = document.createElement('button');
+          probeBtn.type = 'button';
+          probeBtn.className = 'btn btn-sm';
+          probeBtn.textContent = 'Identify';
+          probeBtn.addEventListener('click', async () => {
+            try {
+              await api('/api/v1/speakers/probe-chime', {
+                method: 'POST',
+                roomId: state.selectedRoomId,
+                json: { ws_url: disc.ws_url, client_id: disc.client_id, signal: 'chime', gain_dbfs: selectedGainDbfs(), duration_ms: 800 },
+              });
+              showBanner(`Played identification chime on ${disc.name}.`, 'info');
+            } catch (e) {
+              showBanner(e.message, 'error');
+            }
+          });
+
+          const pairBtn = document.createElement('button');
+          pairBtn.type = 'button';
+          pairBtn.className = 'btn btn-primary btn-sm';
+          pairBtn.textContent = disc.already_paired ? 'Update Role' : 'Pair to Room';
+          pairBtn.addEventListener('click', async () => {
+            try {
+              await api('/api/v1/speakers/pair', {
+                method: 'POST',
+                roomId: state.selectedRoomId,
+                json: {
+                  client_id: disc.client_id,
+                  name: disc.name,
+                  ws_url: disc.ws_url,
+                  roles: [roleSel.value],
+                  fixed_hw_delay_us: 15000,
+                },
+              });
+              showBanner(`Paired ${disc.name} as ${roleSel.value}.`, 'success');
+              await refreshAll(true);
+            } catch (e) {
+              showBanner(e.message, 'error');
+            }
+          });
+
+          actions.append(roleSel, probeBtn, pairBtn);
+          top.append(info, actions);
+          card.append(top);
+          container.append(card);
+        });
+      }
+
+      function renderLocalAlsa() {
+        const container = $('local-alsa-list');
+        container.textContent = '';
+        if (!state.localOutputsSupported) {
+          const p = document.createElement('p');
+          p.className = 'muted';
+          p.textContent = 'Local ALSA outputs are disabled in this spatialfin-avr build.';
+          container.append(p);
+          return;
+        }
+        if (!state.localOutputs.length) {
+          const p = document.createElement('p');
+          p.className = 'muted';
+          p.textContent = 'Click "Scan Local Outputs" to list HDMI, Analog, and USB ALSA playback ports attached to this PC.';
+          container.append(p);
+          return;
+        }
+        state.localOutputs.forEach((dev, idx) => {
+          const card = document.createElement('div');
+          card.className = 'item-card';
+
+          const top = document.createElement('div');
+          top.className = 'item-top';
+
+          const info = document.createElement('div');
+          const title = document.createElement('div');
+          title.className = 'item-title';
+          const kindPill = document.createElement('span');
+          kindPill.className = 'pill primary';
+          kindPill.textContent = (dev.kind || 'alsa').toUpperCase();
+          const nameSpan = document.createElement('span');
+          nameSpan.textContent = dev.name;
+          title.append(kindPill, nameSpan);
+
+          const sub = document.createElement('div');
+          sub.className = 'item-sub';
+          const assignedRoom = dev.assigned_room_id
+            ? state.rooms.find((r) => r.room_id === dev.assigned_room_id)
+            : null;
+          sub.textContent = `${dev.device_id} · ${dev.min_channels}–${dev.max_channels}ch${assignedRoom ? ' · Assigned to ' + assignedRoom.room_name : ''}`;
+          info.append(title, sub);
+
+          const probeBtn = document.createElement('button');
+          probeBtn.type = 'button';
+          probeBtn.className = 'btn btn-sm';
+          probeBtn.textContent = 'Identify (Chime)';
+          probeBtn.addEventListener('click', async () => {
+            try {
+              await api('/api/v1/outputs/local/probe-chime', {
+                method: 'POST',
+                roomId: state.selectedRoomId,
+                json: { device_id: dev.device_id, signal: 'chime', gain_dbfs: selectedGainDbfs(), duration_ms: 800 },
+              });
+              showBanner(`Played chime on local output ${dev.device_id}.`, 'info');
+            } catch (e) {
+              showBanner(e.message, 'error');
+            }
+          });
+
+          top.append(info, probeBtn);
+
+          const presetSet = document.createElement('fieldset');
+          const legend = document.createElement('legend');
+          legend.textContent = 'Channel Layout';
+          presetSet.append(legend);
+          const group = document.createElement('div');
+          group.className = 'chip-group';
+          const radioName = `alsa_layout_${idx}`;
+          const defaultIdx = dev.max_channels >= 8 ? 3 : (dev.max_channels >= 6 ? 2 : 0);
+
+          LOCAL_LAYOUT_PRESETS.forEach((preset, pIdx) => {
+            const lbl = document.createElement('label');
+            lbl.className = 'chip-option';
+            const radio = document.createElement('input');
+            radio.type = 'radio';
+            radio.name = radioName;
+            radio.value = String(pIdx);
+            radio.checked = pIdx === defaultIdx;
+            if (preset.roles.length > Math.max(dev.max_channels || 2, 2)) {
+              radio.disabled = true;
+            }
+            lbl.append(radio, document.createTextNode(preset.label));
+            group.append(lbl);
+          });
+          presetSet.append(group);
+
+          const bottom = document.createElement('div');
+          bottom.className = 'form-row';
+          bottom.style.justifyContent = 'space-between';
+
+          const delayField = document.createElement('div');
+          delayField.className = 'field';
+          delayField.style.maxInlineSize = '150px';
+          const delayLbl = document.createElement('label');
+          const delayId = `alsa_delay_${idx}`;
+          delayLbl.setAttribute('for', delayId);
+          delayLbl.textContent = 'HW Delay (ms)';
+          const delayInput = document.createElement('input');
+          delayInput.id = delayId;
+          delayInput.className = 'input';
+          delayInput.type = 'text';
+          delayInput.inputMode = 'numeric';
+          delayInput.value = '12';
+          delayField.append(delayLbl, delayInput);
+
+          const assignBtn = document.createElement('button');
+          assignBtn.type = 'button';
+          assignBtn.className = 'btn btn-primary';
+          assignBtn.textContent = 'Assign to Room';
+          assignBtn.addEventListener('click', async () => {
+            const chosenRadio = card.querySelector(`input[name="${radioName}"]:checked`);
+            const preset = LOCAL_LAYOUT_PRESETS[Number(chosenRadio ? chosenRadio.value : 0)];
+            const delayUs = (parseInt(delayInput.value, 10) || 12) * 1000;
+            try {
+              await api('/api/v1/outputs/local/pair', {
+                method: 'POST',
+                roomId: state.selectedRoomId,
+                json: {
+                  device_id: dev.device_id,
+                  name: dev.name,
+                  roles: preset.roles,
+                  fixed_hw_delay_us: delayUs,
+                },
+              });
+              showBanner(`Assigned ${dev.name} (${preset.label}) to room.`, 'success');
+              await refreshAll(true);
+              await scanLocalAlsa(true);
+            } catch (e) {
+              showBanner(e.message, 'error');
+            }
+          });
+
+          bottom.append(delayField, assignBtn);
+          card.append(top, presetSet, bottom);
+          container.append(card);
+        });
+      }
+
+      async function scanLocalAlsa(quiet = false) {
+        try {
+          const { data } = await api('/api/v1/outputs/local');
+          state.localOutputsSupported = !!data.alsa_supported;
+          state.localOutputs = data.devices || [];
+          renderLocalAlsa();
+          if (!quiet) {
+            showBanner(`Found ${state.localOutputs.length} local HDMI / ALSA output(s).`, 'info');
+          }
+        } catch (e) {
+          showBanner(e.message, 'error');
+        }
+      }
+
+      function populateStaticRoleSelectors() {
+        for (const selId of ['ws-manual-role', 'edit-spk-role']) {
+          const sel = $(selId);
+          sel.textContent = '';
+          AVAILABLE_ROLES.forEach((r) => {
+            const opt = document.createElement('option');
+            opt.value = r;
+            opt.textContent = r;
+            sel.append(opt);
+          });
+        }
+        $('ws-manual-role').value = 'FR';
+
+        const noiseGroup = $('noise-roles-group');
+        noiseGroup.textContent = '';
+        const defaultNoise = new Set(['FL', 'FR', 'FC', 'LFE1', 'SL', 'SR', 'BL', 'BR']);
+        AVAILABLE_ROLES.forEach((r) => {
+          const lbl = document.createElement('label');
+          lbl.className = 'chip-option';
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.name = 'noise_roles';
+          cb.value = r;
+          cb.checked = defaultNoise.has(r);
+          lbl.append(cb, document.createTextNode(r));
+          noiseGroup.append(lbl);
+        });
+      }
+
+      // Wire Tabs
+      const tabs = [
+        ['tab-ws', 'panel-ws'],
+        ['tab-alsa', 'panel-alsa'],
+        ['tab-noise', 'panel-noise'],
+      ];
+      tabs.forEach(([tabId, panelId]) => {
+        $(tabId).addEventListener('click', () => {
+          tabs.forEach(([t, p]) => {
+            const active = t === tabId;
+            $(t).setAttribute('aria-selected', active ? 'true' : 'false');
+            $(p).hidden = !active;
+          });
+          if (tabId === 'tab-alsa' && !state.localOutputs.length) {
+            scanLocalAlsa(true);
+          }
+        });
+      });
+
+      // Wire Auth Forms
+      $('form-pair-pin').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const pin = $('input-pin').value.trim();
+        const clientName = $('input-browser-name').value.trim() || 'SpatialFin AVR Web UI';
+        const clientId = state.clientId || `webui-${crypto.randomUUID ? crypto.randomUUID() : Date.now()}`;
+        try {
+          const { data } = await api('/api/v1/pair/claim', {
+            method: 'POST',
+            noAuth: true,
+            json: { pin, client_id: clientId, client_name: clientName },
+          });
+          state.token = data.avr_token;
+          state.clientId = clientId;
+          localStorage.setItem(STORAGE_TOKEN_KEY, state.token);
+          localStorage.setItem(STORAGE_CLIENT_ID_KEY, state.clientId);
+          $('input-pin').value = '';
+          enterWorkspace();
+          showBanner('Paired browser successfully!', 'success');
+          await refreshAll(false);
+        } catch (err) {
+          showBanner(err.message, 'error');
+        }
+      });
+
+      $('form-token-login').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const tok = $('input-bearer-token').value.trim();
+        if (!tok) return;
+        state.token = tok;
+        try {
+          await api('/api/v1/rooms');
+          localStorage.setItem(STORAGE_TOKEN_KEY, state.token);
+          $('input-bearer-token').value = '';
+          enterWorkspace();
+          showBanner('Connected to SpatialFin AVR.', 'success');
+          await refreshAll(false);
+        } catch (err) {
+          state.token = '';
+          showBanner(err.message, 'error');
+        }
+      });
+
+      $('btn-signout').addEventListener('click', async () => {
+        if (state.clientId && state.token) {
+          try {
+            await api(`/api/v1/clients/${encodeURIComponent(state.clientId)}`, { method: 'DELETE' });
+          } catch (_) {}
+        }
+        clearSession(true);
+        showBanner('Signed out.', 'info');
+      });
+
+      $('btn-dismiss-banner').addEventListener('click', hideBanner);
+      $('btn-refresh').addEventListener('click', () => {
+        checkHealth();
+        refreshAll(true);
+      });
+
+      // Pair Another Device Modal
+      $('btn-pair-device').addEventListener('click', async () => {
+        try {
+          const { data } = await api('/api/v1/pair/pin', { method: 'POST' });
+          $('live-pair-pin').textContent = data.pin || '------';
+          $('live-pair-uri').value = data.qr_uri || '';
+          const secs = Math.max(0, Math.round((data.expires_at_s || 0) - Date.now() / 1000));
+          $('live-pair-expiry').textContent = `Valid for ~${secs} seconds (single use).`;
+          $('dialog-pair-pin').showModal();
+        } catch (e) {
+          showBanner(e.message, 'error');
+        }
+      });
+
+      $('btn-copy-pair-uri').addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText($('live-pair-uri').value);
+          showBanner('Copied pairing URI to clipboard.', 'success');
+        } catch (_) {}
+      });
+
+      // Create Room
+      $('form-create-room').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const name = $('input-new-room').value.trim();
+        if (!name) return;
+        try {
+          const { data } = await api('/api/v1/rooms', {
+            method: 'POST',
+            json: { room_name: name },
+          });
+          $('input-new-room').value = '';
+          state.selectedRoomId = data.room_id;
+          showBanner(`Created room "${data.room_name}".`, 'success');
+          await refreshAll(true);
+        } catch (err) {
+          showBanner(err.message, 'error');
+        }
+      });
+
+      // Rename Room Dialog
+      $('btn-rename-room').addEventListener('click', () => {
+        const room = state.rooms.find((r) => r.room_id === state.selectedRoomId);
+        if (!room) return;
+        $('input-rename-room').value = room.room_name;
+        $('dialog-rename').showModal();
+      });
+
+      $('dialog-rename').addEventListener('close', async () => {
+        const dialog = $('dialog-rename');
+        const action = dialog.returnValue;
+        dialog.returnValue = '';
+        if (action !== 'save') return;
+        const nextName = $('input-rename-room').value.trim();
+        if (!nextName) return;
+        try {
+          await api(`/api/v1/rooms/${encodeURIComponent(state.selectedRoomId)}`, {
+            method: 'PATCH',
+            json: { room_name: nextName },
+          });
+          showBanner(`Renamed room to "${nextName}".`, 'success');
+          await refreshAll(true);
+        } catch (err) {
+          showBanner(err.message, 'error');
+        }
+      });
+
+      // Make Default Room
+      $('btn-make-default').addEventListener('click', async () => {
+        try {
+          await api(`/api/v1/rooms/${encodeURIComponent(state.selectedRoomId)}`, {
+            method: 'PATCH',
+            json: { make_default: true },
+          });
+          showBanner('Updated default room.', 'success');
+          await refreshAll(true);
+        } catch (err) {
+          showBanner(err.message, 'error');
+        }
+      });
+
+      // Delete Room Dialog
+      $('btn-delete-room').addEventListener('click', () => {
+        const room = state.rooms.find((r) => r.room_id === state.selectedRoomId);
+        if (!room) return;
+        $('dialog-delete-desc').textContent = `Delete "${room.room_name}" (${room.layout}) and its room EQ settings? Paired speakers can be reassigned to another room.`;
+        $('dialog-delete-room').showModal();
+      });
+
+      $('dialog-delete-room').addEventListener('close', async () => {
+        const dialog = $('dialog-delete-room');
+        const action = dialog.returnValue;
+        dialog.returnValue = '';
+        if (action !== 'delete') return;
+        try {
+          const { data } = await api(`/api/v1/rooms/${encodeURIComponent(state.selectedRoomId)}`, {
+            method: 'DELETE',
+          });
+          state.selectedRoomId = data.active_room_id || '';
+          showBanner('Deleted room.', 'success');
+          await refreshAll(true);
+        } catch (err) {
+          showBanner(err.message, 'error');
+        }
+      });
+
+      // Edit Speaker Dialog Save
+      $('dialog-edit-speaker').addEventListener('close', async () => {
+        const dialog = $('dialog-edit-speaker');
+        const action = dialog.returnValue;
+        dialog.returnValue = '';
+        const ctx = state.editingSpeaker;
+        state.editingSpeaker = null;
+        if (action !== 'save' || !ctx) return;
+
+        const x = parseFloat($('edit-coord-x').value);
+        const y = parseFloat($('edit-coord-y').value);
+        const z = parseFloat($('edit-coord-z').value);
+        const coord = (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) ? [x, y, z] : null;
+
+        try {
+          if (ctx.wsUrl) {
+            const role = $('edit-spk-role').value;
+            const delayUs = (parseInt($('edit-spk-delay').value, 10) || 15) * 1000;
+            await api('/api/v1/speakers/pair', {
+              method: 'POST',
+              roomId: state.selectedRoomId,
+              json: {
+                client_id: ctx.sp.client_id,
+                name: (ctx.meta && ctx.meta.name) || ctx.sp.client_id,
+                ws_url: ctx.wsUrl,
+                roles: [role],
+                fixed_hw_delay_us: delayUs,
+                coord_m: coord,
+              },
+            });
+          } else if (coord && state.roomProfile) {
+            const updated = structuredClone(state.roomProfile);
+            updated.speakers = updated.speakers.map((s) =>
+              (s.client_id === ctx.sp.client_id && s.role === ctx.sp.role) ? { ...s, coord_m: coord } : s
+            );
+            const headers = state.roomProfileEtag ? { 'If-Match': state.roomProfileEtag } : {};
+            await api('/api/v1/room/profile', {
+              method: 'PUT',
+              roomId: state.selectedRoomId,
+              headers,
+              json: updated,
+            });
+          }
+          showBanner('Saved speaker changes.', 'success');
+          await refreshAll(true);
+        } catch (err) {
+          showBanner(err.message, 'error');
+        }
+      });
+
+      // Scan LAN WS Speakers
+      $('btn-scan-ws').addEventListener('click', async () => {
+        const btn = $('btn-scan-ws');
+        btn.disabled = true;
+        btn.textContent = 'Scanning…';
+        try {
+          const { data } = await api('/api/v1/speakers/discover', { roomId: state.selectedRoomId });
+          state.discoveredWs = data.discovered || [];
+          renderDiscoveredWs();
+          showBanner(`Found ${state.discoveredWs.length} Sendspin speaker(s) on LAN.`, 'info');
+        } catch (e) {
+          showBanner(e.message, 'error');
+        } finally {
+          btn.disabled = false;
+          btn.textContent = 'Scan LAN Speakers';
+        }
+      });
+
+      $('btn-manual-ws-probe').addEventListener('click', async () => {
+        const wsUrl = $('ws-manual-url').value.trim();
+        if (!wsUrl) return;
+        try {
+          await api('/api/v1/speakers/probe-chime', {
+            method: 'POST',
+            roomId: state.selectedRoomId,
+            json: {
+              ws_url: wsUrl,
+              client_id: $('ws-manual-id').value.trim() || null,
+              signal: 'chime',
+              gain_dbfs: selectedGainDbfs(),
+              duration_ms: 800,
+            },
+          });
+          showBanner(`Played identification chime on ${wsUrl}.`, 'info');
+        } catch (e) {
+          showBanner(e.message, 'error');
+        }
+      });
+
+      $('form-manual-ws').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const clientId = $('ws-manual-id').value.trim();
+        const wsUrl = $('ws-manual-url').value.trim();
+        const name = $('ws-manual-name').value.trim() || null;
+        const role = $('ws-manual-role').value;
+        const delayUs = (parseInt($('ws-manual-delay').value, 10) || 15) * 1000;
+        try {
+          await api('/api/v1/speakers/pair', {
+            method: 'POST',
+            roomId: state.selectedRoomId,
+            json: { client_id: clientId, name, ws_url: wsUrl, roles: [role], fixed_hw_delay_us: delayUs },
+          });
+          showBanner(`Paired ${clientId} as ${role}.`, 'success');
+          await refreshAll(true);
+        } catch (err) {
+          showBanner(err.message, 'error');
+        }
+      });
+
+      // Scan Local ALSA Outputs
+      $('btn-scan-alsa').addEventListener('click', () => scanLocalAlsa(false));
+
+      // Noise Provisioning Presets & Form
+      document.querySelectorAll('[data-noise-preset]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const wanted = new Set(btn.getAttribute('data-noise-preset').split(','));
+          document.querySelectorAll('input[name="noise_roles"]').forEach((cb) => {
+            cb.checked = wanted.has(cb.value);
+          });
+        });
+      });
+
+      $('form-provision-noise').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const clientId = $('noise-client-id').value.trim();
+        const name = $('noise-name').value.trim() || null;
+        const delayUs = (parseInt($('noise-delay').value, 10) || 14) * 1000;
+        const roles = Array.from(document.querySelectorAll('input[name="noise_roles"]:checked')).map((c) => c.value);
+        if (!roles.length) {
+          showBanner('Select at least one channel role.', 'error');
+          return;
+        }
+        try {
+          const { data } = await api('/api/v1/outputs/noise/provision', {
+            method: 'POST',
+            roomId: state.selectedRoomId,
+            json: {
+              client_id: clientId,
+              name,
+              roles,
+              transport_tier: 'wifi_esp32_noise',
+              fixed_hw_delay_us: delayUs,
+            },
+          });
+          state.lastPskJson = JSON.stringify(data.psk_config, null, 2);
+          $('noise-psk-json').textContent = state.lastPskJson;
+          $('noise-psk-result').hidden = false;
+          showBanner(`Provisioned ${clientId} (${roles.length}ch). Copy the PSK JSON below.`, 'success');
+          await refreshAll(true);
+        } catch (err) {
+          showBanner(err.message, 'error');
+        }
+      });
+
+      $('btn-copy-psk').addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(state.lastPskJson);
+          showBanner('Copied PSK JSON to clipboard.', 'success');
+        } catch (_) {}
+      });
+
+      $('btn-download-psk').addEventListener('click', () => {
+        const blob = new Blob([state.lastPskJson], { type: 'application/json' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `${$('noise-client-id').value.trim() || 'sink'}_psk.json`;
+        a.click();
+        URL.revokeObjectURL(a.href);
+      });
+
+      // Tier 1 Calibration Bundle Upload & Apply/Revert
+      $('form-upload-bundle').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const yamlFile = $('input-bundle-yaml').files[0];
+        if (!yamlFile) return;
+        const fd = new FormData();
+        fd.append('config_yaml', yamlFile, yamlFile.name);
+        for (const wav of $('input-bundle-wavs').files) {
+          fd.append('fir_wavs', wav, wav.name);
+        }
+        try {
+          const { data } = await api('/api/v1/calibration/bundles', {
+            method: 'POST',
+            roomId: state.selectedRoomId,
+            body: fd,
+          });
+          state.stagedCalibrationId = data.calibration_id;
+          $('staged-bundle-text').textContent = `Staged ${data.calibration_id} (DSP delay ${(data.dsp_group_delay_us / 1000).toFixed(2)} ms)`;
+          $('staged-bundle-box').hidden = false;
+          showBanner(`Staged EQ bundle ${data.calibration_id}. Click Apply to activate.`, 'success');
+        } catch (err) {
+          showBanner(err.message, 'error');
+        }
+      });
+
+      $('btn-apply-bundle').addEventListener('click', async () => {
+        if (!state.stagedCalibrationId) return;
+        try {
+          const { data } = await api('/api/v1/calibration/apply', {
+            method: 'POST',
+            roomId: state.selectedRoomId,
+            json: { calibration_id: state.stagedCalibrationId },
+          });
+          $('staged-bundle-box').hidden = true;
+          state.stagedCalibrationId = null;
+          showBanner(`Activated room EQ ${data.active_calibration_id}.`, 'success');
+        } catch (err) {
+          showBanner(err.message, 'error');
+        }
+      });
+
+      $('btn-revert-eq').addEventListener('click', async () => {
+        try {
+          const { data } = await api('/api/v1/calibration/revert', {
+            method: 'POST',
+            roomId: state.selectedRoomId,
+          });
+          showBanner(`Reverted room EQ to ${data.active_calibration_id}.`, 'success');
+        } catch (err) {
+          showBanner(err.message, 'error');
+        }
+      });
+
+      // Boot
+      populateStaticRoleSelectors();
+      renderDiscoveredWs();
+      renderLocalAlsa();
+      checkHealth();
+      setInterval(checkHealth, 15000);
+
+      if (state.token) {
+        enterWorkspace();
+        refreshAll(false);
+      } else {
+        clearSession(true);
+      }
+    })();
+  </script>
+</body>
+</html>

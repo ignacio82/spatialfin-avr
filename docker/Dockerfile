@@ -16,12 +16,13 @@ COPY schemas ./schemas
 COPY crates ./crates
 COPY bins ./bins
 
-RUN cargo build --release -p spatialfin-avr --features ffmpeg-native
+RUN cargo build --release -p spatialfin-avr --features ffmpeg-native,alsa-native
 
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    libasound2 \
     libavformat59 \
     libavcodec59 \
     libavutil57 \

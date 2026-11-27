@@ -7,8 +7,10 @@ license.workspace = true
 [features]
 default = []
 ffmpeg-native = ["dep:ffmpeg-next", "dep:ffmpeg-sys-next"]
+alsa-native = ["dep:alsa"]
 
 [dependencies]
+alsa = { version = "0.9", optional = true }
 avr-protocol.workspace = true
 axum.workspace = true
 base64.workspace = true

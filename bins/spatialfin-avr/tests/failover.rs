@@ -58,3 +58,61 @@ fn truehd_vbap_excludes_lfe_normalizes_gains_and_fails_over_to_bed_under_200ms()
     assert!(st.fallback_active);
     assert!(renderer.last_failover_ms.unwrap() < 200);
 }
+
+#[test]
+fn truehd_real_bitstream_and_oamd_vbap_object_rendering_works_end_to_end() {
+    let mut profile = default_room_profile("Atmos 5.1.2 Room");
+    let mut tfl = profile.speakers[0].clone();
+    tfl.role = "TFL".to_string();
+    tfl.coord_m = vec![-1.2, 1.4, -1.5];
+    let mut tfr = profile.speakers[1].clone();
+    tfr.role = "TFR".to_string();
+    tfr.coord_m = vec![1.2, 1.4, -1.5];
+    profile.speakers.push(tfl);
+    profile.speakers.push(tfr);
+
+    let mut renderer = TrueHdAtmosRenderer::new("5.1.2", &profile.speakers);
+    // 1. Feed real TrueHD bitstream example from `truehd` crate
+    let pkt = IngestPacket::Compressed {
+        codec: "truehd".to_string(),
+        pts_us: 0,
+        data: truehd::process::EXAMPLE_DATA.to_vec(),
+        is_major_sync: true,
+    };
+    let rendered = renderer.render(&pkt).unwrap();
+    assert!(!renderer.status().fallback_active, "Valid TrueHD bitstream must not fail over");
+    assert!(
+        renderer.decoded_access_units > 0 && rendered.frames > 0,
+        "Expected decoded TrueHD access units and audio frames (aus={}, frames={})",
+        renderer.decoded_access_units,
+        rendered.frames
+    );
+
+    // 2. Parse real OAMD payload from `oamd` crate via `truehd::structs::oamd` and render with synthetic 16-ch PCM
+    let payload = truehd::structs::oamd::ObjectAudioMetadataPayload::read(oamd::EXAMPLE_DATA).unwrap();
+    assert!(payload.object_count > 0);
+    let mut pcm = vec![[0_i32; 16]; 40];
+    for s in 0..40 {
+        for ch in 0..16 {
+            pcm[s][ch] = 2_000_000;
+        }
+    }
+    let obj_block = renderer.render_oamd_payload_with_pcm(
+        10_000,
+        48_000,
+        40,
+        16,
+        &pcm,
+        &payload,
+    );
+    let total_energy: f32 = obj_block
+        .channels
+        .iter()
+        .flat_map(|c| c.iter())
+        .map(|s| s * s)
+        .sum();
+    assert!(
+        total_energy > 0.01,
+        "Expected non-zero 12-ch logical bus output from OAMD + VBAP rendering"
+    );
+}

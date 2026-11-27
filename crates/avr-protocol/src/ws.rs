@@ -1,30 +1,48 @@
-use crate::http::{authorize_headers, BackendError, ControlPlaneState};
+use crate::http::{
+    authorize_headers, extract_room_id, resolve_backend_for_room, BackendError,
+    ControlPlaneBackend, ControlPlaneState, RoomQuery,
+};
 use crate::{
-    clock_boottime_us, validate_hello_request, validate_playback_load, validate_session_start,
-    CalibrationCenterSnapPayload, ClockPingOkPayload, ClockPingRequest, HelloRequest,
+    clock_boottime_us, validate_calibration_center_snap, validate_calibration_lip_sync_chirp,
+    validate_hello_request, validate_playback_load, validate_session_start,
+    CalibrationCenterSnapPayload, CalibrationLipSyncChirpPayload, ClockPingOkPayload,
+    ClockPingRequest, HelloRequest,
     PlaybackLoadRequest, PlaybackPauseRequest, PlaybackReadyRequest, PlaybackStallRequest,
     PlaybackVideoTimingPayload, RoomSetEqBypassRequest, RoomSetUpmixModeRequest,
     RoomSetVolumeRequest, RpcErrorPayload, SessionHeartbeatPayload, SessionStartRequest,
     SessionStopRequest, WsEnvelope, MAX_WS_FRAME_BYTES, MAX_WS_OBSERVERS, PROTOCOL_VERSION,
 };
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
 pub async fn ws_upgrade_handler(
     State(state): State<Arc<ControlPlaneState>>,
     headers: HeaderMap,
+    Query(query): Query<RoomQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
     let client_id = match authorize_headers(&state, &headers).await {
         Ok(cid) => cid,
         Err(resp) => return resp,
+    };
+
+    let room_id = extract_room_id(&headers, &query);
+    let room_backend = match resolve_backend_for_room(&state, room_id.clone()).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let events_rx = match state.backend.subscribe_room_ws_events(room_id.clone()).await {
+        Ok(Some(rx)) => rx,
+        Ok(None) => state.ws_events_tx.subscribe(),
+        Err(err) => return err.into_http_response(),
     };
 
     let prev = state.ws_observer_count.fetch_add(1, Ordering::SeqCst);
@@ -40,17 +58,24 @@ pub async fn ws_upgrade_handler(
 
     ws.max_message_size(MAX_WS_FRAME_BYTES)
         .max_frame_size(MAX_WS_FRAME_BYTES)
-        .on_upgrade(move |socket| handle_ws_connection(state, client_id, socket))
+        .on_upgrade(move |socket| {
+            handle_ws_connection(state, room_backend, events_rx, client_id, room_id, socket)
+        })
 }
 
 async fn handle_ws_connection(
     state: Arc<ControlPlaneState>,
+    backend: Arc<dyn ControlPlaneBackend>,
+    mut events_rx: broadcast::Receiver<WsEnvelope>,
     authenticated_client_id: String,
+    room_id: Option<String>,
     socket: WebSocket,
 ) {
-    info!("Theater WS connected client_id={}", authenticated_client_id);
+    info!(
+        "Theater WS connected client_id={} room_id={:?}",
+        authenticated_client_id, room_id
+    );
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let mut events_rx = state.ws_events_tx.subscribe();
 
     loop {
         tokio::select! {
@@ -91,7 +116,7 @@ async fn handle_ws_connection(
                             }))).await;
                             break;
                         }
-                        if let Some(reply) = dispatch_text_frame(&state, &authenticated_client_id, &txt).await {
+                        if let Some(reply) = dispatch_text_frame(&state, backend.as_ref(), &authenticated_client_id, &txt).await {
                             if let Ok(out) = serde_json::to_string(&reply) {
                                 if ws_tx.send(Message::Text(out.into())).await.is_err() {
                                     break;
@@ -119,7 +144,7 @@ async fn handle_ws_connection(
     }
 
     state.ws_observer_count.fetch_sub(1, Ordering::SeqCst);
-    info!("Theater WS disconnected client_id={}", authenticated_client_id);
+    info!("Theater WS disconnected client_id={} room_id={:?}", authenticated_client_id, room_id);
 }
 
 fn rpc_ok(id: Option<String>, session_id: Option<String>, payload: Value) -> WsEnvelope {
@@ -179,6 +204,7 @@ fn map_backend_res<T: serde::Serialize>(
 
 async fn dispatch_text_frame(
     state: &ControlPlaneState,
+    backend: &dyn ControlPlaneBackend,
     client_id: &str,
     raw: &str,
 ) -> Option<WsEnvelope> {
@@ -223,7 +249,7 @@ async fn dispatch_text_frame(
             if let Err(v) = validate_hello_request(&req) {
                 return Some(rpc_err(env.id, env.session_id, v.code, v.message, false));
             }
-            let info = state.backend.info().await;
+            let info = backend.info().await;
             Some(rpc_ok(
                 env.id,
                 env.session_id,
@@ -280,8 +306,7 @@ async fn dispatch_text_frame(
             if let Err(v) = validate_session_start(&req, &state.ssrf_policy) {
                 return Some(rpc_err(env.id, Some(sid), v.code, v.message, false));
             }
-            let res = state
-                .backend
+            let res = backend
                 .session_start(client_id.to_string(), sid.clone(), req)
                 .await;
             Some(map_backend_res(env.id, Some(sid), res))
@@ -291,7 +316,7 @@ async fn dispatch_text_frame(
                 env.session_id,
                 serde_json::from_value::<SessionHeartbeatPayload>(env.payload),
             ) {
-                state.backend.session_heartbeat(sid, payload).await;
+                backend.session_heartbeat(sid, payload).await;
             }
             None
         }
@@ -302,7 +327,7 @@ async fn dispatch_text_frame(
                     reason: "user_exit".to_string(),
                 },
             );
-            let res = state.backend.session_stop(sid.clone(), req).await;
+            let res = backend.session_stop(sid.clone(), req).await;
             Some(map_backend_res(env.id, env.session_id, res))
         }
         "playback.load" => {
@@ -322,7 +347,7 @@ async fn dispatch_text_frame(
             if let Err(v) = validate_playback_load(&req, &state.ssrf_policy) {
                 return Some(rpc_err(env.id, env.session_id, v.code, v.message, false));
             }
-            let res = state.backend.playback_load(sid, req).await;
+            let res = backend.playback_load(sid, req).await;
             Some(map_backend_res(env.id, env.session_id, res))
         }
         "playback.ready" => {
@@ -339,7 +364,7 @@ async fn dispatch_text_frame(
                     ));
                 }
             };
-            let res = state.backend.playback_ready(sid, req).await;
+            let res = backend.playback_ready(sid, req).await;
             Some(map_backend_res(env.id, env.session_id, res))
         }
         "playback.pause" => {
@@ -356,7 +381,7 @@ async fn dispatch_text_frame(
                     ));
                 }
             };
-            let res = state.backend.playback_pause(sid, req).await;
+            let res = backend.playback_pause(sid, req).await;
             Some(map_backend_res(env.id, env.session_id, res))
         }
         "playback.stall" => {
@@ -374,7 +399,7 @@ async fn dispatch_text_frame(
                 }
             };
             let barrier_seq = req.barrier_seq;
-            let res = state.backend.playback_stall(sid, req).await;
+            let res = backend.playback_stall(sid, req).await;
             Some(map_backend_res(
                 env.id,
                 env.session_id,
@@ -386,7 +411,7 @@ async fn dispatch_text_frame(
                 env.session_id,
                 serde_json::from_value::<PlaybackVideoTimingPayload>(env.payload),
             ) {
-                state.backend.playback_video_timing(sid, payload).await;
+                backend.playback_video_timing(sid, payload).await;
             }
             None
         }
@@ -406,7 +431,7 @@ async fn dispatch_text_frame(
             Some(map_backend_res(
                 env.id,
                 env.session_id,
-                state.backend.set_volume(req).await,
+                backend.set_volume(req).await,
             ))
         }
         "room.set_eq_bypass" => {
@@ -425,7 +450,7 @@ async fn dispatch_text_frame(
             Some(map_backend_res(
                 env.id,
                 env.session_id,
-                state.backend.set_eq_bypass(req).await,
+                backend.set_eq_bypass(req).await,
             ))
         }
         "room.set_upmix_mode" => {
@@ -444,7 +469,7 @@ async fn dispatch_text_frame(
             Some(map_backend_res(
                 env.id,
                 env.session_id,
-                state.backend.set_upmix_mode(req).await,
+                backend.set_upmix_mode(req).await,
             ))
         }
         "calibration.center_snap" => {
@@ -460,10 +485,47 @@ async fn dispatch_text_frame(
                     ));
                 }
             };
+            if let Err(v) = validate_calibration_center_snap(&req) {
+                return Some(rpc_err(
+                    env.id,
+                    env.session_id,
+                    v.code,
+                    v.message,
+                    false,
+                ));
+            }
             Some(map_backend_res(
                 env.id,
                 env.session_id,
-                state.backend.play_center_snap(req).await,
+                backend.play_center_snap(req).await,
+            ))
+        }
+        "calibration.lip_sync_chirp" => {
+            let req: CalibrationLipSyncChirpPayload = match serde_json::from_value(env.payload) {
+                Ok(r) => r,
+                Err(e) => {
+                    return Some(rpc_err(
+                        env.id,
+                        env.session_id,
+                        "invalid_request",
+                        format!("Invalid calibration.lip_sync_chirp payload: {e}"),
+                        false,
+                    ));
+                }
+            };
+            if let Err(v) = validate_calibration_lip_sync_chirp(&req) {
+                return Some(rpc_err(
+                    env.id,
+                    env.session_id,
+                    v.code,
+                    v.message,
+                    false,
+                ));
+            }
+            Some(map_backend_res(
+                env.id,
+                env.session_id,
+                backend.play_lip_sync_chirp(req).await,
             ))
         }
         other => Some(rpc_err(

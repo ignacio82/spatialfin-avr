@@ -1,8 +1,11 @@
+use crate::calibration_audio::{
+    generate_chime_signal, generate_pink_noise_signal, CALIBRATION_BLOCK_FRAMES,
+};
 use crate::sendspin::SendspinLiveHub;
 use avr_protocol::clock_boottime_us;
 use avr_protocol::sendspin_wire::SendspinWireFrame;
 use avr_protocol::ssrf::{validate_resolved_ip, SsrfPolicy};
-use avr_protocol::BUS_SAMPLE_RATE_HZ;
+use avr_protocol::{DiscoveredSendspinSpeaker, BUS_SAMPLE_RATE_HZ};
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use mdns_sd::{ServiceDaemon, ServiceEvent};
@@ -92,6 +95,355 @@ pub async fn validate_ws_target_url(
             .map_err(|e| format!("{}: {}", e.code, e.message))?;
     }
     Ok(parsed)
+}
+
+/// Discovers Sendspin 1.0 speakers on the LAN via mDNS (`_sendspin._tcp.local.` and
+/// `_sendspin-client._tcp.local.`), filtering through `ssrf_policy` and deduplicating by `client_id`.
+pub async fn discover_lan_sendspin_speakers(
+    timeout_ms: u64,
+    ssrf_policy: &SsrfPolicy,
+) -> Vec<DiscoveredSendspinSpeaker> {
+    let policy = ssrf_policy.clone();
+    let scan_ms = timeout_ms.clamp(300, 4_000);
+    tokio::task::spawn_blocking(move || {
+        let Ok(daemon) = ServiceDaemon::new() else {
+            return Vec::new();
+        };
+        let service_types = ["_sendspin._tcp.local.", "_sendspin-client._tcp.local."];
+        let mut receivers = Vec::new();
+        for st in service_types {
+            if let Ok(rx) = daemon.browse(st) {
+                receivers.push((st, rx));
+            }
+        }
+        if receivers.is_empty() {
+            let _ = daemon.shutdown();
+            return Vec::new();
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(scan_ms);
+        let mut by_key: std::collections::BTreeMap<String, DiscoveredSendspinSpeaker> =
+            std::collections::BTreeMap::new();
+
+        while Instant::now() < deadline {
+            let mut got_any = false;
+            for (st, rx) in &receivers {
+                while let Ok(ev) = rx.try_recv() {
+                    got_any = true;
+                    if let ServiceEvent::ServiceResolved(info) = ev {
+                        let Some(v4) = info.get_addresses_v4().into_iter().next() else {
+                            continue;
+                        };
+                        let port = info.get_port();
+                        if validate_resolved_ip(IpAddr::V4(*v4), port, &policy, false).is_err() {
+                            continue;
+                        }
+                        let fullname = info.get_fullname();
+                        let instance = fullname
+                            .strip_suffix(st)
+                            .unwrap_or(fullname)
+                            .trim_end_matches('.')
+                            .trim();
+                        let props = info.get_properties();
+                        let client_id = props
+                            .get_property_val_str("id")
+                            .or_else(|| props.get_property_val_str("client_id"))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(instance)
+                            .to_string();
+                        if client_id.is_empty() {
+                            continue;
+                        }
+                        let name = props
+                            .get_property_val_str("name")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&client_id)
+                            .to_string();
+                        let raw_path = props
+                            .get_property_val_str("path")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("/sendspin");
+                        let norm_path = if raw_path.starts_with('/') {
+                            raw_path.to_string()
+                        } else {
+                            format!("/{raw_path}")
+                        };
+                        let host = v4.to_string();
+                        let ws_url = format!("ws://{host}:{port}{norm_path}");
+                        let dedup_key = client_id.to_ascii_lowercase();
+                        by_key.entry(dedup_key).or_insert(DiscoveredSendspinSpeaker {
+                            client_id,
+                            name,
+                            ws_url,
+                            host,
+                            port,
+                            path: norm_path,
+                            service_type: (*st).to_string(),
+                            already_paired: false,
+                            assigned_roles: Vec::new(),
+                        });
+                    }
+                }
+            }
+            if !got_any {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+
+        let _ = daemon.shutdown();
+        let mut list: Vec<DiscoveredSendspinSpeaker> = by_key.into_values().collect();
+        list.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        list
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Temporarily connects to a single (possibly unpaired) Sendspin WS speaker, plays a short
+/// identification chime or pink noise burst, and disconnects cleanly so the user can physically
+/// identify which speaker in the room corresponds to a discovered LAN entry before pairing.
+pub async fn probe_ws_speaker_chime(
+    raw_ws_url: &str,
+    client_id_hint: Option<&str>,
+    server_id: &str,
+    room_name: &str,
+    signal: &str,
+    gain_dbfs: f64,
+    duration_ms: u32,
+    ssrf_policy: &SsrfPolicy,
+) -> Result<(), String> {
+    let target_url = if raw_ws_url.starts_with("mdns://") {
+        let lookup_key = raw_ws_url.trim_start_matches("mdns://");
+        resolve_sendspin_mdns_url(lookup_key)
+            .await
+            .ok_or_else(|| format!("mDNS resolution failed for {lookup_key}"))?
+    } else {
+        raw_ws_url.to_string()
+    };
+
+    let validated_url = validate_ws_target_url(&target_url, ssrf_policy).await?;
+    let (mut ws_stream, _) = tokio::time::timeout(
+        Duration::from_millis(2_500),
+        tokio_tungstenite::connect_async_with_config(validated_url.as_str(), None, true),
+    )
+    .await
+    .map_err(|_| format!("Timed out connecting to speaker at {validated_url}"))?
+    .map_err(|e| format!("Failed connecting to speaker at {validated_url}: {e}"))?;
+
+    let negotiated = loop {
+        let msg = tokio::time::timeout(Duration::from_millis(1_500), ws_stream.next()).await;
+        match msg {
+            Ok(Some(Ok(Message::Text(txt)))) => {
+                if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                    if val.get("type").and_then(|v| v.as_str()) == Some("client/hello") {
+                        let payload = val.get("payload").cloned().unwrap_or(json!({}));
+                        break negotiate_sendspin_format(&payload, 1);
+                    }
+                }
+            }
+            Ok(Some(Ok(Message::Ping(p)))) => {
+                let _ = ws_stream.send(Message::Pong(p)).await;
+            }
+            _ => return Err("Speaker did not send client/hello in time".to_string()),
+        }
+    };
+
+    let server_hello = json!({
+        "type": "server/hello",
+        "payload": {
+            "server_id": server_id,
+            "name": room_name,
+            "version": 1,
+            "active_roles": [negotiated.player_role],
+            "connection_reason": "playback"
+        }
+    });
+    ws_stream
+        .send(Message::Text(server_hello.to_string().into()))
+        .await
+        .map_err(|e| format!("Failed sending server/hello: {e}"))?;
+
+    // Service initial `client/time` exchanges for ~220 ms so the speaker locks its clock offset
+    let sync_deadline = tokio::time::Instant::now() + Duration::from_millis(220);
+    while tokio::time::Instant::now() < sync_deadline {
+        let rem = sync_deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, ws_stream.next()).await {
+            Ok(Some(Ok(Message::Text(txt)))) => {
+                if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                    if val.get("type").and_then(|v| v.as_str()) == Some("client/time") {
+                        let rx_us = clock_boottime_us();
+                        let t1 = val
+                            .get("payload")
+                            .and_then(|p| p.get("client_transmitted"))
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        let tx_us = clock_boottime_us();
+                        let reply = json!({
+                            "type": "server/time",
+                            "payload": {
+                                "client_transmitted": t1,
+                                "server_received": rx_us,
+                                "server_transmitted": tx_us,
+                            }
+                        });
+                        let _ = ws_stream.send(Message::Text(reply.to_string().into())).await;
+                    }
+                }
+            }
+            Ok(Some(Ok(Message::Ping(p)))) => {
+                let _ = ws_stream.send(Message::Pong(p)).await;
+            }
+            Ok(Some(Ok(Message::Close(_)))) | Ok(None) => {
+                return Err("Speaker closed connection before probe chime".to_string());
+            }
+            _ => break,
+        }
+    }
+
+    let mut player_obj = json!({
+        "codec": negotiated.codec,
+        "sample_rate": negotiated.sample_rate,
+        "channels": negotiated.channels,
+        "bit_depth": negotiated.bit_depth,
+    });
+    if negotiated.codec == "flac" {
+        if let Some(map) = player_obj.as_object_mut() {
+            map.insert(
+                "codec_header".to_string(),
+                Value::String(build_flac_streaminfo_header_b64(
+                    negotiated.sample_rate,
+                    negotiated.channels,
+                    negotiated.bit_depth,
+                )),
+            );
+        }
+    }
+    let start_msg = json!({
+        "type": "stream/start",
+        "payload": { "player": player_obj }
+    });
+    ws_stream
+        .send(Message::Text(start_msg.to_string().into()))
+        .await
+        .map_err(|e| format!("Failed sending stream/start: {e}"))?;
+
+    let dur = duration_ms.clamp(200, 3_000);
+    let samples = if signal.starts_with("pink_noise") {
+        generate_pink_noise_signal(BUS_SAMPLE_RATE_HZ, dur, gain_dbfs)
+    } else {
+        generate_chime_signal(BUS_SAMPLE_RATE_HZ, dur, gain_dbfs)
+    };
+    let lead_us: i64 = 350_000;
+    let start_avr_us = clock_boottime_us() + lead_us;
+    let mut offset = 0usize;
+    let mut block_idx = 0_i64;
+    while offset < samples.len() {
+        let mut pcm_s24le = vec![0u8; CALIBRATION_BLOCK_FRAMES * 3];
+        for f in 0..CALIBRATION_BLOCK_FRAMES {
+            let s = samples.get(offset + f).copied().unwrap_or(0.0);
+            let scaled = (s.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
+            let off = f * 3;
+            pcm_s24le[off] = (scaled & 0xFF) as u8;
+            pcm_s24le[off + 1] = ((scaled >> 8) & 0xFF) as u8;
+            pcm_s24le[off + 2] = ((scaled >> 16) & 0xFF) as u8;
+        }
+        let encoded = encode_audio_payload_for_format(&pcm_s24le, 1, &negotiated)?;
+        let play_at_us = start_avr_us + block_idx * 10_000;
+        let mut pkt = Vec::with_capacity(9 + encoded.len());
+        pkt.push(0x04_u8);
+        pkt.extend_from_slice(&play_at_us.to_be_bytes());
+        pkt.extend_from_slice(&encoded);
+        ws_stream
+            .send(Message::Binary(pkt.into()))
+            .await
+            .map_err(|e| format!("Failed streaming probe audio: {e}"))?;
+        offset += CALIBRATION_BLOCK_FRAMES;
+        block_idx += 1;
+
+        // Keep pacing gentle so low-RAM ESP32 buffers never overflow while also servicing `client/time`
+        let target_send_lead = play_at_us - clock_boottime_us();
+        if target_send_lead > 400_000 {
+            let wait_ms = ((target_send_lead - 400_000) / 1_000).clamp(5, 20) as u64;
+            if let Ok(Some(Ok(Message::Text(txt)))) =
+                tokio::time::timeout(Duration::from_millis(wait_ms), ws_stream.next()).await
+            {
+                if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                    if val.get("type").and_then(|v| v.as_str()) == Some("client/time") {
+                        let rx_us = clock_boottime_us();
+                        let t1 = val
+                            .get("payload")
+                            .and_then(|p| p.get("client_transmitted"))
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        let tx_us = clock_boottime_us();
+                        let reply = json!({
+                            "type": "server/time",
+                            "payload": {
+                                "client_transmitted": t1,
+                                "server_received": rx_us,
+                                "server_transmitted": tx_us,
+                            }
+                        });
+                        let _ = ws_stream.send(Message::Text(reply.to_string().into())).await;
+                    }
+                }
+            }
+        }
+    }
+
+    // Wait until the scheduled chime finishes playing on the speaker before closing WS
+    let end_avr_us = start_avr_us + block_idx * 10_000 + 180_000;
+    loop {
+        let rem_us = end_avr_us - clock_boottime_us();
+        if rem_us <= 0 {
+            break;
+        }
+        let step_ms = (rem_us / 1_000).clamp(10, 120) as u64;
+        match tokio::time::timeout(Duration::from_millis(step_ms), ws_stream.next()).await {
+            Ok(Some(Ok(Message::Text(txt)))) => {
+                if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                    if val.get("type").and_then(|v| v.as_str()) == Some("client/time") {
+                        let rx_us = clock_boottime_us();
+                        let t1 = val
+                            .get("payload")
+                            .and_then(|p| p.get("client_transmitted"))
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        let tx_us = clock_boottime_us();
+                        let reply = json!({
+                            "type": "server/time",
+                            "payload": {
+                                "client_transmitted": t1,
+                                "server_received": rx_us,
+                                "server_transmitted": tx_us,
+                            }
+                        });
+                        let _ = ws_stream.send(Message::Text(reply.to_string().into())).await;
+                    }
+                }
+            }
+            Ok(Some(Ok(Message::Ping(p)))) => {
+                let _ = ws_stream.send(Message::Pong(p)).await;
+            }
+            Ok(Some(Ok(Message::Close(_)))) | Ok(None) => break,
+            _ => {}
+        }
+    }
+
+    let end_msg = json!({"type": "stream/end", "payload": {"roles": ["player"]}});
+    let _ = ws_stream.send(Message::Text(end_msg.to_string().into())).await;
+    let _ = ws_stream.close(None).await;
+    info!(
+        "Sendspin WS probe chime completed: client_id={} url={} signal={} dur={}ms",
+        client_id_hint.unwrap_or("unpaired"),
+        validated_url,
+        signal,
+        dur
+    );
+    Ok(())
 }
 
 /// Optional `_sendspin._tcp.local.` mDNS resolver for dynamic LAN IPs (`mdns://<client_id>` or fallback).

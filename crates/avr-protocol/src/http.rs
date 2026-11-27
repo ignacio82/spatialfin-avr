@@ -1,24 +1,32 @@
 use crate::auth::{AuthError, AuthManager, PairedClientRecord};
 use crate::ssrf::SsrfPolicy;
 use crate::{
-    validate_calibration_chime, AvrStatusResponse, CalibrationApplyRequest,
+    validate_calibration_center_snap, validate_calibration_chime,
+    validate_local_output_pair_request, validate_local_output_probe_chime,
+    validate_noise_provision_request, validate_room_name, validate_speaker_pair_request,
+    validate_speaker_probe_chime, AvrStatusResponse, CalibrationApplyRequest,
     CalibrationApplyResponse, CalibrationBundleResponse, CalibrationCenterSnapOkPayload,
-    CalibrationCenterSnapPayload, CalibrationChimeRequest, CalibrationRevertResponse,
-    CalibrationSweepAbortResponse, CalibrationSweepStartRequest, CalibrationSweepStartResponse,
-    CalibrationSweepUploadMetadata, CalibrationSweepUploadResponse, ClientRevokeResponse,
-    HealthResponse, HelloOkPayload, HttpErrorResponse, PairClaimRequest, PairClaimResponse,
-    PairPinResponse, PlaybackLoadOkPayload, PlaybackLoadRequest, PlaybackPauseOkPayload,
-    PlaybackPauseRequest, PlaybackReadyOkPayload, PlaybackReadyRequest, PlaybackStallRequest,
+    CalibrationCenterSnapPayload, CalibrationChimeRequest, CalibrationLipSyncChirpOkPayload,
+    CalibrationLipSyncChirpPayload, CalibrationRevertResponse, CalibrationSweepAbortResponse,
+    CalibrationSweepStartRequest, CalibrationSweepStartResponse, CalibrationSweepUploadMetadata,
+    CalibrationSweepUploadResponse, ClientRevokeResponse, CreateRoomRequest, DeleteRoomResponse,
+    HealthResponse, HelloOkPayload, HttpErrorResponse, LocalOutputPairRequest,
+    LocalOutputProbeChimeRequest, LocalOutputsDiscoverResponse, NoiseEndpointProvisionRequest,
+    NoiseEndpointProvisionResponse, PairClaimRequest, PairClaimResponse, PairPinResponse,
+    PlaybackLoadOkPayload, PlaybackLoadRequest, PlaybackPauseOkPayload, PlaybackPauseRequest,
+    PlaybackReadyOkPayload, PlaybackReadyRequest, PlaybackStallRequest,
     PlaybackVideoTimingPayload, RoomProfileResponse, RoomSetEqBypassOkPayload,
     RoomSetEqBypassRequest, RoomSetUpmixModeOkPayload, RoomSetUpmixModeRequest,
-    RoomSetVolumeOkPayload, RoomSetVolumeRequest, SessionHeartbeatPayload, SessionStartOkPayload,
-    SessionStartRequest, SessionStopOkPayload, SessionStopRequest, WsEnvelope,
-    MAX_MULTIPART_UPLOAD_BYTES, PROTOCOL_VERSION,
+    RoomSetVolumeOkPayload, RoomSetVolumeRequest, RoomSummary, RoomsListResponse,
+    SessionHeartbeatPayload, SessionStartOkPayload, SessionStartRequest, SessionStopOkPayload,
+    SessionStopRequest, SpeakerPairRequest, SpeakerPairResponse, SpeakerProbeChimeRequest,
+    SpeakerUnpairResponse, SpeakersDiscoverResponse, SpeakersListResponse, UpdateRoomRequest,
+    WsEnvelope, MAX_MULTIPART_UPLOAD_BYTES, PROTOCOL_VERSION,
 };
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -161,6 +169,18 @@ pub trait ControlPlaneBackend: Send + Sync {
         &self,
         req: CalibrationCenterSnapPayload,
     ) -> BoxFuture<'_, Result<CalibrationCenterSnapOkPayload, BackendError>>;
+    fn play_lip_sync_chirp(
+        &self,
+        _req: CalibrationLipSyncChirpPayload,
+    ) -> BoxFuture<'_, Result<CalibrationLipSyncChirpOkPayload, BackendError>> {
+        Box::pin(async {
+            Err(BackendError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_implemented",
+                "calibration.lip_sync_chirp not implemented",
+            ))
+        })
+    }
     fn start_sweep(
         &self,
         req: CalibrationSweepStartRequest,
@@ -182,6 +202,202 @@ pub trait ControlPlaneBackend: Send + Sync {
         req: CalibrationApplyRequest,
     ) -> BoxFuture<'_, Result<CalibrationApplyResponse, BackendError>>;
     fn revert_calibration(&self) -> BoxFuture<'_, Result<CalibrationRevertResponse, BackendError>>;
+
+    // Speaker discovery & pairing controls (Milestone 3)
+    fn list_speakers(&self) -> BoxFuture<'_, Result<SpeakersListResponse, BackendError>> {
+        Box::pin(async {
+            Err(BackendError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_implemented",
+                "GET /api/v1/speakers not implemented",
+            ))
+        })
+    }
+    fn discover_speakers(&self) -> BoxFuture<'_, Result<SpeakersDiscoverResponse, BackendError>> {
+        Box::pin(async {
+            Err(BackendError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_implemented",
+                "GET /api/v1/speakers/discover not implemented",
+            ))
+        })
+    }
+    fn pair_speaker(
+        &self,
+        _req: SpeakerPairRequest,
+    ) -> BoxFuture<'_, Result<SpeakerPairResponse, BackendError>> {
+        Box::pin(async {
+            Err(BackendError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_implemented",
+                "POST /api/v1/speakers/pair not implemented",
+            ))
+        })
+    }
+    fn unpair_speaker(
+        &self,
+        _client_id: String,
+    ) -> BoxFuture<'_, Result<SpeakerUnpairResponse, BackendError>> {
+        Box::pin(async {
+            Err(BackendError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_implemented",
+                "DELETE /api/v1/speakers/{client_id} not implemented",
+            ))
+        })
+    }
+    fn probe_speaker_chime(
+        &self,
+        _req: SpeakerProbeChimeRequest,
+    ) -> BoxFuture<'_, Result<(), BackendError>> {
+        Box::pin(async {
+            Err(BackendError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_implemented",
+                "POST /api/v1/speakers/probe-chime not implemented",
+            ))
+        })
+    }
+
+    // Multi-room registry & room-scoped dispatch
+    fn resolve_room_backend(
+        &self,
+        _room_id: Option<String>,
+    ) -> BoxFuture<'_, Result<Option<Arc<dyn ControlPlaneBackend>>, BackendError>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn subscribe_room_ws_events(
+        &self,
+        _room_id: Option<String>,
+    ) -> BoxFuture<'_, Result<Option<broadcast::Receiver<WsEnvelope>>, BackendError>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn list_rooms(&self) -> BoxFuture<'_, Result<RoomsListResponse, BackendError>> {
+        Box::pin(async {
+            Err(BackendError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_implemented",
+                "GET /api/v1/rooms not implemented",
+            ))
+        })
+    }
+    fn create_room(
+        &self,
+        _req: CreateRoomRequest,
+    ) -> BoxFuture<'_, Result<RoomSummary, BackendError>> {
+        Box::pin(async {
+            Err(BackendError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_implemented",
+                "POST /api/v1/rooms not implemented",
+            ))
+        })
+    }
+    fn update_room(
+        &self,
+        _room_id: String,
+        _req: UpdateRoomRequest,
+    ) -> BoxFuture<'_, Result<RoomSummary, BackendError>> {
+        Box::pin(async {
+            Err(BackendError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_implemented",
+                "PATCH /api/v1/rooms/{room_id} not implemented",
+            ))
+        })
+    }
+    fn delete_room(
+        &self,
+        _room_id: String,
+    ) -> BoxFuture<'_, Result<DeleteRoomResponse, BackendError>> {
+        Box::pin(async {
+            Err(BackendError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_implemented",
+                "DELETE /api/v1/rooms/{room_id} not implemented",
+            ))
+        })
+    }
+
+    // Local PC audio outputs (ALSA/HDMI) & ESP32/Noise TCP provisioning
+    fn discover_local_outputs(
+        &self,
+    ) -> BoxFuture<'_, Result<LocalOutputsDiscoverResponse, BackendError>> {
+        Box::pin(async {
+            Err(BackendError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_implemented",
+                "GET /api/v1/outputs/local not implemented",
+            ))
+        })
+    }
+    fn pair_local_output(
+        &self,
+        _req: LocalOutputPairRequest,
+    ) -> BoxFuture<'_, Result<SpeakerPairResponse, BackendError>> {
+        Box::pin(async {
+            Err(BackendError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_implemented",
+                "POST /api/v1/outputs/local/pair not implemented",
+            ))
+        })
+    }
+    fn probe_local_output_chime(
+        &self,
+        _req: LocalOutputProbeChimeRequest,
+    ) -> BoxFuture<'_, Result<(), BackendError>> {
+        Box::pin(async {
+            Err(BackendError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_implemented",
+                "POST /api/v1/outputs/local/probe-chime not implemented",
+            ))
+        })
+    }
+    fn provision_noise_endpoint(
+        &self,
+        _req: NoiseEndpointProvisionRequest,
+    ) -> BoxFuture<'_, Result<NoiseEndpointProvisionResponse, BackendError>> {
+        Box::pin(async {
+            Err(BackendError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_implemented",
+                "POST /api/v1/outputs/noise/provision not implemented",
+            ))
+        })
+    }
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct RoomQuery {
+    #[serde(default)]
+    pub room_id: Option<String>,
+}
+
+pub fn extract_room_id(headers: &HeaderMap, query: &RoomQuery) -> Option<String> {
+    query
+        .room_id
+        .as_deref()
+        .or_else(|| {
+            headers
+                .get("X-Avr-Room-Id")
+                .and_then(|v| v.to_str().ok())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+pub async fn resolve_backend_for_room(
+    state: &ControlPlaneState,
+    room_id: Option<String>,
+) -> Result<Arc<dyn ControlPlaneBackend>, Response> {
+    match state.backend.resolve_room_backend(room_id).await {
+        Ok(Some(scoped)) => Ok(scoped),
+        Ok(None) => Ok(state.backend.clone()),
+        Err(err) => Err(err.into_http_response()),
+    }
 }
 
 pub struct ControlPlaneState {
@@ -198,8 +414,12 @@ pub struct ControlPlaneState {
     pub ws_observer_count: std::sync::atomic::AtomicUsize,
 }
 
+const WEB_UI_HTML: &str = include_str!("web_ui.html");
+
 pub fn build_router(state: Arc<ControlPlaneState>) -> Router {
     Router::new()
+        .route("/", get(web_ui_handler))
+        .route("/ui", get(web_ui_handler))
         .route("/health", get(health_handler))
         .route("/api/v1/info", get(info_handler))
         .route("/api/v1/pair/pin", post(pair_pin_handler))
@@ -223,6 +443,26 @@ pub fn build_router(state: Arc<ControlPlaneState>) -> Router {
         )
         .route("/api/v1/calibration/apply", post(calibration_apply_handler))
         .route("/api/v1/calibration/revert", post(calibration_revert_handler))
+        .route("/api/v1/speakers", get(list_speakers_handler))
+        .route("/api/v1/speakers/discover", get(discover_speakers_handler))
+        .route("/api/v1/speakers/pair", post(pair_speaker_handler))
+        .route("/api/v1/speakers/probe-chime", post(probe_speaker_chime_handler))
+        .route("/api/v1/speakers/{client_id}", delete(unpair_speaker_handler))
+        .route("/api/v1/rooms", get(list_rooms_handler).post(create_room_handler))
+        .route(
+            "/api/v1/rooms/{room_id}",
+            patch(update_room_handler).delete(delete_room_handler),
+        )
+        .route("/api/v1/outputs/local", get(discover_local_outputs_handler))
+        .route("/api/v1/outputs/local/pair", post(pair_local_output_handler))
+        .route(
+            "/api/v1/outputs/local/probe-chime",
+            post(probe_local_output_chime_handler),
+        )
+        .route(
+            "/api/v1/outputs/noise/provision",
+            post(provision_noise_endpoint_handler),
+        )
         .route("/ws/v1/control", get(crate::ws::ws_upgrade_handler))
         .with_state(state)
 }
@@ -248,6 +488,25 @@ pub async fn authorize_headers(
     })
 }
 
+async fn web_ui_handler() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
+            ),
+        ],
+        WEB_UI_HTML,
+    )
+        .into_response()
+}
+
 async fn health_handler(State(state): State<Arc<ControlPlaneState>>) -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok".to_string(),
@@ -258,11 +517,16 @@ async fn health_handler(State(state): State<Arc<ControlPlaneState>>) -> Json<Hea
 async fn info_handler(
     State(state): State<Arc<ControlPlaneState>>,
     headers: HeaderMap,
+    Query(query): Query<RoomQuery>,
 ) -> Response {
     if let Err(resp) = authorize_headers(&state, &headers).await {
         return resp;
     }
-    Json(state.backend.info().await).into_response()
+    let backend = match resolve_backend_for_room(&state, extract_room_id(&headers, &query)).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    Json(backend.info().await).into_response()
 }
 
 async fn pair_pin_handler(
@@ -396,21 +660,31 @@ async fn revoke_client_handler(
 async fn status_handler(
     State(state): State<Arc<ControlPlaneState>>,
     headers: HeaderMap,
+    Query(query): Query<RoomQuery>,
 ) -> Response {
     if let Err(resp) = authorize_headers(&state, &headers).await {
         return resp;
     }
-    Json(state.backend.status().await).into_response()
+    let backend = match resolve_backend_for_room(&state, extract_room_id(&headers, &query)).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    Json(backend.status().await).into_response()
 }
 
 async fn get_room_profile_handler(
     State(state): State<Arc<ControlPlaneState>>,
     headers: HeaderMap,
+    Query(query): Query<RoomQuery>,
 ) -> Response {
     if let Err(resp) = authorize_headers(&state, &headers).await {
         return resp;
     }
-    let (profile, etag) = state.backend.get_room_profile().await;
+    let backend = match resolve_backend_for_room(&state, extract_room_id(&headers, &query)).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let (profile, etag) = backend.get_room_profile().await;
     let mut resp = Json(profile).into_response();
     if let Ok(val) = HeaderValue::from_str(&etag) {
         resp.headers_mut().insert(header::ETAG, val);
@@ -421,16 +695,21 @@ async fn get_room_profile_handler(
 async fn put_room_profile_handler(
     State(state): State<Arc<ControlPlaneState>>,
     headers: HeaderMap,
+    Query(query): Query<RoomQuery>,
     Json(profile): Json<RoomProfileResponse>,
 ) -> Response {
     if let Err(resp) = authorize_headers(&state, &headers).await {
         return resp;
     }
+    let backend = match resolve_backend_for_room(&state, extract_room_id(&headers, &query)).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
     let if_match = headers
         .get(header::IF_MATCH)
         .and_then(|v| v.to_str().ok())
         .map(String::from);
-    match state.backend.put_room_profile(if_match, profile).await {
+    match backend.put_room_profile(if_match, profile).await {
         Ok((updated, etag)) => {
             let mut resp = Json(updated).into_response();
             if let Ok(val) = HeaderValue::from_str(&etag) {
@@ -445,12 +724,17 @@ async fn put_room_profile_handler(
 async fn calibration_chime_handler(
     State(state): State<Arc<ControlPlaneState>>,
     headers: HeaderMap,
+    Query(query): Query<RoomQuery>,
     Json(req): Json<CalibrationChimeRequest>,
 ) -> Response {
     if let Err(resp) = authorize_headers(&state, &headers).await {
         return resp;
     }
-    if state.backend.is_cinema_session_active().await {
+    let backend = match resolve_backend_for_room(&state, extract_room_id(&headers, &query)).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if backend.is_cinema_session_active().await {
         return BackendError::new(
             StatusCode::CONFLICT,
             "session_busy",
@@ -461,7 +745,7 @@ async fn calibration_chime_handler(
     if let Err(v) = validate_calibration_chime(&req) {
         return BackendError::new(StatusCode::BAD_REQUEST, v.code, v.message).into_http_response();
     }
-    match state.backend.play_chime(req).await {
+    match backend.play_chime(req).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => err.into_http_response(),
     }
@@ -470,12 +754,20 @@ async fn calibration_chime_handler(
 async fn calibration_center_snap_handler(
     State(state): State<Arc<ControlPlaneState>>,
     headers: HeaderMap,
+    Query(query): Query<RoomQuery>,
     Json(req): Json<CalibrationCenterSnapPayload>,
 ) -> Response {
     if let Err(resp) = authorize_headers(&state, &headers).await {
         return resp;
     }
-    match state.backend.play_center_snap(req).await {
+    let backend = match resolve_backend_for_room(&state, extract_room_id(&headers, &query)).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if let Err(v) = validate_calibration_center_snap(&req) {
+        return BackendError::new(StatusCode::BAD_REQUEST, v.code, v.message).into_http_response();
+    }
+    match backend.play_center_snap(req).await {
         Ok(ok) => Json(ok).into_response(),
         Err(err) => err.into_http_response(),
     }
@@ -484,12 +776,17 @@ async fn calibration_center_snap_handler(
 async fn calibration_sweep_start_handler(
     State(state): State<Arc<ControlPlaneState>>,
     headers: HeaderMap,
+    Query(query): Query<RoomQuery>,
     Json(req): Json<CalibrationSweepStartRequest>,
 ) -> Response {
     if let Err(resp) = authorize_headers(&state, &headers).await {
         return resp;
     }
-    if state.backend.is_cinema_session_active().await {
+    let backend = match resolve_backend_for_room(&state, extract_room_id(&headers, &query)).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if backend.is_cinema_session_active().await {
         return BackendError::new(
             StatusCode::CONFLICT,
             "session_busy",
@@ -497,7 +794,7 @@ async fn calibration_sweep_start_handler(
         )
         .into_http_response();
     }
-    match state.backend.start_sweep(req).await {
+    match backend.start_sweep(req).await {
         Ok(ok) => Json(ok).into_response(),
         Err(err) => err.into_http_response(),
     }
@@ -506,12 +803,17 @@ async fn calibration_sweep_start_handler(
 async fn calibration_sweep_abort_handler(
     State(state): State<Arc<ControlPlaneState>>,
     headers: HeaderMap,
+    Query(query): Query<RoomQuery>,
     Path(sweep_id): Path<String>,
 ) -> Response {
     if let Err(resp) = authorize_headers(&state, &headers).await {
         return resp;
     }
-    match state.backend.abort_sweep(sweep_id).await {
+    let backend = match resolve_backend_for_room(&state, extract_room_id(&headers, &query)).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    match backend.abort_sweep(sweep_id).await {
         Ok(ok) => Json(ok).into_response(),
         Err(err) => err.into_http_response(),
     }
@@ -520,13 +822,18 @@ async fn calibration_sweep_abort_handler(
 async fn calibration_sweep_upload_handler(
     State(state): State<Arc<ControlPlaneState>>,
     headers: HeaderMap,
+    Query(query): Query<RoomQuery>,
     Path(sweep_id): Path<String>,
     mut multipart: Multipart,
 ) -> Response {
     if let Err(resp) = authorize_headers(&state, &headers).await {
         return resp;
     }
-    if state.backend.is_cinema_session_active().await {
+    let backend = match resolve_backend_for_room(&state, extract_room_id(&headers, &query)).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if backend.is_cinema_session_active().await {
         return BackendError::new(
             StatusCode::CONFLICT,
             "session_busy",
@@ -612,8 +919,7 @@ async fn calibration_sweep_upload_handler(
         mic_serial: "unknown".to_string(),
         capture_platform: "unknown".to_string(),
     });
-    let result = state
-        .backend
+    let result = backend
         .upload_sweep(UploadedSweepFiles {
             sweep_id,
             wav_path: wav_path.clone(),
@@ -632,12 +938,17 @@ async fn calibration_sweep_upload_handler(
 async fn calibration_bundle_upload_handler(
     State(state): State<Arc<ControlPlaneState>>,
     headers: HeaderMap,
+    Query(query): Query<RoomQuery>,
     mut multipart: Multipart,
 ) -> Response {
     if let Err(resp) = authorize_headers(&state, &headers).await {
         return resp;
     }
-    if state.backend.is_cinema_session_active().await {
+    let backend = match resolve_backend_for_room(&state, extract_room_id(&headers, &query)).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if backend.is_cinema_session_active().await {
         return BackendError::new(
             StatusCode::CONFLICT,
             "session_busy",
@@ -690,8 +1001,7 @@ async fn calibration_bundle_upload_handler(
         .into_http_response();
     };
 
-    match state
-        .backend
+    match backend
         .upload_bundle(UploadedBundleFiles {
             config_yaml: yaml,
             fir_wavs,
@@ -706,12 +1016,17 @@ async fn calibration_bundle_upload_handler(
 async fn calibration_apply_handler(
     State(state): State<Arc<ControlPlaneState>>,
     headers: HeaderMap,
+    Query(query): Query<RoomQuery>,
     Json(req): Json<CalibrationApplyRequest>,
 ) -> Response {
     if let Err(resp) = authorize_headers(&state, &headers).await {
         return resp;
     }
-    if state.backend.is_cinema_session_active().await {
+    let backend = match resolve_backend_for_room(&state, extract_room_id(&headers, &query)).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if backend.is_cinema_session_active().await {
         return BackendError::new(
             StatusCode::CONFLICT,
             "session_busy",
@@ -719,7 +1034,7 @@ async fn calibration_apply_handler(
         )
         .into_http_response();
     }
-    match state.backend.apply_calibration(req).await {
+    match backend.apply_calibration(req).await {
         Ok(ok) => Json(ok).into_response(),
         Err(err) => err.into_http_response(),
     }
@@ -728,11 +1043,16 @@ async fn calibration_apply_handler(
 async fn calibration_revert_handler(
     State(state): State<Arc<ControlPlaneState>>,
     headers: HeaderMap,
+    Query(query): Query<RoomQuery>,
 ) -> Response {
     if let Err(resp) = authorize_headers(&state, &headers).await {
         return resp;
     }
-    if state.backend.is_cinema_session_active().await {
+    let backend = match resolve_backend_for_room(&state, extract_room_id(&headers, &query)).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if backend.is_cinema_session_active().await {
         return BackendError::new(
             StatusCode::CONFLICT,
             "session_busy",
@@ -740,8 +1060,286 @@ async fn calibration_revert_handler(
         )
         .into_http_response();
     }
-    match state.backend.revert_calibration().await {
+    match backend.revert_calibration().await {
         Ok(ok) => Json(ok).into_response(),
+        Err(err) => err.into_http_response(),
+    }
+}
+
+async fn list_speakers_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Query(query): Query<RoomQuery>,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    let backend = match resolve_backend_for_room(&state, extract_room_id(&headers, &query)).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    match backend.list_speakers().await {
+        Ok(ok) => Json(ok).into_response(),
+        Err(err) => err.into_http_response(),
+    }
+}
+
+async fn discover_speakers_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Query(query): Query<RoomQuery>,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    let backend = match resolve_backend_for_room(&state, extract_room_id(&headers, &query)).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    match backend.discover_speakers().await {
+        Ok(ok) => Json(ok).into_response(),
+        Err(err) => err.into_http_response(),
+    }
+}
+
+async fn pair_speaker_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Query(query): Query<RoomQuery>,
+    Json(req): Json<SpeakerPairRequest>,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    let backend = match resolve_backend_for_room(&state, extract_room_id(&headers, &query)).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if backend.is_cinema_session_active().await {
+        return BackendError::new(
+            StatusCode::CONFLICT,
+            "session_busy",
+            "Stop active cinema playback before modifying paired speakers",
+        )
+        .into_http_response();
+    }
+    if let Err(v) = validate_speaker_pair_request(&req) {
+        return BackendError::new(StatusCode::BAD_REQUEST, v.code, v.message).into_http_response();
+    }
+    match backend.pair_speaker(req).await {
+        Ok(ok) => Json(ok).into_response(),
+        Err(err) => err.into_http_response(),
+    }
+}
+
+async fn unpair_speaker_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Query(query): Query<RoomQuery>,
+    Path(client_id): Path<String>,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    let backend = match resolve_backend_for_room(&state, extract_room_id(&headers, &query)).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if backend.is_cinema_session_active().await {
+        return BackendError::new(
+            StatusCode::CONFLICT,
+            "session_busy",
+            "Stop active cinema playback before removing paired speakers",
+        )
+        .into_http_response();
+    }
+    match backend.unpair_speaker(client_id).await {
+        Ok(ok) => Json(ok).into_response(),
+        Err(err) => err.into_http_response(),
+    }
+}
+
+async fn probe_speaker_chime_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Query(query): Query<RoomQuery>,
+    Json(req): Json<SpeakerProbeChimeRequest>,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    let backend = match resolve_backend_for_room(&state, extract_room_id(&headers, &query)).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if backend.is_cinema_session_active().await {
+        return BackendError::new(
+            StatusCode::CONFLICT,
+            "session_busy",
+            "Stop active cinema playback before probing speakers",
+        )
+        .into_http_response();
+    }
+    if let Err(v) = validate_speaker_probe_chime(&req) {
+        return BackendError::new(StatusCode::BAD_REQUEST, v.code, v.message).into_http_response();
+    }
+    match backend.probe_speaker_chime(req).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => err.into_http_response(),
+    }
+}
+
+async fn list_rooms_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    match state.backend.list_rooms().await {
+        Ok(ok) => Json(ok).into_response(),
+        Err(err) => err.into_http_response(),
+    }
+}
+
+async fn create_room_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateRoomRequest>,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    if let Err(v) = validate_room_name(&req.room_name) {
+        return BackendError::new(StatusCode::BAD_REQUEST, v.code, v.message).into_http_response();
+    }
+    match state.backend.create_room(req).await {
+        Ok(ok) => (StatusCode::CREATED, Json(ok)).into_response(),
+        Err(err) => err.into_http_response(),
+    }
+}
+
+async fn update_room_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Path(room_id): Path<String>,
+    Json(req): Json<UpdateRoomRequest>,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    if let Some(ref name) = req.room_name {
+        if let Err(v) = validate_room_name(name) {
+            return BackendError::new(StatusCode::BAD_REQUEST, v.code, v.message)
+                .into_http_response();
+        }
+    }
+    match state.backend.update_room(room_id, req).await {
+        Ok(ok) => Json(ok).into_response(),
+        Err(err) => err.into_http_response(),
+    }
+}
+
+async fn delete_room_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Path(room_id): Path<String>,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    match state.backend.delete_room(room_id).await {
+        Ok(ok) => Json(ok).into_response(),
+        Err(err) => err.into_http_response(),
+    }
+}
+
+async fn discover_local_outputs_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    match state.backend.discover_local_outputs().await {
+        Ok(ok) => Json(ok).into_response(),
+        Err(err) => err.into_http_response(),
+    }
+}
+
+async fn pair_local_output_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Query(query): Query<RoomQuery>,
+    Json(req): Json<LocalOutputPairRequest>,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    let backend = match resolve_backend_for_room(&state, extract_room_id(&headers, &query)).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if backend.is_cinema_session_active().await {
+        return BackendError::new(
+            StatusCode::CONFLICT,
+            "session_busy",
+            "Stop active cinema playback before modifying local outputs",
+        )
+        .into_http_response();
+    }
+    if let Err(v) = validate_local_output_pair_request(&req) {
+        return BackendError::new(StatusCode::BAD_REQUEST, v.code, v.message).into_http_response();
+    }
+    match backend.pair_local_output(req).await {
+        Ok(ok) => Json(ok).into_response(),
+        Err(err) => err.into_http_response(),
+    }
+}
+
+async fn probe_local_output_chime_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Json(req): Json<LocalOutputProbeChimeRequest>,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    if let Err(v) = validate_local_output_probe_chime(&req) {
+        return BackendError::new(StatusCode::BAD_REQUEST, v.code, v.message).into_http_response();
+    }
+    match state.backend.probe_local_output_chime(req).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => err.into_http_response(),
+    }
+}
+
+async fn provision_noise_endpoint_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Query(query): Query<RoomQuery>,
+    Json(req): Json<NoiseEndpointProvisionRequest>,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    let backend = match resolve_backend_for_room(&state, extract_room_id(&headers, &query)).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if backend.is_cinema_session_active().await {
+        return BackendError::new(
+            StatusCode::CONFLICT,
+            "session_busy",
+            "Stop active cinema playback before provisioning Noise endpoints",
+        )
+        .into_http_response();
+    }
+    if let Err(v) = validate_noise_provision_request(&req) {
+        return BackendError::new(StatusCode::BAD_REQUEST, v.code, v.message).into_http_response();
+    }
+    match backend.provision_noise_endpoint(req).await {
+        Ok(ok) => (StatusCode::CREATED, Json(ok)).into_response(),
         Err(err) => err.into_http_response(),
     }
 }

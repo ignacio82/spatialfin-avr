@@ -416,6 +416,69 @@ fn interpolate_cal_db(cal: &[(f64, f64)], freq_hz: f64) -> Option<f64> {
     None
 }
 
+/// Deconvolves a recorded Farina exponential sine sweep segment against `sweep_template` via
+/// regularized frequency-domain deconvolution and returns a causal `4096`-sample impulse response.
+pub fn deconvolve_sweep_to_ir(recording_seg: &[f32], sweep_template: &[f32]) -> Vec<f32> {
+    if recording_seg.is_empty() || sweep_template.is_empty() {
+        return vec![0.0_f32; 4096];
+    }
+    let fft_len = (recording_seg.len() + sweep_template.len()).next_power_of_two();
+    let mut planner = RealFftPlanner::<f32>::new();
+    let r2c = planner.plan_fft_forward(fft_len);
+    let c2r = planner.plan_fft_inverse(fft_len);
+
+    let mut y_buf = vec![0.0_f32; fft_len];
+    y_buf[..recording_seg.len()].copy_from_slice(recording_seg);
+    let mut x_buf = vec![0.0_f32; fft_len];
+    x_buf[..sweep_template.len()].copy_from_slice(sweep_template);
+
+    let mut y_spec = r2c.make_output_vec();
+    let mut x_spec = r2c.make_output_vec();
+    if r2c.process(&mut y_buf, &mut y_spec).is_err()
+        || r2c.process(&mut x_buf, &mut x_spec).is_err()
+    {
+        return vec![0.0_f32; 4096];
+    }
+
+    let max_power = x_spec
+        .iter()
+        .map(|c| c.re * c.re + c.im * c.im)
+        .fold(0.0_f32, f32::max);
+    let reg = (1e-4_f32 * max_power).max(1e-12_f32);
+
+    for (y, x) in y_spec.iter_mut().zip(x_spec.iter()) {
+        let denom = x.re * x.re + x.im * x.im + reg;
+        *y = (*y * x.conj()) / denom;
+    }
+
+    let mut ir_full = c2r.make_output_vec();
+    if c2r.process(&mut y_spec, &mut ir_full).is_err() {
+        return vec![0.0_f32; 4096];
+    }
+    let inv_scale = 1.0_f32 / (fft_len as f32).max(1.0);
+    for s in &mut ir_full {
+        *s *= inv_scale;
+    }
+
+    let mut peak_idx = 0usize;
+    let mut peak_val = 0.0_f32;
+    for (i, &v) in ir_full.iter().enumerate() {
+        let a = v.abs();
+        if a > peak_val {
+            peak_val = a;
+            peak_idx = i;
+        }
+    }
+
+    let win_len = 4096.min(fft_len);
+    let start = (peak_idx + fft_len - 32.min(win_len / 4)) % fft_len;
+    let mut ir = Vec::with_capacity(win_len);
+    for i in 0..win_len {
+        ir.push(ir_full[(start + i) % fft_len]);
+    }
+    ir
+}
+
 /// Full Tier 2 sweep solver processing a captured mono recording against an [ActiveSweepPlan],
 /// supporting single-channel re-measure patching via optional `existing_draft`.
 pub fn solve_tier2_sweep(
@@ -429,8 +492,11 @@ pub fn solve_tier2_sweep(
     let expected_span_samples =
         ((plan.tend_ref_avr_us - plan.t0_ref_avr_us) as f64) * (fs as f64) / 1_000_000.0;
 
-    // Locate T_0 reference chirp near start (first 3 s) and T_end chirp near expected span.
-    let t0_search_end = (fs as usize * 3).min(recording.len());
+    // Locate T_0 reference chirp (allowing up to 8 s pre-roll for slow Wi-Fi connects) and T_end chirp.
+    let t0_search_end = (recording
+        .len()
+        .saturating_sub(expected_span_samples.round() as usize))
+    .clamp((fs as usize * 3).min(recording.len()), (fs as usize * 8).min(recording.len()));
     let (t0_pos, _) = find_chirp_onset_subsample(recording, &ref_template, 0, t0_search_end)
         .ok_or_else(|| (
             "calibration_ref_missing",
@@ -462,6 +528,7 @@ pub fn solve_tier2_sweep(
     };
 
     let corrected = resample_clock_drift_mono(recording, clock_ratio_ppm);
+    let t0_pos_corr = t0_pos / (1.0 + clock_ratio_ppm * 1e-6);
     let sweep_template = generate_log_sweep(fs, plan.sweep_duration_s, 0.25);
     let umik_cal = umik_cal_txt.map(parse_umik_calibration_txt).unwrap_or_default();
 
@@ -479,11 +546,23 @@ pub fn solve_tier2_sweep(
     }
     let noise_rms = (noise_floor_sq / noise_n.max(1) as f64).sqrt().max(1e-6);
 
+    struct MeasuredSlotData {
+        role_key: String,
+        snr_db: f64,
+        clipped: bool,
+        delay_us: i64,
+        needs_remeasure: bool,
+        sig_rms: f64,
+        ir: Vec<f32>,
+        biquads: Vec<BiquadF64>,
+    }
+
+    let mut measured = Vec::with_capacity(plan.schedule.len());
     for slot in &plan.schedule {
         let rel_start_s = (slot.start_avr_us - plan.t0_ref_avr_us) as f64 / 1_000_000.0;
         let rel_end_s = (slot.end_avr_us - plan.t0_ref_avr_us) as f64 / 1_000_000.0;
-        let win_start = (t0_pos + rel_start_s * fs as f64 - 0.1 * fs as f64).max(0.0) as usize;
-        let win_end = ((t0_pos + rel_end_s * fs as f64 + 0.3 * fs as f64) as usize).min(corrected.len());
+        let win_start = (t0_pos_corr + rel_start_s * fs as f64 - 0.1 * fs as f64).max(0.0) as usize;
+        let win_end = ((t0_pos_corr + rel_end_s * fs as f64 + 0.3 * fs as f64) as usize).min(corrected.len());
         let seg = if win_start < win_end {
             &corrected[win_start..win_end]
         } else {
@@ -507,32 +586,80 @@ pub fn solve_tier2_sweep(
             win_start,
             win_end,
         )
-        .map(|(p, _)| p - (t0_pos + rel_start_s * fs as f64))
+        .map(|(p, _)| p - (t0_pos_corr + rel_start_s * fs as f64))
         .unwrap_or(0.0);
         let delay_us = (onset_samples * 1_000_000.0 / fs as f64).round() as i64;
         let needs_remeasure = clipped || snr_db < MIN_SNR_DB;
 
-        let biquads = synthesize_bounded_peq(seg, fs, &umik_cal);
-        let role_key = slot.role.to_ascii_uppercase();
-        let ch_res = CalibrationChannelResult {
-            role: role_key.clone(),
-            snr_db: (snr_db * 10.0).round() / 10.0,
+        let ir = deconvolve_sweep_to_ir(seg, &sweep_template);
+        let biquads = synthesize_bounded_peq(&ir, fs, &umik_cal);
+        measured.push(MeasuredSlotData {
+            role_key: slot.role.to_ascii_uppercase(),
+            snr_db,
             clipped,
-            total_delay_us: delay_us.max(0),
-            polarity_invert: false,
-            trim_db: 0.0,
+            delay_us: delay_us.max(0),
             needs_remeasure,
+            sig_rms,
+            ir,
+            biquads,
+        });
+    }
+
+    let ref_rms = if measured.len() > 1 {
+        measured
+            .iter()
+            .find(|m| m.role_key == "FL" || m.role_key == "FC")
+            .map(|m| m.sig_rms)
+            .unwrap_or_else(|| {
+                measured.iter().map(|m| m.sig_rms).sum::<f64>() / measured.len().max(1) as f64
+            })
+            .max(1e-9)
+    } else {
+        measured.first().map(|m| m.sig_rms).unwrap_or(1.0).max(1e-9)
+    };
+
+    let mains_ir_opt = measured
+        .iter()
+        .find(|m| m.role_key == "FL" || m.role_key == "FR")
+        .map(|m| m.ir.as_slice());
+
+    for m in &measured {
+        let trim_db = if measured.len() > 1 {
+            let raw_trim = 20.0 * (ref_rms / m.sig_rms.max(1e-9)).log10();
+            ((raw_trim.clamp(-12.0, 12.0)) * 10.0).round() / 10.0
+        } else {
+            0.0
         };
-        channels_map.insert(role_key.clone(), ch_res);
+        let (extra_delay_us, polarity_invert) =
+            if m.role_key.starts_with("LFE") {
+                if let Some(mains_ir) = mains_ir_opt {
+                    optimize_lfe_phase_sum(mains_ir, &m.ir, fs)
+                } else {
+                    (0, false)
+                }
+            } else {
+                (0, false)
+            };
+        let total_delay_us = m.delay_us.saturating_add(extra_delay_us);
+        let ch_res = CalibrationChannelResult {
+            role: m.role_key.clone(),
+            snr_db: (m.snr_db * 10.0).round() / 10.0,
+            clipped: m.clipped,
+            total_delay_us,
+            polarity_invert,
+            trim_db,
+            needs_remeasure: m.needs_remeasure,
+        };
+        channels_map.insert(m.role_key.clone(), ch_res);
         eq_channels.insert(
-            role_key.clone(),
+            m.role_key.clone(),
             ChannelEqConfig {
-                role: role_key,
-                biquads,
+                role: m.role_key.clone(),
+                biquads: m.biquads.clone(),
                 fir_taps: Vec::new(),
-                trim_db: 0.0,
-                polarity_invert: false,
-                room_geom_delay_us: delay_us.max(0),
+                trim_db,
+                polarity_invert,
+                room_geom_delay_us: total_delay_us,
             },
         );
     }

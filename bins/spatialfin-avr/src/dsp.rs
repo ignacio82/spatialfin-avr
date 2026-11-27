@@ -23,14 +23,16 @@ pub const RESYNC_SUSTAIN_MS: i64 = 1_000;
 pub const MAX_RESYNC_PER_30S: usize = 3;
 
 /// Direct Form II Transposed `f64` biquad filter (zero heap allocations on hot path).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct BiquadF64 {
     pub b0: f64,
     pub b1: f64,
     pub b2: f64,
     pub a1: f64,
     pub a2: f64,
+    #[serde(skip, default)]
     z1: f64,
+    #[serde(skip, default)]
     z2: f64,
 }
 
@@ -207,7 +209,7 @@ impl DelayLine {
 }
 
 /// Per-channel Room EQ chain (biquad PEQs and/or optional FIR taps) with explicit group delay.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ChannelEqConfig {
     pub role: String,
     pub biquads: Vec<BiquadF64>,
@@ -217,7 +219,7 @@ pub struct ChannelEqConfig {
     pub room_geom_delay_us: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RoomEqProfile {
     pub calibration_id: String,
     /// Common-mode Room EQ group delay (`<= 95_000 µs`). Bypass pads by this exact delay!
@@ -401,6 +403,39 @@ impl VideoDriftController {
     }
 }
 
+/// Computes `(max_hw_delay_us, max_air_flight_us)` across the configured physical speakers so
+/// `compute_causal_launch` accounts for the slowest speaker DAC and farthest acoustic path.
+pub fn compute_room_timing_delays(profile: &RoomProfileResponse) -> (i64, i64) {
+    let max_hw_us = profile
+        .speakers
+        .iter()
+        .map(|s| s.fixed_hw_delay_us.clamp(0, 250_000))
+        .max()
+        .unwrap_or(0);
+    let max_dist_m = profile
+        .speakers
+        .iter()
+        .filter_map(|s| {
+            if s.coord_m.len() == 3 {
+                let d = (s.coord_m[0].powi(2) + s.coord_m[1].powi(2) + s.coord_m[2].powi(2)).sqrt();
+                if d.is_finite() && d > 0.1 {
+                    Some(d)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+        .fold(0.0_f64, f64::max);
+    let max_air_flight_us = if max_dist_m > 0.1 {
+        ((max_dist_m / 343.0) * 1_000_000.0).round().clamp(1_000.0, 35_000.0) as i64
+    } else {
+        9_000
+    };
+    (max_hw_us, max_air_flight_us)
+}
+
 /// Computes causal `t_dac_0` and `t_play_avr_us` + `LeadBreakdownUs` for `playback.ready`.
 pub fn compute_causal_launch(
     now_avr_us: i64,
@@ -445,6 +480,7 @@ impl PhysicalChannelState {
         config: RoomSpeakerConfig,
         eq_cfg: Option<&ChannelEqConfig>,
         eq_group_delay_us: i64,
+        max_hw_delay_us: i64,
     ) -> Self {
         let eq_delay_samples = ((eq_group_delay_us.max(0) as f64) * BUS_SAMPLE_RATE_HZ as f64
             / 1_000_000.0)
@@ -453,7 +489,11 @@ impl PhysicalChannelState {
             .map(|c| c.room_geom_delay_us)
             .unwrap_or(config.room_geom_delay_us)
             .max(0);
-        let geom_samples = ((geom_delay_us as f64) * BUS_SAMPLE_RATE_HZ as f64 / 1_000_000.0)
+        // Align faster hardware DACs to the slowest configured speaker so multi-speaker wavefronts
+        // emerge coherently at the exact same AVR timestamp.
+        let hw_align_us = (max_hw_delay_us - config.fixed_hw_delay_us.clamp(0, 250_000)).max(0);
+        let total_align_us = geom_delay_us + hw_align_us;
+        let align_samples = ((total_align_us as f64) * BUS_SAMPLE_RATE_HZ as f64 / 1_000_000.0)
             .round() as usize;
         let trim_db = eq_cfg.map(|c| c.trim_db).unwrap_or(config.trim_db);
         let polarity_invert = eq_cfg
@@ -470,7 +510,7 @@ impl PhysicalChannelState {
             fir_history: vec![0.0; fir_len],
             fir_idx: 0,
             eq_bypass_delay: DelayLine::new(4800, eq_delay_samples),
-            room_geom_delay: DelayLine::new(4800, geom_samples),
+            room_geom_delay: DelayLine::new(align_samples.max(4800), align_samples),
             limiter_delay: DelayLine::new(LIMITER_LOOKAHEAD_FRAMES + 16, LIMITER_LOOKAHEAD_FRAMES),
             trim_linear: 10.0_f32.powf((trim_db as f32) / 20.0),
             polarity_sign: if polarity_invert { -1.0 } else { 1.0 },
@@ -491,6 +531,46 @@ pub struct ProcessedPhysicalBlock {
     pub speaker_samples: Vec<(String, String, u32, Vec<f32>)>,
 }
 
+/// Live surround / height upmix mode controlled via `room.set_upmix_mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum UpmixMode {
+    #[default]
+    Native = 0,
+    AllChannelStereo = 1,
+    DtsHeightUpmix = 2,
+    NeuralHeight = 3,
+}
+
+impl UpmixMode {
+    pub fn from_str_name(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "all_channel_stereo" => Self::AllChannelStereo,
+            "dts_height_upmix" => Self::DtsHeightUpmix,
+            "neural_height" => Self::NeuralHeight,
+            _ => Self::Native,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::AllChannelStereo,
+            2 => Self::DtsHeightUpmix,
+            3 => Self::NeuralHeight,
+            _ => Self::Native,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::AllChannelStereo => "all_channel_stereo",
+            Self::DtsHeightUpmix => "dts_height_upmix",
+            Self::NeuralHeight => "neural_height",
+        }
+    }
+}
+
 /// Core 48 kHz Theater Audio DSP Engine (`f32` bus / `f64` biquads, zero hot-path allocations).
 pub struct TheaterDspEngine {
     main_hp: Vec<Lr4Filter>,
@@ -498,9 +578,18 @@ pub struct TheaterDspEngine {
     lfe_apf: BiquadF64,
     channels: Vec<PhysicalChannelState>,
     has_lfe_output: bool,
+    has_downmix_role: bool,
+    present_logical_mask: [bool; LOGICAL_BUS_CHANNELS],
     eq_profile: RoomEqProfile,
     eq_bypass: bool,
     eq_wet_gain: f32,
+    upmix_mode: UpmixMode,
+    upmix_hp_l: BiquadF64,
+    upmix_hp_r: BiquadF64,
+    upmix_hp_sl: BiquadF64,
+    upmix_hp_sr: BiquadF64,
+    upmix_delay_l: DelayLine,
+    upmix_delay_r: DelayLine,
     master_volume: f64,
     max_safe_volume: f64,
     muted: bool,
@@ -525,27 +614,38 @@ impl TheaterDspEngine {
         let eq_delay = eq_profile
             .eq_group_delay_us
             .clamp(0, MAX_EQ_GROUP_DELAY_US);
+        let (max_hw_delay_us, _) = compute_room_timing_delays(profile);
 
         let channels = profile
             .speakers
             .iter()
             .map(|sp| {
                 let eq_cfg = eq_profile.channels.get(&sp.role.to_ascii_uppercase());
-                PhysicalChannelState::new(sp.clone(), eq_cfg, eq_delay)
+                PhysicalChannelState::new(sp.clone(), eq_cfg, eq_delay, max_hw_delay_us)
             })
             .collect::<Vec<_>>();
 
         let out_count = channels.len();
         let has_lfe_output = channels.iter().any(|c| c.is_lfe());
+        let (has_downmix_role, present_logical_mask) = compute_role_presence(&channels);
         Self {
             main_hp: vec![Lr4Filter::highpass(crossover_hz, fs); LOGICAL_BUS_CHANNELS],
             main_lp: vec![Lr4Filter::lowpass(crossover_hz, fs); LOGICAL_BUS_CHANNELS],
             lfe_apf: BiquadF64::allpass_2nd(crossover_hz, fs),
             channels,
             has_lfe_output,
+            has_downmix_role,
+            present_logical_mask,
             eq_profile,
             eq_bypass: false,
             eq_wet_gain: 1.0,
+            upmix_mode: UpmixMode::Native,
+            upmix_hp_l: BiquadF64::highpass_butterworth(350.0, fs),
+            upmix_hp_r: BiquadF64::highpass_butterworth(350.0, fs),
+            upmix_hp_sl: BiquadF64::highpass_butterworth(350.0, fs),
+            upmix_hp_sr: BiquadF64::highpass_butterworth(350.0, fs),
+            upmix_delay_l: DelayLine::new(1024, (0.013 * fs) as usize), // 13 ms decorrelation
+            upmix_delay_r: DelayLine::new(1024, (0.019 * fs) as usize), // 19 ms decorrelation
             master_volume: 0.75_f64.min(max_safe_volume),
             max_safe_volume,
             muted: false,
@@ -575,6 +675,14 @@ impl TheaterDspEngine {
         self.dsp_group_delay_us()
     }
 
+    pub fn upmix_mode(&self) -> UpmixMode {
+        self.upmix_mode
+    }
+
+    pub fn set_upmix_mode(&mut self, mode: UpmixMode) {
+        self.upmix_mode = mode;
+    }
+
     pub fn set_volume(&mut self, volume: f64, muted: bool) -> (f64, bool) {
         self.master_volume = volume.clamp(0.0, self.max_safe_volume);
         self.muted = muted;
@@ -594,16 +702,20 @@ impl TheaterDspEngine {
         let eq_delay = eq_profile
             .eq_group_delay_us
             .clamp(0, MAX_EQ_GROUP_DELAY_US);
+        let (max_hw_delay_us, _) = compute_room_timing_delays(profile);
         self.eq_profile = eq_profile;
         self.channels = profile
             .speakers
             .iter()
             .map(|sp| {
                 let eq_cfg = self.eq_profile.channels.get(&sp.role.to_ascii_uppercase());
-                PhysicalChannelState::new(sp.clone(), eq_cfg, eq_delay)
+                PhysicalChannelState::new(sp.clone(), eq_cfg, eq_delay, max_hw_delay_us)
             })
             .collect();
         self.has_lfe_output = self.channels.iter().any(|c| c.is_lfe());
+        let (has_downmix_role, present_logical_mask) = compute_role_presence(&self.channels);
+        self.has_downmix_role = has_downmix_role;
+        self.present_logical_mask = present_logical_mask;
         self.scratch_outputs = vec![vec![0.0; DSP_BLOCK_FRAMES]; self.channels.len()];
     }
 
@@ -623,6 +735,11 @@ impl TheaterDspEngine {
                 };
                 self.scratch_logical[ch][f] = input.channels[ch][f] * scale;
             }
+        }
+
+        // Milestone 4 live upmix modes (`all_channel_stereo`, `dts_height_upmix`, `neural_height`)
+        if self.upmix_mode != UpmixMode::Native && !self.has_downmix_role {
+            self.apply_upmix_mode(frames);
         }
 
         // Phase 2 static neighbor surround reroute (20 ms constant-power ramp upstream of crossover)
@@ -654,6 +771,115 @@ impl TheaterDspEngine {
             }
             if let Some(entry) = self.degraded_roles.get_mut(&role_name) {
                 *entry = alpha;
+            }
+        }
+
+        // Adaptive multi-speaker missing-channel folding (e.g. 5.1/7.1 movie -> 2.0 FL+FR phantom
+        // center + surround/height/LFE fold-down). Skipped when explicit downmix roles
+        // (MONO / STEREO_L / STEREO_R) are active because they already sum all 12 channels.
+        if !self.has_downmix_role {
+            let p = self.present_logical_mask;
+            let has_lr = p[ROLE_FL] && p[ROLE_FR];
+            const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+            // Fold missing height channels into their corresponding bed channels first
+            if !p[ROLE_TFL] && p[ROLE_FL] {
+                for f in 0..frames {
+                    let s = self.scratch_logical[ROLE_TFL][f];
+                    self.scratch_logical[ROLE_FL][f] += s * INV_SQRT2;
+                }
+            }
+            if !p[ROLE_TFR] && p[ROLE_FR] {
+                for f in 0..frames {
+                    let s = self.scratch_logical[ROLE_TFR][f];
+                    self.scratch_logical[ROLE_FR][f] += s * INV_SQRT2;
+                }
+            }
+            if !p[ROLE_TBL] {
+                let dst = if p[ROLE_BL] {
+                    Some(ROLE_BL)
+                } else if p[ROLE_SL] {
+                    Some(ROLE_SL)
+                } else if p[ROLE_FL] {
+                    Some(ROLE_FL)
+                } else {
+                    None
+                };
+                if let Some(d) = dst {
+                    for f in 0..frames {
+                        let s = self.scratch_logical[ROLE_TBL][f];
+                        self.scratch_logical[d][f] += s * INV_SQRT2;
+                    }
+                }
+            }
+            if !p[ROLE_TBR] {
+                let dst = if p[ROLE_BR] {
+                    Some(ROLE_BR)
+                } else if p[ROLE_SR] {
+                    Some(ROLE_SR)
+                } else if p[ROLE_FR] {
+                    Some(ROLE_FR)
+                } else {
+                    None
+                };
+                if let Some(d) = dst {
+                    for f in 0..frames {
+                        let s = self.scratch_logical[ROLE_TBR][f];
+                        self.scratch_logical[d][f] += s * INV_SQRT2;
+                    }
+                }
+            }
+
+            // Fold missing rear surrounds (BL/BR) into side surrounds (SL/SR) or fronts (FL/FR)
+            if !p[ROLE_BL] {
+                let dst = if p[ROLE_SL] { Some(ROLE_SL) } else if p[ROLE_FL] { Some(ROLE_FL) } else { None };
+                if let Some(d) = dst {
+                    for f in 0..frames {
+                        let s = self.scratch_logical[ROLE_BL][f];
+                        self.scratch_logical[d][f] += s * INV_SQRT2;
+                    }
+                }
+            }
+            if !p[ROLE_BR] {
+                let dst = if p[ROLE_SR] { Some(ROLE_SR) } else if p[ROLE_FR] { Some(ROLE_FR) } else { None };
+                if let Some(d) = dst {
+                    for f in 0..frames {
+                        let s = self.scratch_logical[ROLE_BR][f];
+                        self.scratch_logical[d][f] += s * INV_SQRT2;
+                    }
+                }
+            }
+
+            // Fold missing side surrounds (SL/SR) into fronts (FL/FR)
+            if !p[ROLE_SL] && p[ROLE_FL] {
+                for f in 0..frames {
+                    let s = self.scratch_logical[ROLE_SL][f];
+                    self.scratch_logical[ROLE_FL][f] += s * INV_SQRT2;
+                }
+            }
+            if !p[ROLE_SR] && p[ROLE_FR] {
+                for f in 0..frames {
+                    let s = self.scratch_logical[ROLE_SR][f];
+                    self.scratch_logical[ROLE_FR][f] += s * INV_SQRT2;
+                }
+            }
+
+            // Phantom center: fold missing FC dialogue equally into FL + FR at -3 dB
+            if !p[ROLE_FC] && has_lr {
+                for f in 0..frames {
+                    let c = self.scratch_logical[ROLE_FC][f] * INV_SQRT2;
+                    self.scratch_logical[ROLE_FL][f] += c;
+                    self.scratch_logical[ROLE_FR][f] += c;
+                }
+            }
+
+            // Fold missing LFE gently (-6 dB) into FL + FR when no dedicated subwoofer is paired
+            if !self.has_lfe_output && has_lr {
+                for f in 0..frames {
+                    let sub = self.scratch_logical[ROLE_LFE][f] * 0.5;
+                    self.scratch_logical[ROLE_FL][f] += sub;
+                    self.scratch_logical[ROLE_FR][f] += sub;
+                }
             }
         }
 
@@ -815,6 +1041,135 @@ impl TheaterDspEngine {
             speaker_samples,
         }
     }
+
+    /// Applies live surround/height upmix onto `self.scratch_logical` (zero heap allocations).
+    fn apply_upmix_mode(&mut self, frames: usize) {
+        let p = self.present_logical_mask;
+        let energy = |ch: usize, buf: &[Vec<f32>]| -> f32 {
+            let mut sum = 0.0_f32;
+            for f in 0..frames {
+                let s = buf[ch][f];
+                sum += s * s;
+            }
+            sum
+        };
+        let lr_energy = energy(ROLE_FL, &self.scratch_logical) + energy(ROLE_FR, &self.scratch_logical);
+        if lr_energy < 1e-10 {
+            return;
+        }
+        let fc_silent = energy(ROLE_FC, &self.scratch_logical) < lr_energy * 1e-4;
+        let surr_silent = (energy(ROLE_SL, &self.scratch_logical)
+            + energy(ROLE_SR, &self.scratch_logical)
+            + energy(ROLE_BL, &self.scratch_logical)
+            + energy(ROLE_BR, &self.scratch_logical))
+            < lr_energy * 1e-4;
+        let height_silent = (energy(ROLE_TFL, &self.scratch_logical)
+            + energy(ROLE_TFR, &self.scratch_logical)
+            + energy(ROLE_TBL, &self.scratch_logical)
+            + energy(ROLE_TBR, &self.scratch_logical))
+            < lr_energy * 1e-4;
+
+        match self.upmix_mode {
+            UpmixMode::Native => {}
+            UpmixMode::AllChannelStereo => {
+                const SURR_GAIN: f32 = std::f32::consts::FRAC_1_SQRT_2; // -3 dB
+                const CENTER_FILL: f32 = 0.3536; // -9 dB per side -> -3 dB mono sum
+                for f in 0..frames {
+                    let fl = self.scratch_logical[ROLE_FL][f];
+                    let fr = self.scratch_logical[ROLE_FR][f];
+                    if surr_silent {
+                        if p[ROLE_SL] {
+                            self.scratch_logical[ROLE_SL][f] = fl * SURR_GAIN;
+                        }
+                        if p[ROLE_SR] {
+                            self.scratch_logical[ROLE_SR][f] = fr * SURR_GAIN;
+                        }
+                        if p[ROLE_BL] {
+                            self.scratch_logical[ROLE_BL][f] = fl * SURR_GAIN;
+                        }
+                        if p[ROLE_BR] {
+                            self.scratch_logical[ROLE_BR][f] = fr * SURR_GAIN;
+                        }
+                    }
+                    if fc_silent && p[ROLE_FC] {
+                        self.scratch_logical[ROLE_FC][f] = (fl + fr) * CENTER_FILL;
+                    }
+                }
+            }
+            UpmixMode::DtsHeightUpmix | UpmixMode::NeuralHeight => {
+                // Decorrelated high-passed ambience extraction for heights (and stereo->surround
+                // when surrounds are silent). NeuralHeight uses slightly richer overhead ambience.
+                let height_gain: f32 = if self.upmix_mode == UpmixMode::NeuralHeight {
+                    0.50
+                } else {
+                    0.42
+                };
+                let surr_diff_gain: f32 = 0.45;
+                for f in 0..frames {
+                    let fl = self.scratch_logical[ROLE_FL][f];
+                    let fr = self.scratch_logical[ROLE_FR][f];
+                    let fc = self.scratch_logical[ROLE_FC][f];
+                    // Decorrelate side ambience by subtracting correlated center/dialogue energy
+                    let diff_l = fl - 0.5 * fc - 0.35 * fr;
+                    let diff_r = fr - 0.5 * fc - 0.35 * fl;
+                    let hp_l = self.upmix_hp_l.process(diff_l);
+                    let hp_r = self.upmix_hp_r.process(diff_r);
+                    let dec_l = self.upmix_delay_l.process(hp_l);
+                    let dec_r = self.upmix_delay_r.process(hp_r);
+
+                    if surr_silent {
+                        if p[ROLE_SL] {
+                            self.scratch_logical[ROLE_SL][f] = dec_l * surr_diff_gain;
+                        }
+                        if p[ROLE_SR] {
+                            self.scratch_logical[ROLE_SR][f] = dec_r * surr_diff_gain;
+                        }
+                        if p[ROLE_BL] {
+                            self.scratch_logical[ROLE_BL][f] = dec_l * (surr_diff_gain * 0.8);
+                        }
+                        if p[ROLE_BR] {
+                            self.scratch_logical[ROLE_BR][f] = dec_r * (surr_diff_gain * 0.8);
+                        }
+                    }
+
+                    if height_silent {
+                        if p[ROLE_TFL] {
+                            self.scratch_logical[ROLE_TFL][f] = dec_l * height_gain;
+                        }
+                        if p[ROLE_TFR] {
+                            self.scratch_logical[ROLE_TFR][f] = dec_r * height_gain;
+                        }
+                        let rear_l = self
+                            .upmix_hp_sl
+                            .process(self.scratch_logical[ROLE_SL][f] + 0.5 * dec_l);
+                        let rear_r = self
+                            .upmix_hp_sr
+                            .process(self.scratch_logical[ROLE_SR][f] + 0.5 * dec_r);
+                        if p[ROLE_TBL] {
+                            self.scratch_logical[ROLE_TBL][f] = rear_l * (height_gain * 0.85);
+                        }
+                        if p[ROLE_TBR] {
+                            self.scratch_logical[ROLE_TBR][f] = rear_r * (height_gain * 0.85);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn compute_role_presence(channels: &[PhysicalChannelState]) -> (bool, [bool; LOGICAL_BUS_CHANNELS]) {
+    let mut has_downmix = false;
+    let mut mask = [false; LOGICAL_BUS_CHANNELS];
+    for ch in channels {
+        if crate::spatial::is_downmix_role(&ch.config.role) {
+            has_downmix = true;
+        }
+        if let Some(idx) = crate::spatial::role_to_logical_index(&ch.config.role) {
+            mask[idx] = true;
+        }
+    }
+    (has_downmix, mask)
 }
 
 #[inline]

@@ -82,3 +82,101 @@ fn ma_virtual_zone_pauses_on_cinema_start_and_returns_idle_on_stop() {
     ma.on_cinema_session_stop();
     assert_eq!(ma.state, MaZoneState::Idle);
 }
+
+#[tokio::test]
+async fn ma_remote_api_handoff_pauses_matching_speaker_and_resumes_when_enabled() {
+    use avr_protocol::ssrf::SsrfPolicy;
+    use avr_protocol::RedactedSecret;
+    use axum::{routing::post, Json, Router};
+    use serde_json::{json, Value};
+    use spatialfin_avr::ma_bridge::{
+        pause_matching_ma_players, resume_ma_players, MusicAssistantClientConfig,
+    };
+    use std::sync::{Arc, Mutex};
+
+    let commands_seen: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = commands_seen.clone();
+
+    let app = Router::new().route(
+        "/api",
+        post(move |Json(req): Json<Value>| {
+            let seen = seen_clone.clone();
+            async move {
+                let cmd = req
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let pid = req
+                    .get("args")
+                    .and_then(|a| a.get("player_id"))
+                    .and_then(Value::as_str)
+                    .map(String::from);
+                seen.lock().unwrap().push((cmd.clone(), pid));
+                if cmd == "players/all" {
+                    Json(json!([
+                        {
+                            "player_id": "esp-big-bedroom-assistant",
+                            "display_name": "Big bedroom assistant",
+                            "state": "playing"
+                        },
+                        {
+                            "player_id": "kitchen-speaker",
+                            "display_name": "Kitchen Speaker",
+                            "state": "playing"
+                        },
+                        {
+                            "player_id": "office-speaker",
+                            "display_name": "Big bedroom idle",
+                            "state": "idle"
+                        }
+                    ]))
+                } else {
+                    Json(json!({ "ok": true }))
+                }
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cfg = MusicAssistantClientConfig {
+        base_url: format!("http://{addr}"),
+        token: Some(RedactedSecret::new("ma-test-token".to_string())),
+        auto_resume: true,
+    };
+    let ssrf = SsrfPolicy {
+        self_listen_port: 1986,
+        allow_loopback_jellyfin: true,
+        allowed_origins: vec![],
+    };
+
+    let paused = pause_matching_ma_players(
+        &cfg,
+        &ssrf,
+        &["Big bedroom assistant".to_string(), "Big Bedroom".to_string()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(paused, vec!["esp-big-bedroom-assistant".to_string()]);
+
+    let resumed = resume_ma_players(&cfg, &ssrf, &paused).await.unwrap();
+    assert_eq!(resumed, 1);
+
+    let log = commands_seen.lock().unwrap().clone();
+    assert!(log
+        .iter()
+        .any(|(c, p)| c == "players/cmd/pause" && p.as_deref() == Some("esp-big-bedroom-assistant")));
+    assert!(!log
+        .iter()
+        .any(|(c, p)| c == "players/cmd/pause" && p.as_deref() == Some("kitchen-speaker")));
+    assert!(log
+        .iter()
+        .any(|(c, p)| c == "players/cmd/play" && p.as_deref() == Some("esp-big-bedroom-assistant")));
+
+    task.abort();
+}

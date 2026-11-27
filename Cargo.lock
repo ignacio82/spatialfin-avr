@@ -2020,6 +2020,7 @@ dependencies = [
 name = "spatialfin-avr"
 version = "0.1.0"
 dependencies = [
+ "alsa",
  "avr-protocol",
  "axum",
  "base64 0.22.1",

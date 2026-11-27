@@ -3,8 +3,10 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use spatialfin_avr::sendspin::SendspinLiveHub;
 use spatialfin_avr::sendspin_ws::{
-    validate_ws_target_url, SendspinWsEndpointConfig, SendspinWsSessionManager,
+    probe_ws_speaker_chime, validate_ws_target_url, SendspinWsEndpointConfig,
+    SendspinWsSessionManager,
 };
+use spatialfin_avr::storage::{infer_layout_from_speakers, AvrStorage};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio_tungstenite::accept_async;
@@ -188,4 +190,184 @@ async fn live_sendspin_ws_handshake_probe() {
 
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     mgr.disconnect_all().await;
+}
+
+#[tokio::test]
+async fn multi_speaker_stereo_pair_streams_independent_fl_fr_and_probe_chime_and_storage_layouts() {
+    async fn spawn_mock_speaker(
+        client_id: &'static str,
+        name: &'static str,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<Mutex<Vec<(i64, Vec<u8>)>>>,
+        Arc<Mutex<bool>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let frames = Arc::new(Mutex::new(Vec::<(i64, Vec<u8>)>::new()));
+        let ended = Arc::new(Mutex::new(false));
+        let frames_c = frames.clone();
+        let ended_c = ended.clone();
+
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let hello = json!({
+                "type": "client/hello",
+                "payload": {
+                    "client_id": client_id,
+                    "name": name,
+                    "version": 1,
+                    "supported_roles": ["player@v1"],
+                    "player@v1_support": {
+                        "supported_formats": [
+                            { "codec": "pcm", "channels": 1, "sample_rate": 48000, "bit_depth": 16 }
+                        ]
+                    }
+                }
+            });
+            ws.send(Message::Text(hello.to_string().into())).await.unwrap();
+            let _ = ws.next().await; // server/hello
+            let t_req = json!({
+                "type": "client/time",
+                "payload": { "client_transmitted": 42_000 }
+            });
+            ws.send(Message::Text(t_req.to_string().into())).await.unwrap();
+
+            while let Some(Ok(frame)) = ws.next().await {
+                match frame {
+                    Message::Text(t) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                            if v["type"].as_str() == Some("stream/end") {
+                                *ended_c.lock().unwrap() = true;
+                            }
+                        }
+                    }
+                    Message::Binary(b) if b.len() > 9 && b[0] == 0x04 => {
+                        let mut ts_bytes = [0u8; 8];
+                        ts_bytes.copy_from_slice(&b[1..9]);
+                        let ts = i64::from_be_bytes(ts_bytes);
+                        frames_c.lock().unwrap().push((ts, b[9..].to_vec()));
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        });
+        (addr, frames, ended, task)
+    }
+
+    let ssrf = SsrfPolicy {
+        self_listen_port: 1986,
+        allow_loopback_jellyfin: true,
+        allowed_origins: vec![],
+    };
+
+    // 1. Connect TWO independent Sendspin WS speakers simultaneously (FL + FR stereo 2.0)
+    let (addr_l, frames_l, ended_l, task_l) = spawn_mock_speaker("spk-left", "Left Speaker").await;
+    let (addr_r, frames_r, ended_r, task_r) = spawn_mock_speaker("spk-right", "Right Speaker").await;
+
+    let hub = SendspinLiveHub::new();
+    let mgr = SendspinWsSessionManager::new();
+    let ep_l = SendspinWsEndpointConfig {
+        client_id: "spk-left".to_string(),
+        name: "Left Speaker".to_string(),
+        ws_url: format!("ws://{addr_l}/sendspin"),
+        roles: vec!["FL".to_string()],
+        fixed_hw_delay_us: 15_000,
+    };
+    let ep_r = SendspinWsEndpointConfig {
+        client_id: "spk-right".to_string(),
+        name: "Right Speaker".to_string(),
+        ws_url: format!("ws://{addr_r}/sendspin"),
+        roles: vec!["FR".to_string()],
+        fixed_hw_delay_us: 15_000,
+    };
+
+    let connected = mgr
+        .connect_all(
+            &[ep_l.clone(), ep_r.clone()],
+            "avr-stereo-test",
+            "Stereo Room",
+            &ssrf,
+            &hub,
+            Arc::new(|_, _, _| {}),
+        )
+        .await;
+    assert_eq!(connected.len(), 2);
+    assert_eq!(hub.connected_peer_count(), 2);
+
+    // Send distinct PCM payloads to FL (+0.5) and FR (-0.25) at the exact same play_at_avr_us
+    let mut pcm_l = Vec::with_capacity(480 * 3);
+    let mut pcm_r = Vec::with_capacity(480 * 3);
+    for _ in 0..480 {
+        pcm_l.extend_from_slice(&[0x00, 0x00, 0x40]); // +0.5
+        pcm_r.extend_from_slice(&[0x00, 0x00, 0xE0]); // -0.25
+    }
+    let mut map = std::collections::HashMap::new();
+    map.insert("spk-left".to_string(), (1_u32, pcm_l));
+    map.insert("spk-right".to_string(), (1_u32, pcm_r));
+    hub.send_audio_chunks(0, 777_777, map);
+
+    tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+    mgr.disconnect_all().await;
+    let _ = task_l.await;
+    let _ = task_r.await;
+
+    let fl_rec = frames_l.lock().unwrap().clone();
+    let fr_rec = frames_r.lock().unwrap().clone();
+    assert_eq!(fl_rec.len(), 1);
+    assert_eq!(fr_rec.len(), 1);
+    assert_eq!(fl_rec[0].0, 777_777);
+    assert_eq!(fr_rec[0].0, 777_777);
+    assert_ne!(fl_rec[0].1, fr_rec[0].1, "FL and FR must carry independent audio payloads");
+    assert!(*ended_l.lock().unwrap());
+    assert!(*ended_r.lock().unwrap());
+
+    // 2. Verify unpaired probe chime streams real binary frames and closes cleanly
+    let (addr_p, frames_p, ended_p, task_p) = spawn_mock_speaker("spk-probe", "Probe Speaker").await;
+    probe_ws_speaker_chime(
+        &format!("ws://{addr_p}/sendspin"),
+        Some("spk-probe"),
+        "avr-probe-test",
+        "Stereo Room",
+        "chime",
+        -24.0,
+        220,
+        &ssrf,
+    )
+    .await
+    .expect("probe chime must succeed");
+    let _ = task_p.await;
+    assert!(
+        frames_p.lock().unwrap().len() >= 20,
+        "Expected >= 20 chime blocks (220 ms / 10 ms)"
+    );
+    assert!(*ended_p.lock().unwrap());
+
+    // 3. Verify storage multi-speaker pairing + layout inference + unpair
+    let tmp_dir = std::env::temp_dir().join(format!("spatialfin_m3_{}", uuid::Uuid::new_v4().simple()));
+    let storage = AvrStorage::open(tmp_dir.clone()).unwrap();
+    let (s1, _) = storage.upsert_ws_endpoint("Test Room", ep_l).unwrap();
+    assert_eq!(s1.room_profile.layout, "1.0");
+    let (s2, _) = storage.upsert_ws_endpoint("Test Room", ep_r).unwrap();
+    assert_eq!(s2.room_profile.layout, "2.0");
+    assert_eq!(s2.room_profile.speakers.len(), 2);
+
+    let ep_sub = SendspinWsEndpointConfig {
+        client_id: "spk-sub".to_string(),
+        name: "Subwoofer".to_string(),
+        ws_url: "ws://192.168.1.250:8928/sendspin".to_string(),
+        roles: vec!["LFE1".to_string()],
+        fixed_hw_delay_us: 20_000,
+    };
+    let (s3, _) = storage.upsert_ws_endpoint("Test Room", ep_sub).unwrap();
+    assert_eq!(s3.room_profile.layout, "2.1");
+    assert_eq!(infer_layout_from_speakers(&s3.room_profile.speakers), "2.1");
+
+    let (removed, s4, _) = storage.remove_speaker_endpoint("Test Room", "spk-sub").unwrap();
+    assert!(removed);
+    assert_eq!(s4.room_profile.layout, "2.0");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

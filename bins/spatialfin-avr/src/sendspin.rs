@@ -91,6 +91,50 @@ impl SendspinDownstreamBridge {
         self.endpoints.insert(endpoint.client_id.clone(), endpoint);
     }
 
+    pub fn remove_endpoint(&mut self, client_id: &str) -> bool {
+        self.endpoints.remove(client_id).is_some()
+    }
+
+    /// Rebuilds the downstream endpoint registry from `room_profile` + provisioned endpoint IDs
+    /// without losing live heartbeat/online state for endpoints that remain configured.
+    pub fn sync_from_room_profile(
+        &mut self,
+        speakers: &[avr_protocol::RoomSpeakerConfig],
+        provisioned_names: &HashMap<String, String>,
+    ) {
+        use std::collections::BTreeMap;
+        let mut grouped: BTreeMap<String, (String, Vec<(String, u32)>)> = BTreeMap::new();
+        for sp in speakers {
+            if !provisioned_names.contains_key(&sp.client_id) {
+                continue;
+            }
+            let entry = grouped
+                .entry(sp.client_id.clone())
+                .or_insert_with(|| (sp.transport_tier.clone(), Vec::new()));
+            entry.1.push((sp.role.clone(), sp.channel_index));
+        }
+
+        self.endpoints.retain(|cid, _| grouped.contains_key(cid));
+
+        for (client_id, (tier, roles)) in grouped {
+            let friendly = provisioned_names
+                .get(&client_id)
+                .cloned()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| client_id.clone());
+            if let Some(existing) = self.endpoints.get_mut(&client_id) {
+                existing.name = friendly;
+                existing.transport_tier = tier;
+                existing.channel_count = roles.len().max(1) as u32;
+                existing.roles = roles;
+            } else {
+                let mut ep = DownstreamEndpoint::new(client_id, friendly, tier, roles);
+                ep.online = false;
+                self.endpoints.insert(ep.client_id.clone(), ep);
+            }
+        }
+    }
+
     pub fn mark_online(&mut self, client_id: &str, online: bool) {
         if let Some(ep) = self.endpoints.get_mut(client_id) {
             ep.online = online;
@@ -371,11 +415,28 @@ impl SendspinLiveHub {
     }
 }
 
-/// Spawns the live Sendspin 1.0 Noise `KKpsk2` TCP listener on `listener`.
+/// Spawns the live Sendspin 1.0 Noise `KKpsk2` TCP listener on `listener` routing every
+/// authenticated peer into `hub`.
 pub fn spawn_sendspin_tcp_server(
     listener: tokio::net::TcpListener,
     keys: std::sync::Arc<tokio::sync::RwLock<crate::storage::PersistedSendspinKeys>>,
     hub: SendspinLiveHub,
+    on_heartbeat: std::sync::Arc<dyn Fn(String, i64, u32) + Send + Sync>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_sendspin_tcp_server_routed(
+        listener,
+        keys,
+        std::sync::Arc::new(move |_| Some(hub.clone())),
+        on_heartbeat,
+    )
+}
+
+/// Multi-room variant of [spawn_sendspin_tcp_server]: resolves the owning room's [SendspinLiveHub]
+/// dynamically per authenticated `client_id`.
+pub fn spawn_sendspin_tcp_server_routed(
+    listener: tokio::net::TcpListener,
+    keys: std::sync::Arc<tokio::sync::RwLock<crate::storage::PersistedSendspinKeys>>,
+    resolve_hub: std::sync::Arc<dyn Fn(&str) -> Option<SendspinLiveHub> + Send + Sync>,
     on_heartbeat: std::sync::Arc<dyn Fn(String, i64, u32) + Send + Sync>,
 ) -> tokio::task::JoinHandle<()> {
     use avr_protocol::clock_boottime_us;
@@ -390,7 +451,7 @@ pub fn spawn_sendspin_tcp_server(
             };
             let _ = stream.set_nodelay(true);
             let keys_ref = keys.clone();
-            let hub_ref = hub.clone();
+            let resolve_hub_ref = resolve_hub.clone();
             let hb_cb = on_heartbeat.clone();
 
             tokio::spawn(async move {
@@ -418,6 +479,11 @@ pub fn spawn_sendspin_tcp_server(
                             return;
                         }
                     }
+                };
+
+                let Some(hub_ref) = resolve_hub_ref(&client_id) else {
+                    tracing::warn!("No room currently owns Sendspin TCP peer '{}'", client_id);
+                    return;
                 };
 
                 let mut transport = match NoiseTcpTransport::handshake_responder(stream, &noise_keys).await {

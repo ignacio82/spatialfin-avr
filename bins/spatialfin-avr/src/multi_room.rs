@@ -1,0 +1,3132 @@
+use crate::calibration_audio::{
+    build_sweep_signals, generate_chime_signal, generate_lipsync_chirp_signal,
+    generate_pink_noise_signal, resolve_target_role, spawn_calibration_timeline,
+    CalibrationPlaybackHandle, TimedRoleSignal, CALIBRATION_LEAD_US,
+};
+use crate::calibration_tier1::import_camilladsp_bundle;
+use crate::calibration_tier2::{
+    build_sweep_plan, solve_tier2_sweep, ActiveSweepPlan, CalibrationDraftState,
+    REF_CHIRP_DURATION_S,
+};
+use crate::dsp::{
+    compute_causal_launch, compute_room_timing_delays, RoomEqProfile, TheaterDspEngine, UpmixMode,
+    VideoDriftController,
+};
+use crate::local_alsa::{
+    discover_local_alsa_outputs, probe_local_alsa_chime, LocalAlsaOutputConfig,
+    LocalAlsaOutputManager, DEFAULT_LOCAL_ALSA_HW_DELAY_US,
+};
+use crate::ma_bridge::{
+    pause_matching_ma_players, resume_ma_players, MusicAssistantClientConfig,
+    MusicAssistantHandoffAdapter,
+};
+use crate::runtime::{
+    spawn_session_pipeline, ActivePipelineHandle, LiveRuntimeControl, PipelineLaunchParams,
+};
+use crate::sendspin::{EndpointEvent, SendspinDownstreamBridge, SendspinLiveHub};
+use crate::sendspin_ws::{
+    discover_lan_sendspin_speakers, probe_ws_speaker_chime, validate_ws_target_url,
+    SendspinWsEndpointConfig, SendspinWsSessionManager, DEFAULT_WS_FIXED_HW_DELAY_US,
+};
+use crate::storage::{
+    default_coord_for_role, default_speaker, infer_layout_from_speakers, AvrStorage,
+    PersistedAvrState, PersistedRoomRecord, PersistedSendspinKeys, DEFAULT_ROOM_ID,
+};
+use avr_protocol::auth::PairedClientRecord;
+use avr_protocol::http::{
+    BackendError, BoxFuture, ControlPlaneBackend, UploadedBundleFiles, UploadedSweepFiles,
+};
+use avr_protocol::ssrf::SsrfPolicy;
+use avr_protocol::{
+    clock_boottime_us, default_advertised_codecs, AvrStatusResponse, CalibrationApplyRequest,
+    CalibrationApplyResponse, CalibrationBundleResponse, CalibrationCenterSnapOkPayload,
+    CalibrationCenterSnapPayload, CalibrationChimeRequest, CalibrationLipSyncChirpOkPayload,
+    CalibrationLipSyncChirpPayload, CalibrationRevertResponse, CalibrationSweepAbortResponse,
+    CalibrationSweepStartRequest, CalibrationSweepStartResponse, CalibrationSweepUploadResponse,
+    CreateRoomRequest, DeleteRoomResponse, HelloOkPayload, LocalOutputPairRequest,
+    LocalOutputProbeChimeRequest, LocalOutputsDiscoverResponse, NoiseEndpointProvisionRequest,
+    NoiseEndpointProvisionResponse, PairedSpeakerEndpointInfo, PlaybackLoadOkPayload,
+    PlaybackLoadRequest, PlaybackPauseOkPayload, PlaybackPauseRequest, PlaybackReadyOkPayload,
+    PlaybackReadyRequest, PlaybackResyncRequiredPayload, PlaybackStallRequest,
+    PlaybackVideoTimingPayload, RedactedSecret, RoomProfileResponse, RoomProfileUpdatedPayload,
+    RoomSetEqBypassOkPayload, RoomSetEqBypassRequest, RoomSetUpmixModeOkPayload,
+    RoomSetUpmixModeRequest, RoomSetVolumeOkPayload, RoomSetVolumeRequest, RoomSpeakerConfig,
+    RoomStateChangedPayload, RoomSummary, RoomsListResponse, SessionHeartbeatPayload,
+    SessionReleasedPayload, SessionStartOkPayload, SessionStartRequest, SessionStopOkPayload,
+    SessionStopRequest, SpeakerPairRequest, SpeakerPairResponse, SpeakerProbeChimeRequest,
+    SpeakerUnpairResponse, SpeakersDiscoverResponse, SpeakersListResponse, UpdateRoomRequest,
+    WsEnvelope, BUS_SAMPLE_RATE_HZ, DEFAULT_HEARTBEAT_TTL_MS, DEFAULT_MAX_SAFE_VOLUME,
+    DEFAULT_PAUSE_IDLE_RELEASE_MS, DEFAULT_SENDSPIN_BUFFER_US, DEFAULT_VIDEO_TIMING_CADENCE_HZ,
+    MAX_SPEAKER_SLOTS, PROTOCOL_VERSION,
+};
+use axum::http::StatusCode;
+use serde_json::json;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, Mutex, RwLock};
+use tracing::{info, warn};
+
+/// Tracks physical audio outputs (WS speaker `client_id`s, ALSA `device_id`s, Noise `client_id`s)
+/// currently claimed by an active cinema session or calibration run across rooms.
+#[derive(Default)]
+pub struct ResourceClaimRegistry {
+    owners: std::sync::Mutex<HashMap<String, String>>,
+}
+
+impl ResourceClaimRegistry {
+    pub fn claim_for_room(&self, room_id: &str, keys: &[String]) -> Result<(), String> {
+        let mut g = self.owners.lock().unwrap();
+        for k in keys {
+            if let Some(existing) = g.get(k) {
+                if existing != room_id {
+                    return Err(format!(
+                        "Audio output '{}' is currently in use by room '{}'",
+                        k, existing
+                    ));
+                }
+            }
+        }
+        for k in keys {
+            g.insert(k.clone(), room_id.to_string());
+        }
+        Ok(())
+    }
+
+    pub fn is_claimed_by_other(&self, key: &str, self_room: Option<&str>) -> Option<String> {
+        let g = self.owners.lock().unwrap();
+        g.get(key)
+            .filter(|owner| self_room.is_none_or(|r| owner.as_str() != r))
+            .cloned()
+    }
+
+    pub fn release_room(&self, room_id: &str) {
+        let mut g = self.owners.lock().unwrap();
+        g.retain(|_, owner| owner != room_id);
+    }
+}
+
+pub struct SharedServerState {
+    pub server_id: String,
+    pub sendspin_port: u16,
+    pub storage: AvrStorage,
+    pub persisted_state: Mutex<PersistedAvrState>,
+    pub keys: Arc<RwLock<PersistedSendspinKeys>>,
+    pub ssrf_policy: SsrfPolicy,
+    pub claims: Arc<ResourceClaimRegistry>,
+    pub noise_hub_map: Arc<std::sync::RwLock<HashMap<String, SendspinLiveHub>>>,
+    pub music_assistant: Option<MusicAssistantClientConfig>,
+}
+
+struct ActiveCinemaSession {
+    session_id: String,
+    _owner_client_id: String,
+    barrier_seq: u64,
+    state: String,
+    source_codec: String,
+    audio_stream_index: i32,
+    stream_url: String,
+    jellyfin_token: Option<RedactedSecret>,
+    target_pts_us: i64,
+    last_heartbeat: Instant,
+    paused_since: Option<Instant>,
+}
+
+struct RoomInner {
+    room_profile: RoomProfileResponse,
+    ws_endpoints: Vec<SendspinWsEndpointConfig>,
+    local_alsa_outputs: Vec<LocalAlsaOutputConfig>,
+    noise_client_ids: Vec<String>,
+    dsp: TheaterDspEngine,
+    sendspin: SendspinDownstreamBridge,
+    ma_bridge: MusicAssistantHandoffAdapter,
+    active_session: Option<ActiveCinemaSession>,
+    active_pipeline: Option<ActivePipelineHandle>,
+    active_calibration_playback: Option<(u64, CalibrationPlaybackHandle)>,
+    calibration_playback_seq: u64,
+    active_eq_profile: RoomEqProfile,
+    backup_eq_profile: Option<RoomEqProfile>,
+    draft_eq_profile: Option<RoomEqProfile>,
+    active_sweep: Option<ActiveSweepPlan>,
+    tier2_draft: Option<CalibrationDraftState>,
+    master_volume: f64,
+    muted: bool,
+    upmix_mode: String,
+}
+
+pub struct RoomBackend {
+    pub room_id: String,
+    shared: Arc<SharedServerState>,
+    pub live_hub: SendspinLiveHub,
+    ws_manager: Arc<SendspinWsSessionManager>,
+    local_alsa: Arc<LocalAlsaOutputManager>,
+    live_control: Arc<LiveRuntimeControl>,
+    shared_drift: Arc<std::sync::Mutex<VideoDriftController>>,
+    inner: Arc<Mutex<RoomInner>>,
+    pub ws_tx: broadcast::Sender<WsEnvelope>,
+}
+
+impl RoomBackend {
+    pub fn from_record(
+        record: PersistedRoomRecord,
+        shared: Arc<SharedServerState>,
+        keys_snapshot: &PersistedSendspinKeys,
+    ) -> Arc<Self> {
+        let active_eq = shared.storage.load_room_active_eq_profile(&record.room_id);
+        let backup_eq = shared.storage.load_room_backup_eq_profile(&record.room_id);
+        let dsp = TheaterDspEngine::new(
+            &record.room_profile,
+            active_eq.clone(),
+            DEFAULT_MAX_SAFE_VOLUME,
+        );
+        let mut sendspin = SendspinDownstreamBridge::new(shared.sendspin_port);
+        let names = Self::build_provisioned_names(
+            keys_snapshot,
+            &record.ws_endpoints,
+            &record.local_alsa_outputs,
+            &record.noise_client_ids,
+        );
+        sendspin.sync_from_room_profile(&record.room_profile.speakers, &names);
+        let ma_bridge = MusicAssistantHandoffAdapter::new(record.room_profile.room_name.clone());
+        let (ws_tx, _) = broadcast::channel::<WsEnvelope>(256);
+
+        Arc::new(Self {
+            room_id: record.room_id,
+            shared,
+            live_hub: SendspinLiveHub::new(),
+            ws_manager: Arc::new(SendspinWsSessionManager::new()),
+            local_alsa: Arc::new(LocalAlsaOutputManager::new()),
+            live_control: Arc::new(LiveRuntimeControl::new(0.75, false, false)),
+            shared_drift: Arc::new(std::sync::Mutex::new(VideoDriftController::default())),
+            inner: Arc::new(Mutex::new(RoomInner {
+                room_profile: record.room_profile,
+                ws_endpoints: record.ws_endpoints,
+                local_alsa_outputs: record.local_alsa_outputs,
+                noise_client_ids: record.noise_client_ids,
+                dsp,
+                sendspin,
+                ma_bridge,
+                active_session: None,
+                active_pipeline: None,
+                active_calibration_playback: None,
+                calibration_playback_seq: 0,
+                active_eq_profile: active_eq,
+                backup_eq_profile: backup_eq,
+                draft_eq_profile: None,
+                active_sweep: None,
+                tier2_draft: None,
+                master_volume: 0.75,
+                muted: false,
+                upmix_mode: "native".to_string(),
+            })),
+            ws_tx,
+        })
+    }
+
+    fn build_provisioned_names(
+        keys: &PersistedSendspinKeys,
+        ws_endpoints: &[SendspinWsEndpointConfig],
+        local_alsa_outputs: &[LocalAlsaOutputConfig],
+        noise_client_ids: &[String],
+    ) -> HashMap<String, String> {
+        let mut names = HashMap::new();
+        for cid in noise_client_ids {
+            if keys.endpoints.iter().any(|e| &e.client_id == cid) {
+                names.insert(cid.clone(), cid.clone());
+            }
+        }
+        for ep in ws_endpoints {
+            names.insert(ep.client_id.clone(), ep.name.clone());
+        }
+        for loc in local_alsa_outputs {
+            names.insert(loc.client_id.clone(), loc.name.clone());
+        }
+        names
+    }
+
+    fn collect_resource_keys(g: &RoomInner) -> Vec<String> {
+        let mut keys = Vec::new();
+        for ws in &g.ws_endpoints {
+            keys.push(format!("ws:{}", ws.client_id));
+        }
+        for loc in &g.local_alsa_outputs {
+            keys.push(format!("alsa:{}", loc.device_id));
+        }
+        for cid in &g.noise_client_ids {
+            keys.push(format!("noise:{}", cid));
+        }
+        keys
+    }
+
+    fn build_paired_speaker_infos(
+        g: &RoomInner,
+        keys: &PersistedSendspinKeys,
+    ) -> Vec<PairedSpeakerEndpointInfo> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+
+        for ws in &g.ws_endpoints {
+            seen.insert(ws.client_id.clone());
+            let roles: Vec<String> = g
+                .room_profile
+                .speakers
+                .iter()
+                .filter(|s| s.client_id == ws.client_id)
+                .map(|s| s.role.clone())
+                .collect();
+            let online = g
+                .sendspin
+                .endpoint(&ws.client_id)
+                .map(|ep| ep.online)
+                .unwrap_or(false);
+            let hw_delay = g
+                .room_profile
+                .speakers
+                .iter()
+                .find(|s| s.client_id == ws.client_id)
+                .map(|s| s.fixed_hw_delay_us)
+                .unwrap_or(ws.fixed_hw_delay_us);
+            out.push(PairedSpeakerEndpointInfo {
+                client_id: ws.client_id.clone(),
+                name: ws.name.clone(),
+                ws_url: Some(ws.ws_url.clone()),
+                transport_tier: "wifi_sendspin_ws".to_string(),
+                roles: if roles.is_empty() { ws.roles.clone() } else { roles },
+                fixed_hw_delay_us: hw_delay,
+                online,
+            });
+        }
+
+        for loc in &g.local_alsa_outputs {
+            seen.insert(loc.client_id.clone());
+            let roles: Vec<String> = g
+                .room_profile
+                .speakers
+                .iter()
+                .filter(|s| s.client_id == loc.client_id)
+                .map(|s| s.role.clone())
+                .collect();
+            let online = g
+                .sendspin
+                .endpoint(&loc.client_id)
+                .map(|ep| ep.online)
+                .unwrap_or(false);
+            out.push(PairedSpeakerEndpointInfo {
+                client_id: loc.client_id.clone(),
+                name: loc.name.clone(),
+                ws_url: Some(format!("alsa://{}", loc.device_id)),
+                transport_tier: "local_alsa_multich".to_string(),
+                roles: if roles.is_empty() { loc.roles.clone() } else { roles },
+                fixed_hw_delay_us: loc.fixed_hw_delay_us,
+                online,
+            });
+        }
+
+        for cid in &g.noise_client_ids {
+            if !seen.insert(cid.clone()) {
+                continue;
+            }
+            let Some(tcp) = keys.endpoints.iter().find(|e| &e.client_id == cid) else {
+                continue;
+            };
+            let roles: Vec<String> = g
+                .room_profile
+                .speakers
+                .iter()
+                .filter(|s| s.client_id == tcp.client_id)
+                .map(|s| s.role.clone())
+                .collect();
+            let online = g
+                .sendspin
+                .endpoint(&tcp.client_id)
+                .map(|ep| ep.online)
+                .unwrap_or(false);
+            out.push(PairedSpeakerEndpointInfo {
+                client_id: tcp.client_id.clone(),
+                name: tcp.client_id.clone(),
+                ws_url: None,
+                transport_tier: tcp.transport_tier.clone(),
+                roles: if roles.is_empty() { tcp.roles.clone() } else { roles },
+                fixed_hw_delay_us: tcp.fixed_hw_delay_us,
+                online,
+            });
+        }
+
+        out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        out
+    }
+
+    async fn persist_room_record(&self, record: PersistedRoomRecord) {
+        let mut st = self.shared.persisted_state.lock().await;
+        if let Some(slot) = st.rooms.iter_mut().find(|r| r.room_id == self.room_id) {
+            *slot = record;
+        } else {
+            st.rooms.push(record);
+        }
+        if let Err(e) = self.shared.storage.sync_legacy_mirror_and_save(&mut st) {
+            warn!("Failed saving room '{}' state: {}", self.room_id, e);
+        }
+    }
+
+    fn snapshot_record(&self, g: &RoomInner) -> PersistedRoomRecord {
+        PersistedRoomRecord {
+            room_id: self.room_id.clone(),
+            room_profile: g.room_profile.clone(),
+            ws_endpoints: g.ws_endpoints.clone(),
+            local_alsa_outputs: g.local_alsa_outputs.clone(),
+            noise_client_ids: g.noise_client_ids.clone(),
+        }
+    }
+
+    pub async fn summary(&self, is_default: bool) -> RoomSummary {
+        let g = self.inner.lock().await;
+        let mut output_kinds = Vec::new();
+        if !g.ws_endpoints.is_empty() {
+            output_kinds.push("sendspin_ws".to_string());
+        }
+        if !g.local_alsa_outputs.is_empty() {
+            output_kinds.push("local_alsa".to_string());
+        }
+        if !g.noise_client_ids.is_empty() {
+            output_kinds.push("noise_tcp".to_string());
+        }
+        RoomSummary {
+            room_id: self.room_id.clone(),
+            room_name: g.room_profile.room_name.clone(),
+            layout: g.room_profile.layout.clone(),
+            speaker_count: g.room_profile.speakers.len(),
+            state: g
+                .active_session
+                .as_ref()
+                .map(|s| s.state.clone())
+                .unwrap_or_else(|| "idle".to_string()),
+            active_session_id: g.active_session.as_ref().map(|s| s.session_id.clone()),
+            is_default,
+            output_kinds,
+        }
+    }
+
+    pub async fn rename(&self, new_name: String) {
+        let rec = {
+            let mut g = self.inner.lock().await;
+            g.room_profile.room_name = new_name.clone();
+            g.room_profile.room_profile_version += 1;
+            g.ma_bridge = MusicAssistantHandoffAdapter::new(new_name);
+            self.snapshot_record(&g)
+        };
+        self.persist_room_record(rec).await;
+    }
+
+    pub async fn owns_noise_client(&self, client_id: &str) -> bool {
+        let g = self.inner.lock().await;
+        g.noise_client_ids.iter().any(|c| c == client_id)
+    }
+
+    pub async fn local_alsa_assignments(&self) -> Vec<(String, Vec<String>)> {
+        let g = self.inner.lock().await;
+        g.local_alsa_outputs
+            .iter()
+            .map(|l| (l.device_id.clone(), l.roles.clone()))
+            .collect()
+    }
+
+    pub async fn record_external_heartbeat(&self, client_id: &str, skew_us: i64) {
+        let mut g = self.inner.lock().await;
+        g.sendspin
+            .record_heartbeat(client_id, skew_us, Instant::now());
+    }
+
+    async fn connect_all_outputs(
+        &self,
+        ws_endpoints: &[SendspinWsEndpointConfig],
+        local_alsa_outputs: &[LocalAlsaOutputConfig],
+        room_name: &str,
+    ) -> (Vec<String>, Vec<String>) {
+        let inner_ws = self.inner.clone();
+        let rt_ws = tokio::runtime::Handle::current();
+        let connected_ws = if ws_endpoints.is_empty() {
+            Vec::new()
+        } else {
+            self.ws_manager
+                .connect_all(
+                    ws_endpoints,
+                    &self.shared.server_id,
+                    room_name,
+                    &self.shared.ssrf_policy,
+                    &self.live_hub,
+                    Arc::new(move |cid, skew_us, _underruns| {
+                        let inner_ref = inner_ws.clone();
+                        rt_ws.spawn(async move {
+                            let mut g = inner_ref.lock().await;
+                            g.sendspin.record_heartbeat(&cid, skew_us, Instant::now());
+                        });
+                    }),
+                )
+                .await
+        };
+
+        let inner_alsa = self.inner.clone();
+        let rt_alsa = tokio::runtime::Handle::current();
+        let connected_alsa = if local_alsa_outputs.is_empty() {
+            Vec::new()
+        } else {
+            self.local_alsa
+                .connect_all(
+                    local_alsa_outputs,
+                    &self.live_hub,
+                    Arc::new(move |cid, skew_us, _underruns| {
+                        let inner_ref = inner_alsa.clone();
+                        rt_alsa.spawn(async move {
+                            let mut g = inner_ref.lock().await;
+                            g.sendspin.record_heartbeat(&cid, skew_us, Instant::now());
+                        });
+                    }),
+                )
+                .await
+        };
+
+        (connected_ws, connected_alsa)
+    }
+
+    async fn disconnect_all_outputs(&self) {
+        self.ws_manager.disconnect_all().await;
+        self.local_alsa.disconnect_all().await;
+        self.shared.claims.release_room(&self.room_id);
+    }
+
+    async fn ensure_outputs_connected_for_calibration(&self) -> Result<bool, BackendError> {
+        if self.live_hub.connected_peer_count() > 0 {
+            return Ok(false);
+        }
+        let (ws_endpoints, local_outputs, room_name, resource_keys) = {
+            let g = self.inner.lock().await;
+            (
+                g.ws_endpoints.clone(),
+                g.local_alsa_outputs.clone(),
+                g.room_profile.room_name.clone(),
+                Self::collect_resource_keys(&g),
+            )
+        };
+        if ws_endpoints.is_empty() && local_outputs.is_empty() {
+            return Ok(false);
+        }
+        if let Err(msg) = self
+            .shared
+            .claims
+            .claim_for_room(&self.room_id, &resource_keys)
+        {
+            return Err(BackendError::new(
+                StatusCode::CONFLICT,
+                "speaker_busy",
+                msg,
+            ));
+        }
+
+        let (connected_ws, connected_alsa) = self
+            .connect_all_outputs(&ws_endpoints, &local_outputs, &room_name)
+            .await;
+        {
+            let mut g = self.inner.lock().await;
+            for cid in connected_ws.iter().chain(connected_alsa.iter()) {
+                g.sendspin.mark_online(cid, true);
+            }
+        }
+        if connected_ws.is_empty() && connected_alsa.is_empty() {
+            self.disconnect_all_outputs().await;
+            return Err(BackendError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "speaker_offline_critical",
+                "Configured room outputs are offline or unavailable",
+            ));
+        }
+        if !connected_ws.is_empty() {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Ok(true)
+    }
+
+    async fn spawn_calibration_audio(
+        &self,
+        room_profile: RoomProfileResponse,
+        signals: Vec<TimedRoleSignal>,
+        timeline_start_us: i64,
+        timeline_end_us: i64,
+        clear_stream_first: bool,
+        release_on_complete: bool,
+    ) {
+        let mut g = self.inner.lock().await;
+        if let Some((_, prev)) = g.active_calibration_playback.take() {
+            prev.cancel();
+        }
+        g.calibration_playback_seq = g.calibration_playback_seq.saturating_add(1);
+        let my_seq = g.calibration_playback_seq;
+        if clear_stream_first {
+            g.sendspin.stream_clear_all();
+            self.live_hub.broadcast_stream_clear();
+        }
+        let inner_ref = self.inner.clone();
+        let ws_mgr = self.ws_manager.clone();
+        let alsa_mgr = self.local_alsa.clone();
+        let claims = self.shared.claims.clone();
+        let rid = self.room_id.clone();
+
+        let handle = spawn_calibration_timeline(
+            room_profile,
+            signals,
+            timeline_start_us,
+            timeline_end_us,
+            self.live_hub.clone(),
+            DEFAULT_SENDSPIN_BUFFER_US,
+            move |completed_naturally| {
+                tokio::spawn(async move {
+                    let should_disconnect = {
+                        let mut g = inner_ref.lock().await;
+                        if g.calibration_playback_seq == my_seq {
+                            g.active_calibration_playback = None;
+                        }
+                        completed_naturally
+                            && release_on_complete
+                            && g.calibration_playback_seq == my_seq
+                            && g.active_session.is_none()
+                    };
+                    if should_disconnect {
+                        ws_mgr.disconnect_all().await;
+                        alsa_mgr.disconnect_all().await;
+                        claims.release_room(&rid);
+                    }
+                });
+            },
+        );
+        g.active_calibration_playback = Some((my_seq, handle));
+    }
+
+    fn broadcast(&self, msg_type: &str, session_id: Option<String>, payload: serde_json::Value) {
+        let _ = self.ws_tx.send(WsEnvelope {
+            v: PROTOCOL_VERSION,
+            msg_type: msg_type.to_string(),
+            id: None,
+            session_id,
+            ts_us: clock_boottime_us(),
+            payload,
+        });
+    }
+
+    pub async fn shutdown_gracefully(&self) {
+        let released_sid = {
+            let mut g = self.inner.lock().await;
+            if let Some((_, cal)) = g.active_calibration_playback.take() {
+                cal.cancel();
+            }
+            if let Some(p) = g.active_pipeline.take() {
+                p.stop();
+            }
+            let sid = g.active_session.take().map(|mut s| {
+                s.jellyfin_token = None;
+                s.session_id
+            });
+            g.sendspin.stream_clear_all();
+            self.live_hub.broadcast_stream_clear();
+            g.ma_bridge.on_cinema_session_stop();
+            sid
+        };
+        self.disconnect_all_outputs().await;
+        if let Some(sid) = released_sid {
+            self.broadcast(
+                "session.released",
+                Some(sid),
+                serde_json::to_value(SessionReleasedPayload {
+                    reason: "server_shutdown".to_string(),
+                })
+                .unwrap_or_else(|_| json!({})),
+            );
+        }
+    }
+
+    pub async fn run_watchdog_tick(&self) {
+        let now = Instant::now();
+        let mut released: Option<(String, &'static str)> = None;
+        let endpoint_events: Vec<EndpointEvent>;
+        let mut telemetry_to_send: Option<(String, avr_protocol::TelemetrySessionPayload)> = None;
+
+        {
+            let mut g = self.inner.lock().await;
+            endpoint_events = g.sendspin.check_disconnects(now);
+            for ev in &endpoint_events {
+                match ev {
+                    EndpointEvent::Degraded { role, .. } => g.dsp.mark_speaker_degraded(role, true),
+                    EndpointEvent::Restored { role, .. } => g.dsp.mark_speaker_degraded(role, false),
+                }
+            }
+
+            if let Some(ref s) = g.active_session {
+                if now.saturating_duration_since(s.last_heartbeat)
+                    > Duration::from_millis(DEFAULT_HEARTBEAT_TTL_MS)
+                {
+                    released = Some((s.session_id.clone(), "heartbeat_timeout"));
+                } else if s.paused_since.is_some_and(|p| {
+                    now.saturating_duration_since(p)
+                        > Duration::from_millis(DEFAULT_PAUSE_IDLE_RELEASE_MS)
+                }) {
+                    released = Some((s.session_id.clone(), "pause_idle_timeout"));
+                }
+            }
+
+            if let Some((ref sid, reason)) = released {
+                warn!(
+                    "Watchdog releasing room={} session_id={} reason={}",
+                    self.room_id, sid, reason
+                );
+                if let Some(p) = g.active_pipeline.take() {
+                    p.stop();
+                }
+                if let Some(mut s) = g.active_session.take() {
+                    s.jellyfin_token = None;
+                }
+                g.sendspin.stream_clear_all();
+                self.live_hub.broadcast_stream_clear();
+                g.ma_bridge.on_cinema_session_stop();
+            } else if let Some(ref s) = g.active_session {
+                let is_truehd = s.source_codec.eq_ignore_ascii_case("truehd");
+                let (drift_us, ppm) = self
+                    .shared_drift
+                    .lock()
+                    .map(|d| (d.last_drift_us(), d.current_ppm()))
+                    .unwrap_or((0, 0.0));
+                telemetry_to_send = Some((
+                    s.session_id.clone(),
+                    avr_protocol::TelemetrySessionPayload {
+                        state: s.state.clone(),
+                        codec_active: s.source_codec.clone(),
+                        renderer_mode: if is_truehd { "truehd_vbap" } else { "bed" }.to_string(),
+                        active_decode_chain: format!(
+                            "{} -> {}({}) -> rust-dsp -> sendspin",
+                            s.source_codec,
+                            if is_truehd { "truehd+vbap" } else { "ffmpeg-bed" },
+                            g.room_profile.layout
+                        ),
+                        fallback_active: false,
+                        fallback_reason: None,
+                        drift_us,
+                        resampler_ppm: ppm,
+                        dsp_group_delay_us: g.dsp.dsp_group_delay_us(),
+                        master_volume: g.master_volume,
+                        muted: g.muted,
+                        eq_bypass: g.dsp.eq_bypass(),
+                        upmix_mode: g.upmix_mode.clone(),
+                        ma_zone_state: g.ma_bridge.state.as_str().to_string(),
+                        speakers: g.sendspin.speaker_telemetry(),
+                    },
+                ));
+            }
+        }
+
+        if released.is_some() {
+            self.disconnect_all_outputs().await;
+        }
+
+        for ev in endpoint_events {
+            match ev {
+                EndpointEvent::Degraded {
+                    role,
+                    client_id,
+                    reason,
+                } => {
+                    let targets: Vec<String> = spatialfin_neighbor_names(&role);
+                    self.broadcast(
+                        "speaker.degraded",
+                        None,
+                        serde_json::to_value(avr_protocol::SpeakerDegradedPayload {
+                            role,
+                            client_id,
+                            rerouted_to_roles: targets,
+                            reason,
+                        })
+                        .unwrap_or_else(|_| json!({})),
+                    );
+                }
+                EndpointEvent::Restored { role, client_id } => {
+                    self.broadcast(
+                        "speaker.restored",
+                        None,
+                        serde_json::to_value(avr_protocol::SpeakerRestoredPayload {
+                            role,
+                            client_id,
+                        })
+                        .unwrap_or_else(|_| json!({})),
+                    );
+                }
+            }
+        }
+
+        if let Some((sid, reason)) = released {
+            self.broadcast(
+                "session.released",
+                Some(sid),
+                serde_json::to_value(SessionReleasedPayload {
+                    reason: reason.to_string(),
+                })
+                .unwrap_or_else(|_| json!({})),
+            );
+        } else if let Some((sid, payload)) = telemetry_to_send {
+            self.broadcast(
+                "telemetry.session",
+                Some(sid),
+                serde_json::to_value(payload).unwrap_or_else(|_| json!({})),
+            );
+        }
+    }
+}
+
+fn spatialfin_neighbor_names(role: &str) -> Vec<String> {
+    crate::dsp::static_neighbor_targets(role)
+        .iter()
+        .filter_map(|&idx| crate::spatial::LOGICAL_ROLE_NAMES.get(idx).map(|s| (*s).to_string()))
+        .collect()
+}
+
+fn update_room_profile_for_endpoint(
+    room_profile: &mut RoomProfileResponse,
+    client_id: &str,
+    roles: &[String],
+    transport_tier: &str,
+    fixed_hw_delay_us: i64,
+    coord_override: Option<[f64; 3]>,
+) {
+    let prior_entries: Vec<RoomSpeakerConfig> = room_profile
+        .speakers
+        .iter()
+        .filter(|sp| sp.client_id == client_id)
+        .cloned()
+        .collect();
+    room_profile.speakers.retain(|sp| sp.client_id != client_id);
+
+    for (idx, role) in roles.iter().enumerate() {
+        let norm_role = role.trim().to_ascii_uppercase();
+        let prior = prior_entries
+            .iter()
+            .find(|p| p.role.eq_ignore_ascii_case(&norm_role))
+            .or_else(|| prior_entries.get(idx));
+        let coord = coord_override.unwrap_or_else(|| {
+            prior
+                .and_then(|p| {
+                    if p.coord_m.len() == 3 {
+                        Some([p.coord_m[0], p.coord_m[1], p.coord_m[2]])
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| default_coord_for_role(&norm_role))
+        });
+        let mut sp = default_speaker(&norm_role, client_id, idx as u32, transport_tier, coord);
+        sp.fixed_hw_delay_us = fixed_hw_delay_us;
+        if let Some(p) = prior {
+            sp.room_geom_delay_us = p.room_geom_delay_us;
+            sp.trim_db = p.trim_db;
+            sp.polarity_invert = p.polarity_invert;
+            sp.crossover_hz = p.crossover_hz;
+            sp.crossover_slope_db_oct = p.crossover_slope_db_oct;
+        }
+        room_profile.speakers.push(sp);
+    }
+
+    room_profile.layout = infer_layout_from_speakers(&room_profile.speakers);
+    let has_front_stereo = room_profile
+        .speakers
+        .iter()
+        .any(|s| s.role.eq_ignore_ascii_case("FL") || s.role.eq_ignore_ascii_case("STEREO_L"))
+        && room_profile
+            .speakers
+            .iter()
+            .any(|s| s.role.eq_ignore_ascii_case("FR") || s.role.eq_ignore_ascii_case("STEREO_R"));
+    if !has_front_stereo {
+        room_profile.lcr_screen_plane = None;
+    }
+    room_profile.room_profile_version += 1;
+}
+
+impl ControlPlaneBackend for RoomBackend {
+    fn info(&self) -> BoxFuture<'_, HelloOkPayload> {
+        Box::pin(async move {
+            let g = self.inner.lock().await;
+            let mut caps = BTreeMap::new();
+            caps.insert("truehd_atmos_vbap".to_string(), json!(true));
+            caps.insert("dts_height_upmix".to_string(), json!(true));
+            caps.insert("tier1_camilladsp_import".to_string(), json!(true));
+            caps.insert("tier2_umik1_solver".to_string(), json!(true));
+            caps.insert("multi_room".to_string(), json!(true));
+            caps.insert(
+                "local_alsa_output".to_string(),
+                json!(cfg!(feature = "alsa-native")),
+            );
+            HelloOkPayload {
+                protocol_version: PROTOCOL_VERSION,
+                server_id: self.shared.server_id.clone(),
+                server_name: g.room_profile.room_name.clone(),
+                software_version: env!("CARGO_PKG_VERSION").to_string(),
+                layout: g.room_profile.layout.clone(),
+                bus_sample_rate_hz: BUS_SAMPLE_RATE_HZ,
+                sendspin_buffer_us: DEFAULT_SENDSPIN_BUFFER_US,
+                max_safe_volume: DEFAULT_MAX_SAFE_VOLUME,
+                heartbeat_ttl_ms: DEFAULT_HEARTBEAT_TTL_MS,
+                pause_idle_release_ms: DEFAULT_PAUSE_IDLE_RELEASE_MS,
+                video_timing_cadence_hz: DEFAULT_VIDEO_TIMING_CADENCE_HZ,
+                supported_audio_codecs: default_advertised_codecs(),
+                capabilities: caps,
+            }
+        })
+    }
+
+    fn status(&self) -> BoxFuture<'_, AvrStatusResponse> {
+        Box::pin(async move {
+            let g = self.inner.lock().await;
+            let (session_id, state, codec_active, renderer_mode, decode_chain) =
+                if let Some(ref s) = g.active_session {
+                    let is_truehd = s.source_codec.eq_ignore_ascii_case("truehd");
+                    (
+                        Some(s.session_id.clone()),
+                        s.state.clone(),
+                        Some(s.source_codec.clone()),
+                        Some(if is_truehd { "truehd_vbap" } else { "bed" }.to_string()),
+                        Some(format!(
+                            "{} -> {}({}) -> rust-dsp -> sendspin",
+                            s.source_codec,
+                            if is_truehd { "truehd+vbap" } else { "ffmpeg-bed" },
+                            g.room_profile.layout
+                        )),
+                    )
+                } else {
+                    (None, "idle".to_string(), None, None, None)
+                };
+            let (drift_us, ppm) = self
+                .shared_drift
+                .lock()
+                .map(|d| (d.last_drift_us(), d.current_ppm()))
+                .unwrap_or((0, 0.0));
+            AvrStatusResponse {
+                session_id,
+                state,
+                codec_active,
+                renderer_mode,
+                active_decode_chain: decode_chain,
+                drift_us,
+                resampler_ppm: ppm,
+                dsp_group_delay_us: g.dsp.dsp_group_delay_us(),
+                master_volume: g.master_volume,
+                muted: g.muted,
+                eq_bypass: g.dsp.eq_bypass(),
+                upmix_mode: g.upmix_mode.clone(),
+                ma_zone_state: g.ma_bridge.state.as_str().to_string(),
+                speakers: g.sendspin.speaker_telemetry(),
+                connected_endpoints: g.sendspin.connected_endpoints(),
+            }
+        })
+    }
+
+    fn get_room_profile(&self) -> BoxFuture<'_, (RoomProfileResponse, String)> {
+        Box::pin(async move {
+            let g = self.inner.lock().await;
+            let etag = format!("\"v{}\"", g.room_profile.room_profile_version);
+            (g.room_profile.clone(), etag)
+        })
+    }
+
+    fn put_room_profile(
+        &self,
+        if_match: Option<String>,
+        mut profile: RoomProfileResponse,
+    ) -> BoxFuture<'_, Result<(RoomProfileResponse, String), BackendError>> {
+        Box::pin(async move {
+            if profile.speakers.len() > MAX_SPEAKER_SLOTS {
+                return Err(BackendError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    format!("Maximum {} speaker slots supported", MAX_SPEAKER_SLOTS),
+                ));
+            }
+            let keys_snapshot = self.shared.keys.read().await.clone();
+            let (updated, etag, record) = {
+                let mut g = self.inner.lock().await;
+                let expected_etag = format!("\"v{}\"", g.room_profile.room_profile_version);
+                if let Some(ref im) = if_match {
+                    if im.trim() != expected_etag && im.trim() != "*" {
+                        return Err(BackendError::new(
+                            StatusCode::CONFLICT,
+                            "version_conflict",
+                            format!("If-Match {} did not match current {}", im, expected_etag),
+                        ));
+                    }
+                }
+                profile.room_profile_version = g.room_profile.room_profile_version + 1;
+                g.room_profile = profile.clone();
+                for ws in &mut g.ws_endpoints {
+                    let matching: Vec<_> = profile
+                        .speakers
+                        .iter()
+                        .filter(|s| s.client_id == ws.client_id)
+                        .collect();
+                    if !matching.is_empty() {
+                        ws.roles = matching.iter().map(|s| s.role.clone()).collect();
+                        ws.fixed_hw_delay_us = matching[0].fixed_hw_delay_us;
+                    }
+                }
+                for loc in &mut g.local_alsa_outputs {
+                    let matching: Vec<_> = profile
+                        .speakers
+                        .iter()
+                        .filter(|s| s.client_id == loc.client_id)
+                        .collect();
+                    if !matching.is_empty() {
+                        loc.roles = matching.iter().map(|s| s.role.clone()).collect();
+                        loc.fixed_hw_delay_us = matching[0].fixed_hw_delay_us;
+                    }
+                }
+                let names = Self::build_provisioned_names(
+                    &keys_snapshot,
+                    &g.ws_endpoints,
+                    &g.local_alsa_outputs,
+                    &g.noise_client_ids,
+                );
+                g.sendspin
+                    .sync_from_room_profile(&profile.speakers, &names);
+                let eq_clone = g.active_eq_profile.clone();
+                g.dsp.swap_eq_profile(&profile, eq_clone);
+                let new_etag = format!("\"v{}\"", profile.room_profile_version);
+                let rec = self.snapshot_record(&g);
+                (profile, new_etag, rec)
+            };
+            self.persist_room_record(record).await;
+            self.broadcast(
+                "room.profile_updated",
+                None,
+                serde_json::to_value(RoomProfileUpdatedPayload {
+                    room_profile_version: updated.room_profile_version,
+                    layout: updated.layout.clone(),
+                })
+                .unwrap_or_else(|_| json!({})),
+            );
+            Ok((updated, etag))
+        })
+    }
+
+    fn on_clients_changed(&self, clients: Vec<PairedClientRecord>) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let mut st = self.shared.persisted_state.lock().await;
+            st.clients = clients;
+            let _ = self.shared.storage.sync_legacy_mirror_and_save(&mut st);
+        })
+    }
+
+    fn is_cinema_session_active(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async move { self.inner.lock().await.active_session.is_some() })
+    }
+
+    fn session_start(
+        &self,
+        client_id: String,
+        session_id: String,
+        req: SessionStartRequest,
+    ) -> BoxFuture<'_, Result<SessionStartOkPayload, BackendError>> {
+        Box::pin(async move {
+            let (ws_endpoints, local_outputs, room_name, resource_keys) = {
+                let mut g = self.inner.lock().await;
+                if g.active_sweep.is_some() {
+                    return Err(BackendError::new(
+                        StatusCode::CONFLICT,
+                        "calibration_in_progress",
+                        "Calibration sweep is currently in progress",
+                    ));
+                }
+                if let Some(ref existing) = g.active_session {
+                    if existing.session_id != session_id && !req.force_takeover {
+                        return Err(BackendError::new(
+                            StatusCode::CONFLICT,
+                            "session_busy",
+                            format!("Room is active with session {}", existing.session_id),
+                        ));
+                    }
+                }
+                if let Some((_, cal)) = g.active_calibration_playback.take() {
+                    cal.cancel();
+                }
+                (
+                    g.ws_endpoints.clone(),
+                    g.local_alsa_outputs.clone(),
+                    g.room_profile.room_name.clone(),
+                    Self::collect_resource_keys(&g),
+                )
+            };
+
+            if let Err(msg) = self
+                .shared
+                .claims
+                .claim_for_room(&self.room_id, &resource_keys)
+            {
+                return Err(BackendError::new(
+                    StatusCode::CONFLICT,
+                    "speaker_busy",
+                    msg,
+                ));
+            }
+
+            // Best-effort Music Assistant handoff: pause any active MA players matching this
+            // room's speakers before connecting WS outputs so Sendspin slots are yielded cleanly.
+            let paused_ma_ids = if let Some(ref ma_cfg) = self.shared.music_assistant {
+                let mut hints: Vec<String> = vec![room_name.clone()];
+                for ws in &ws_endpoints {
+                    hints.push(ws.client_id.clone());
+                    hints.push(ws.name.clone());
+                }
+                for loc in &local_outputs {
+                    hints.push(loc.client_id.clone());
+                    hints.push(loc.name.clone());
+                }
+                match pause_matching_ma_players(ma_cfg, &self.shared.ssrf_policy, &hints).await {
+                    Ok(ids) => ids,
+                    Err(e) => {
+                        warn!("Music Assistant pause handoff failed (non-fatal): {}", e);
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+
+            let (connected_ws, connected_alsa) = self
+                .connect_all_outputs(&ws_endpoints, &local_outputs, &room_name)
+                .await;
+
+            let (barrier_seq, ma_state, codec_str) = {
+                let mut g = self.inner.lock().await;
+                for cid in connected_ws.iter().chain(connected_alsa.iter()) {
+                    g.sendspin.mark_online(cid, true);
+                }
+                if !g.sendspin.critical_front_roles_online() {
+                    drop(g);
+                    self.disconnect_all_outputs().await;
+                    return Err(BackendError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "speaker_offline_critical",
+                        "Critical front-stage speakers (FL/FC/FR/MONO) are offline",
+                    ));
+                }
+                if let Some(prev) = g.active_pipeline.take() {
+                    prev.stop();
+                }
+                let next_barrier = g
+                    .active_session
+                    .as_ref()
+                    .map(|s| s.barrier_seq + 1)
+                    .unwrap_or(1);
+                let codec_str = req
+                    .source_codec
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "eac3".to_string());
+                g.active_session = Some(ActiveCinemaSession {
+                    session_id: session_id.clone(),
+                    _owner_client_id: client_id,
+                    barrier_seq: next_barrier,
+                    state: "priming".to_string(),
+                    source_codec: codec_str.clone(),
+                    audio_stream_index: req.audio_stream_index,
+                    stream_url: req.stream_url.clone(),
+                    jellyfin_token: req.jellyfin_token,
+                    target_pts_us: req.target_pts_us,
+                    last_heartbeat: Instant::now(),
+                    paused_since: None,
+                });
+                g.ma_bridge.on_cinema_session_start();
+                g.ma_bridge.record_remote_ma_paused(paused_ma_ids);
+                (next_barrier, g.ma_bridge.state.as_str().to_string(), codec_str)
+            };
+
+            info!(
+                "session.start room={} session_id={} barrier_seq={} codec={} ws_connected={}/{} alsa_connected={}/{}",
+                self.room_id,
+                session_id,
+                barrier_seq,
+                codec_str,
+                connected_ws.len(),
+                ws_endpoints.len(),
+                connected_alsa.len(),
+                local_outputs.len()
+            );
+
+            self.broadcast(
+                "ma.state_changed",
+                Some(session_id),
+                serde_json::to_value(avr_protocol::MaStateChangedPayload {
+                    ma_zone_state: ma_state,
+                })
+                .unwrap_or_else(|_| json!({})),
+            );
+
+            Ok(SessionStartOkPayload {
+                accepted: true,
+                barrier_seq,
+            })
+        })
+    }
+
+    fn session_heartbeat(
+        &self,
+        session_id: String,
+        payload: SessionHeartbeatPayload,
+    ) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let mut g = self.inner.lock().await;
+            if let Some(ref mut s) = g.active_session {
+                if s.session_id == session_id {
+                    s.last_heartbeat = Instant::now();
+                    if payload.state == "paused" {
+                        s.paused_since.get_or_insert_with(Instant::now);
+                    } else {
+                        s.paused_since = None;
+                    }
+                }
+            }
+        })
+    }
+
+    fn session_stop(
+        &self,
+        session_id: String,
+        req: SessionStopRequest,
+    ) -> BoxFuture<'_, Result<SessionStopOkPayload, BackendError>> {
+        Box::pin(async move {
+            let (stopped, paused_ma) = {
+                let mut g = self.inner.lock().await;
+                if let Some(ref s) = g.active_session {
+                    if !session_id.is_empty() && s.session_id != session_id {
+                        return Ok(SessionStopOkPayload { stopped: false });
+                    }
+                }
+                if let Some(p) = g.active_pipeline.take() {
+                    p.stop();
+                }
+                if let Some(mut s) = g.active_session.take() {
+                    info!(
+                        "session.stop room={} session_id={} reason={}",
+                        self.room_id, s.session_id, req.reason
+                    );
+                    s.jellyfin_token = None;
+                }
+                g.sendspin.stream_clear_all();
+                self.live_hub.broadcast_stream_clear();
+                let paused_ma = g.ma_bridge.on_cinema_session_stop();
+                (true, paused_ma)
+            };
+            if stopped {
+                self.disconnect_all_outputs().await;
+                if let Some(ref ma_cfg) = self.shared.music_assistant {
+                    if !paused_ma.is_empty() {
+                        let _ = resume_ma_players(ma_cfg, &self.shared.ssrf_policy, &paused_ma).await;
+                    }
+                }
+            }
+            Ok(SessionStopOkPayload { stopped })
+        })
+    }
+
+    fn playback_load(
+        &self,
+        session_id: String,
+        req: PlaybackLoadRequest,
+    ) -> BoxFuture<'_, Result<PlaybackLoadOkPayload, BackendError>> {
+        Box::pin(async move {
+            let mut g = self.inner.lock().await;
+            let Some(ref mut s) = g.active_session else {
+                return Err(BackendError::new(
+                    StatusCode::CONFLICT,
+                    "session_not_found",
+                    "No active theater session",
+                ));
+            };
+            if s.session_id != session_id {
+                return Err(BackendError::new(
+                    StatusCode::CONFLICT,
+                    "session_not_found",
+                    "Session ID mismatch",
+                ));
+            }
+            if req.barrier_seq < s.barrier_seq {
+                return Err(BackendError::new(
+                    StatusCode::CONFLICT,
+                    "barrier_stale",
+                    "Stale barrier_seq rejected",
+                ));
+            }
+            s.barrier_seq = req.barrier_seq;
+            s.target_pts_us = req.target_pts_us;
+            s.state = "priming".to_string();
+            s.last_heartbeat = Instant::now();
+            s.paused_since = None;
+            if let Some(url) = req.stream_url {
+                s.stream_url = url;
+            }
+            if let Some(codec) = req.source_codec {
+                s.source_codec = codec;
+            }
+            s.audio_stream_index = req.audio_stream_index;
+            if let Some(tok) = req.jellyfin_token {
+                s.jellyfin_token = Some(tok);
+            }
+            if let Some(p) = g.active_pipeline.take() {
+                p.stop();
+            }
+            g.sendspin.stream_clear_all();
+            self.live_hub.broadcast_stream_clear();
+            Ok(PlaybackLoadOkPayload {
+                barrier_seq: req.barrier_seq,
+            })
+        })
+    }
+
+    fn playback_ready(
+        &self,
+        session_id: String,
+        req: PlaybackReadyRequest,
+    ) -> BoxFuture<'_, Result<PlaybackReadyOkPayload, BackendError>> {
+        Box::pin(async move {
+            let mut g = self.inner.lock().await;
+            let dsp_delay_us = g.dsp.dsp_group_delay_us();
+            let layout = g.room_profile.layout.clone();
+            let Some(ref mut s) = g.active_session else {
+                return Err(BackendError::new(
+                    StatusCode::CONFLICT,
+                    "session_not_found",
+                    "No active theater session",
+                ));
+            };
+            if s.session_id != session_id {
+                return Err(BackendError::new(
+                    StatusCode::CONFLICT,
+                    "session_not_found",
+                    "Session ID mismatch",
+                ));
+            }
+            if req.barrier_seq < s.barrier_seq {
+                return Err(BackendError::new(
+                    StatusCode::CONFLICT,
+                    "barrier_stale",
+                    "Stale barrier_seq rejected",
+                ));
+            }
+            s.barrier_seq = req.barrier_seq;
+            s.state = "playing".to_string();
+            s.last_heartbeat = Instant::now();
+            s.paused_since = None;
+            let codec = s.source_codec.clone();
+            let is_truehd = codec.eq_ignore_ascii_case("truehd");
+
+            if let Some(prev) = g.active_pipeline.take() {
+                prev.cancel();
+            }
+            let now_us = clock_boottime_us();
+            let (max_hw_delay_us, max_air_flight_us) = compute_room_timing_delays(&g.room_profile);
+            let (t_dac_0, t_play_avr_us, breakdown) = compute_causal_launch(
+                now_us,
+                40_000,
+                dsp_delay_us,
+                max_air_flight_us,
+                DEFAULT_SENDSPIN_BUFFER_US,
+                max_hw_delay_us,
+                40_000,
+            );
+            if let Ok(mut d) = self.shared_drift.lock() {
+                d.reset();
+                d.record_emitted(t_play_avr_us, req.actual_pts_us);
+            }
+            self.live_control.set_target_ppm(0.0);
+
+            let launch_params = {
+                let Some(ref s) = g.active_session else {
+                    return Err(BackendError::new(
+                        StatusCode::CONFLICT,
+                        "session_not_found",
+                        "No active theater session",
+                    ));
+                };
+                PipelineLaunchParams {
+                    stream_url: s.stream_url.clone(),
+                    jellyfin_token: s.jellyfin_token.clone(),
+                    audio_stream_index: s.audio_stream_index,
+                    source_codec: codec.clone(),
+                    start_pts_us: req.actual_pts_us,
+                    t_dac_0_avr_us: t_dac_0,
+                    t_play_avr_us,
+                    sendspin_buffer_us: DEFAULT_SENDSPIN_BUFFER_US,
+                    room_profile: g.room_profile.clone(),
+                    eq_profile: g.active_eq_profile.clone(),
+                    max_safe_volume: DEFAULT_MAX_SAFE_VOLUME,
+                    master_volume: g.master_volume,
+                    muted: g.muted,
+                    eq_bypass: g.dsp.eq_bypass(),
+                    ssrf_policy: self.shared.ssrf_policy.clone(),
+                    live_hub: self.live_hub.clone(),
+                    live_control: Some(self.live_control.clone()),
+                    shared_drift: Some(self.shared_drift.clone()),
+                }
+            };
+            g.active_pipeline = Some(spawn_session_pipeline(launch_params));
+            info!(
+                "playback.ready room={} session_id={} barrier_seq={} actual_pts_us={} t_play_avr_us={} codec={} layout={}",
+                self.room_id, session_id, req.barrier_seq, req.actual_pts_us, t_play_avr_us, codec, layout
+            );
+
+            Ok(PlaybackReadyOkPayload {
+                barrier_seq: req.barrier_seq,
+                actual_pts_us: req.actual_pts_us,
+                t_play_avr_us,
+                lead_breakdown_us: breakdown,
+                codec_active: codec.clone(),
+                renderer_mode: if is_truehd { "truehd_vbap" } else { "bed" }.to_string(),
+                active_decode_chain: format!(
+                    "{} -> {}({}) -> rust-dsp -> sendspin",
+                    codec,
+                    if is_truehd { "truehd+vbap" } else { "ffmpeg-bed" },
+                    layout
+                ),
+            })
+        })
+    }
+
+    fn playback_pause(
+        &self,
+        session_id: String,
+        req: PlaybackPauseRequest,
+    ) -> BoxFuture<'_, Result<PlaybackPauseOkPayload, BackendError>> {
+        Box::pin(async move {
+            info!(
+                "playback.pause room={} session_id={} barrier_seq={} flush={}",
+                self.room_id, session_id, req.barrier_seq, req.flush
+            );
+            let mut g = self.inner.lock().await;
+            if let Some(ref mut s) = g.active_session {
+                if s.session_id == session_id {
+                    s.state = "paused".to_string();
+                    s.last_heartbeat = Instant::now();
+                    s.paused_since = Some(Instant::now());
+                }
+            }
+            if let Some(p) = g.active_pipeline.take() {
+                p.cancel();
+            }
+            if req.flush {
+                g.sendspin.stream_clear_all();
+                self.live_hub.broadcast_stream_clear();
+            }
+            Ok(PlaybackPauseOkPayload {
+                barrier_seq: req.barrier_seq,
+                flushed: req.flush,
+            })
+        })
+    }
+
+    fn playback_stall(
+        &self,
+        session_id: String,
+        _req: PlaybackStallRequest,
+    ) -> BoxFuture<'_, Result<(), BackendError>> {
+        Box::pin(async move {
+            let mut g = self.inner.lock().await;
+            if let Some(ref mut s) = g.active_session {
+                if s.session_id == session_id {
+                    s.state = "stalled".to_string();
+                    s.last_heartbeat = Instant::now();
+                }
+            }
+            if let Some(p) = g.active_pipeline.take() {
+                p.cancel();
+            }
+            g.sendspin.stream_clear_all();
+            self.live_hub.broadcast_stream_clear();
+            Ok(())
+        })
+    }
+
+    fn playback_video_timing(
+        &self,
+        session_id: String,
+        payload: PlaybackVideoTimingPayload,
+    ) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let now_us = clock_boottime_us();
+            let valid_session = {
+                let mut g = self.inner.lock().await;
+                let Some(ref mut s) = g.active_session else { return };
+                if s.session_id != session_id || payload.barrier_seq != s.barrier_seq {
+                    false
+                } else {
+                    s.last_heartbeat = Instant::now();
+                    true
+                }
+            };
+            if !valid_session {
+                return;
+            }
+            let resync = {
+                let Ok(mut d) = self.shared_drift.lock() else { return };
+                let (drift_us, ppm, emit) = d.on_video_timing(
+                    payload.media_pts_us,
+                    payload.visible_avr_us,
+                    payload.clock_uncertainty_us,
+                    now_us,
+                    0.5,
+                );
+                self.live_control.set_target_ppm(ppm);
+                if emit {
+                    Some((payload.barrier_seq, drift_us))
+                } else {
+                    None
+                }
+            };
+            if let Some((barrier_seq, drift_us)) = resync {
+                self.broadcast(
+                    "playback.resync_required",
+                    Some(session_id),
+                    serde_json::to_value(PlaybackResyncRequiredPayload {
+                        barrier_seq,
+                        drift_us,
+                    })
+                    .unwrap_or_else(|_| json!({})),
+                );
+            }
+        })
+    }
+
+    fn set_volume(
+        &self,
+        req: RoomSetVolumeRequest,
+    ) -> BoxFuture<'_, Result<RoomSetVolumeOkPayload, BackendError>> {
+        Box::pin(async move {
+            let (vol, muted, eq_bypass, upmix) = {
+                let mut g = self.inner.lock().await;
+                let (v, m) = g.dsp.set_volume(req.volume, req.muted);
+                g.master_volume = v;
+                g.muted = m;
+                self.live_control.set_volume(v, m);
+                (v, m, g.dsp.eq_bypass(), g.upmix_mode.clone())
+            };
+            self.broadcast(
+                "room.state_changed",
+                None,
+                serde_json::to_value(RoomStateChangedPayload {
+                    master_volume: vol,
+                    muted,
+                    eq_bypass,
+                    upmix_mode: upmix,
+                })
+                .unwrap_or_else(|_| json!({})),
+            );
+            Ok(RoomSetVolumeOkPayload {
+                master_volume: vol,
+                muted,
+            })
+        })
+    }
+
+    fn set_eq_bypass(
+        &self,
+        req: RoomSetEqBypassRequest,
+    ) -> BoxFuture<'_, Result<RoomSetEqBypassOkPayload, BackendError>> {
+        Box::pin(async move {
+            let (delay_us, vol, muted, upmix) = {
+                let mut g = self.inner.lock().await;
+                let d = g.dsp.set_eq_bypass(req.bypass);
+                self.live_control.set_eq_bypass(req.bypass);
+                (d, g.master_volume, g.muted, g.upmix_mode.clone())
+            };
+            self.broadcast(
+                "room.state_changed",
+                None,
+                serde_json::to_value(RoomStateChangedPayload {
+                    master_volume: vol,
+                    muted,
+                    eq_bypass: req.bypass,
+                    upmix_mode: upmix,
+                })
+                .unwrap_or_else(|_| json!({})),
+            );
+            Ok(RoomSetEqBypassOkPayload {
+                eq_bypass: req.bypass,
+                dsp_group_delay_us: delay_us,
+            })
+        })
+    }
+
+    fn set_upmix_mode(
+        &self,
+        req: RoomSetUpmixModeRequest,
+    ) -> BoxFuture<'_, Result<RoomSetUpmixModeOkPayload, BackendError>> {
+        Box::pin(async move {
+            if req.mode != "native"
+                && req.mode != "dts_height_upmix"
+                && req.mode != "all_channel_stereo"
+                && req.mode != "neural_height"
+            {
+                return Err(BackendError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    format!("Unsupported upmix_mode '{}'", req.mode),
+                ));
+            }
+            let (vol, muted, eq_bypass) = {
+                let mut g = self.inner.lock().await;
+                g.upmix_mode = req.mode.clone();
+                let parsed = UpmixMode::from_str_name(&req.mode);
+                g.dsp.set_upmix_mode(parsed);
+                self.live_control.set_upmix_mode(parsed);
+                (g.master_volume, g.muted, g.dsp.eq_bypass())
+            };
+            self.broadcast(
+                "room.state_changed",
+                None,
+                serde_json::to_value(RoomStateChangedPayload {
+                    master_volume: vol,
+                    muted,
+                    eq_bypass,
+                    upmix_mode: req.mode.clone(),
+                })
+                .unwrap_or_else(|_| json!({})),
+            );
+            Ok(RoomSetUpmixModeOkPayload {
+                upmix_mode: req.mode,
+            })
+        })
+    }
+
+    fn play_chime(&self, req: CalibrationChimeRequest) -> BoxFuture<'_, Result<(), BackendError>> {
+        Box::pin(async move {
+            let (room_profile, target_role) = {
+                let g = self.inner.lock().await;
+                if g.active_sweep.is_some() {
+                    return Err(BackendError::new(
+                        StatusCode::CONFLICT,
+                        "calibration_in_progress",
+                        "Calibration sweep is currently in progress",
+                    ));
+                }
+                let Some(role) = resolve_target_role(&g.room_profile, &req.role, false) else {
+                    return Err(BackendError::new(
+                        StatusCode::NOT_FOUND,
+                        "speaker_not_found",
+                        format!("No speaker configured for role '{}'", req.role),
+                    ));
+                };
+                (g.room_profile.clone(), role)
+            };
+
+            self.ensure_outputs_connected_for_calibration().await?;
+
+            let samples = if req.signal.starts_with("pink_noise") {
+                generate_pink_noise_signal(BUS_SAMPLE_RATE_HZ, req.duration_ms, req.gain_dbfs)
+            } else {
+                generate_chime_signal(BUS_SAMPLE_RATE_HZ, req.duration_ms, req.gain_dbfs)
+            };
+            let start_us = clock_boottime_us() + CALIBRATION_LEAD_US;
+            let end_us = start_us + (req.duration_ms as i64) * 1_000;
+            self.spawn_calibration_audio(
+                room_profile,
+                vec![TimedRoleSignal {
+                    role: target_role,
+                    start_avr_us: start_us,
+                    samples,
+                }],
+                start_us,
+                end_us,
+                true,
+                true,
+            )
+            .await;
+            Ok(())
+        })
+    }
+
+    fn play_center_snap(
+        &self,
+        req: CalibrationCenterSnapPayload,
+    ) -> BoxFuture<'_, Result<CalibrationCenterSnapOkPayload, BackendError>> {
+        Box::pin(async move {
+            let (room_profile, target_role, has_active_session) = {
+                let g = self.inner.lock().await;
+                let role = resolve_target_role(&g.room_profile, "FC", true)
+                    .unwrap_or_else(|| "FC".to_string());
+                (g.room_profile.clone(), role, g.active_session.is_some())
+            };
+
+            let freshly_connected = self.ensure_outputs_connected_for_calibration().await?;
+            let lead_us = if freshly_connected {
+                CALIBRATION_LEAD_US
+            } else {
+                250_000
+            };
+            let scheduled = clock_boottime_us() + lead_us;
+            let end_us = scheduled + (req.duration_ms as i64) * 1_000;
+            let samples =
+                generate_chime_signal(BUS_SAMPLE_RATE_HZ, req.duration_ms, req.gain_dbfs);
+
+            self.spawn_calibration_audio(
+                room_profile,
+                vec![TimedRoleSignal {
+                    role: target_role,
+                    start_avr_us: scheduled,
+                    samples,
+                }],
+                scheduled,
+                end_us,
+                !has_active_session,
+                !has_active_session,
+            )
+            .await;
+
+            Ok(CalibrationCenterSnapOkPayload {
+                scheduled_avr_us: scheduled,
+            })
+        })
+    }
+
+    fn play_lip_sync_chirp(
+        &self,
+        req: CalibrationLipSyncChirpPayload,
+    ) -> BoxFuture<'_, Result<CalibrationLipSyncChirpOkPayload, BackendError>> {
+        Box::pin(async move {
+            let (room_profile, has_active_session) = {
+                let g = self.inner.lock().await;
+                (g.room_profile.clone(), g.active_session.is_some())
+            };
+            self.ensure_outputs_connected_for_calibration().await?;
+
+            let now_us = clock_boottime_us();
+            let first_us = req.start_avr_us.max(now_us + CALIBRATION_LEAD_US);
+            let chirp =
+                generate_lipsync_chirp_signal(BUS_SAMPLE_RATE_HZ, &req.mode, req.gain_dbfs);
+            let target_roles: Vec<String> = req
+                .roles
+                .iter()
+                .filter_map(|r| resolve_target_role(&room_profile, r, true))
+                .collect();
+            if target_roles.is_empty() {
+                return Err(BackendError::new(
+                    StatusCode::NOT_FOUND,
+                    "speaker_not_found",
+                    "No matching speakers configured for lip_sync_chirp",
+                ));
+            }
+
+            let mut scheduled_avr_us = Vec::with_capacity(req.repeat_count as usize);
+            let mut signals = Vec::new();
+            let interval_us = (req.interval_ms as i64) * 1_000;
+            for idx in 0..req.repeat_count {
+                let t_us = first_us + (idx as i64) * interval_us;
+                scheduled_avr_us.push(t_us);
+                for role in &target_roles {
+                    signals.push(TimedRoleSignal {
+                        role: role.clone(),
+                        start_avr_us: t_us,
+                        samples: chirp.clone(),
+                    });
+                }
+            }
+            let timeline_end_us = scheduled_avr_us.last().copied().unwrap_or(first_us) + 45_000;
+            self.spawn_calibration_audio(
+                room_profile,
+                signals,
+                first_us,
+                timeline_end_us,
+                !has_active_session,
+                !has_active_session,
+            )
+            .await;
+
+            Ok(CalibrationLipSyncChirpOkPayload { scheduled_avr_us })
+        })
+    }
+
+    fn start_sweep(
+        &self,
+        req: CalibrationSweepStartRequest,
+    ) -> BoxFuture<'_, Result<CalibrationSweepStartResponse, BackendError>> {
+        Box::pin(async move {
+            {
+                let g = self.inner.lock().await;
+                if g.active_sweep.is_some() {
+                    return Err(BackendError::new(
+                        StatusCode::CONFLICT,
+                        "calibration_in_progress",
+                        "Another calibration sweep is already active",
+                    ));
+                }
+            }
+            self.ensure_outputs_connected_for_calibration().await?;
+
+            let (plan, resp, room_profile) = {
+                let mut g = self.inner.lock().await;
+                if g.active_sweep.is_some() {
+                    return Err(BackendError::new(
+                        StatusCode::CONFLICT,
+                        "calibration_in_progress",
+                        "Another calibration sweep is already active",
+                    ));
+                }
+                let (plan, resp) = build_sweep_plan(&req, clock_boottime_us())
+                    .map_err(|(code, msg)| BackendError::new(StatusCode::BAD_REQUEST, code, msg))?;
+                g.active_sweep = Some(plan.clone());
+                (plan, resp, g.room_profile.clone())
+            };
+
+            let sweep_signals = build_sweep_signals(&plan);
+            let tend_end_us =
+                plan.tend_ref_avr_us + (REF_CHIRP_DURATION_S * 1_000_000.0).round() as i64;
+            self.spawn_calibration_audio(
+                room_profile,
+                sweep_signals,
+                plan.t0_ref_avr_us,
+                tend_end_us,
+                true,
+                true,
+            )
+            .await;
+
+            Ok(resp)
+        })
+    }
+
+    fn abort_sweep(
+        &self,
+        sweep_id: String,
+    ) -> BoxFuture<'_, Result<CalibrationSweepAbortResponse, BackendError>> {
+        Box::pin(async move {
+            let (aborted, should_disconnect) = {
+                let mut g = self.inner.lock().await;
+                let aborted = g
+                    .active_sweep
+                    .as_ref()
+                    .is_some_and(|s| s.sweep_id == sweep_id);
+                if aborted {
+                    g.active_sweep = None;
+                    if let Some((_, cal)) = g.active_calibration_playback.take() {
+                        cal.cancel();
+                    }
+                    g.sendspin.stream_clear_all();
+                    self.live_hub.broadcast_stream_clear();
+                }
+                (aborted, aborted && g.active_session.is_none())
+            };
+            if should_disconnect {
+                self.disconnect_all_outputs().await;
+            }
+            Ok(CalibrationSweepAbortResponse { aborted })
+        })
+    }
+
+    fn upload_sweep(
+        &self,
+        files: UploadedSweepFiles,
+    ) -> BoxFuture<'_, Result<CalibrationSweepUploadResponse, BackendError>> {
+        Box::pin(async move {
+            let (plan, existing_draft) = {
+                let mut g = self.inner.lock().await;
+                let Some(plan) = g.active_sweep.take() else {
+                    return Err(BackendError::new(
+                        StatusCode::NOT_FOUND,
+                        "sweep_not_found",
+                        "No active sweep matching sweep_id",
+                    ));
+                };
+                if plan.sweep_id != files.sweep_id {
+                    g.active_sweep = Some(plan);
+                    return Err(BackendError::new(
+                        StatusCode::NOT_FOUND,
+                        "sweep_not_found",
+                        "sweep_id mismatch",
+                    ));
+                }
+                let draft = g
+                    .tier2_draft
+                    .as_ref()
+                    .filter(|d| d.calibration_id == plan.calibration_id)
+                    .cloned();
+                (plan, draft)
+            };
+
+            let reader = hound::WavReader::open(&files.wav_path).map_err(|e| {
+                BackendError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_wav",
+                    format!("Failed to decode uploaded sweep WAV: {e}"),
+                )
+            })?;
+            let spec = reader.spec();
+            let samples: Vec<f32> = match spec.sample_format {
+                hound::SampleFormat::Float => reader
+                    .into_samples::<f32>()
+                    .filter_map(Result::ok)
+                    .collect(),
+                hound::SampleFormat::Int => {
+                    let scale = (1_i64 << (spec.bits_per_sample.saturating_sub(1))) as f32;
+                    reader
+                        .into_samples::<i32>()
+                        .filter_map(Result::ok)
+                        .map(|s| s as f32 / scale)
+                        .collect()
+                }
+            };
+
+            let (resp, draft) = solve_tier2_sweep(
+                &plan,
+                &samples,
+                files.umik_cal_txt.as_deref(),
+                existing_draft.as_ref(),
+            )
+            .map_err(|(code, msg)| BackendError::new(StatusCode::UNPROCESSABLE_ENTITY, code, msg))?;
+
+            let mut g = self.inner.lock().await;
+            g.draft_eq_profile = Some(draft.eq_profile.clone());
+            g.tier2_draft = Some(draft);
+            Ok(resp)
+        })
+    }
+
+    fn upload_bundle(
+        &self,
+        bundle: UploadedBundleFiles,
+    ) -> BoxFuture<'_, Result<CalibrationBundleResponse, BackendError>> {
+        Box::pin(async move {
+            let imported = import_camilladsp_bundle(&bundle.config_yaml, &bundle.fir_wavs)
+                .map_err(|(code, msg)| {
+                    let status = if code == "payload_too_large" {
+                        StatusCode::PAYLOAD_TOO_LARGE
+                    } else if code == "calibration_delay_exceeded" {
+                        StatusCode::UNPROCESSABLE_ENTITY
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    };
+                    BackendError::new(status, code, msg)
+                })?;
+            let mut g = self.inner.lock().await;
+            g.draft_eq_profile = Some(imported.profile);
+            Ok(imported.response)
+        })
+    }
+
+    fn apply_calibration(
+        &self,
+        req: CalibrationApplyRequest,
+    ) -> BoxFuture<'_, Result<CalibrationApplyResponse, BackendError>> {
+        Box::pin(async move {
+            let mut g = self.inner.lock().await;
+            let Some(draft) = g.draft_eq_profile.take() else {
+                return Err(BackendError::new(
+                    StatusCode::NOT_FOUND,
+                    "calibration_not_found",
+                    "No staged calibration draft to apply",
+                ));
+            };
+            if draft.calibration_id != req.calibration_id {
+                g.draft_eq_profile = Some(draft);
+                return Err(BackendError::new(
+                    StatusCode::NOT_FOUND,
+                    "calibration_not_found",
+                    "calibration_id does not match staged draft",
+                ));
+            }
+            let prev = std::mem::replace(&mut g.active_eq_profile, draft.clone());
+            if let Err(e) = self
+                .shared
+                .storage
+                .save_room_backup_eq_profile(&self.room_id, &prev)
+            {
+                warn!("Failed persisting backup EQ profile for {}: {}", self.room_id, e);
+            }
+            if let Err(e) = self
+                .shared
+                .storage
+                .save_room_active_eq_profile(&self.room_id, &draft)
+            {
+                warn!("Failed persisting active EQ profile for {}: {}", self.room_id, e);
+            }
+            g.backup_eq_profile = Some(prev);
+            let room_prof = g.room_profile.clone();
+            g.dsp.swap_eq_profile(&room_prof, draft);
+            let delay_us = g.dsp.dsp_group_delay_us();
+            Ok(CalibrationApplyResponse {
+                active_calibration_id: g.active_eq_profile.calibration_id.clone(),
+                dsp_group_delay_us: delay_us,
+            })
+        })
+    }
+
+    fn revert_calibration(&self) -> BoxFuture<'_, Result<CalibrationRevertResponse, BackendError>> {
+        Box::pin(async move {
+            let mut g = self.inner.lock().await;
+            let prev = g.backup_eq_profile.take().unwrap_or_default();
+            g.active_eq_profile = prev.clone();
+            if let Err(e) = self
+                .shared
+                .storage
+                .save_room_active_eq_profile(&self.room_id, &prev)
+            {
+                warn!("Failed persisting reverted EQ profile for {}: {}", self.room_id, e);
+            }
+            let room_prof = g.room_profile.clone();
+            g.dsp.swap_eq_profile(&room_prof, prev);
+            let delay_us = g.dsp.dsp_group_delay_us();
+            Ok(CalibrationRevertResponse {
+                active_calibration_id: g.active_eq_profile.calibration_id.clone(),
+                dsp_group_delay_us: delay_us,
+            })
+        })
+    }
+
+    fn list_speakers(&self) -> BoxFuture<'_, Result<SpeakersListResponse, BackendError>> {
+        Box::pin(async move {
+            let keys = self.shared.keys.read().await.clone();
+            let g = self.inner.lock().await;
+            let paired = Self::build_paired_speaker_infos(&g, &keys);
+            Ok(SpeakersListResponse {
+                layout: g.room_profile.layout.clone(),
+                room_profile_version: g.room_profile.room_profile_version,
+                paired,
+            })
+        })
+    }
+
+    fn discover_speakers(&self) -> BoxFuture<'_, Result<SpeakersDiscoverResponse, BackendError>> {
+        Box::pin(async move {
+            let mut discovered =
+                discover_lan_sendspin_speakers(1_800, &self.shared.ssrf_policy).await;
+            let keys = self.shared.keys.read().await.clone();
+            let g = self.inner.lock().await;
+            let paired = Self::build_paired_speaker_infos(&g, &keys);
+            for d in &mut discovered {
+                if let Some(p) = paired.iter().find(|p| {
+                    p.client_id.eq_ignore_ascii_case(&d.client_id)
+                        || p.ws_url
+                            .as_deref()
+                            .is_some_and(|u| u.eq_ignore_ascii_case(&d.ws_url))
+                }) {
+                    d.already_paired = true;
+                    d.assigned_roles = p.roles.clone();
+                }
+            }
+            Ok(SpeakersDiscoverResponse { discovered, paired })
+        })
+    }
+
+    fn pair_speaker(
+        &self,
+        req: SpeakerPairRequest,
+    ) -> BoxFuture<'_, Result<SpeakerPairResponse, BackendError>> {
+        Box::pin(async move {
+            let ws_url = req.ws_url.trim().to_string();
+            if !ws_url.starts_with("mdns://") {
+                validate_ws_target_url(&ws_url, &self.shared.ssrf_policy)
+                    .await
+                    .map_err(|msg| {
+                        BackendError::new(StatusCode::BAD_REQUEST, "url_rejected", msg)
+                    })?;
+            }
+            let client_id = req.client_id.trim().to_string();
+            let name = req
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&client_id)
+                .to_string();
+            let roles: Vec<String> = req
+                .roles
+                .into_iter()
+                .map(|r| r.trim().to_ascii_uppercase())
+                .filter(|r| !r.is_empty())
+                .collect();
+            let fixed_hw_delay_us = req
+                .fixed_hw_delay_us
+                .unwrap_or(DEFAULT_WS_FIXED_HW_DELAY_US);
+            let coord_override = req
+                .coord_m
+                .as_ref()
+                .filter(|c| c.len() == 3)
+                .map(|c| [c[0], c[1], c[2]]);
+
+            let ep = SendspinWsEndpointConfig {
+                client_id: client_id.clone(),
+                name: name.clone(),
+                ws_url: ws_url.clone(),
+                roles: roles.clone(),
+                fixed_hw_delay_us,
+            };
+
+            // Keep sendspin_keys.json mirrored for default/CLI compatibility
+            let keys_snapshot = {
+                let mut k_guard = self.shared.keys.write().await;
+                k_guard.ws_endpoints.retain(|e| e.client_id != ep.client_id);
+                k_guard.ws_endpoints.push(ep.clone());
+                let _ = self.shared.storage.save_sendspin_keys(&k_guard);
+                k_guard.clone()
+            };
+
+            let (paired_info, updated_profile, record) = {
+                let mut g = self.inner.lock().await;
+                if let Some((_, cal)) = g.active_calibration_playback.take() {
+                    cal.cancel();
+                }
+                g.ws_endpoints.retain(|e| e.client_id != ep.client_id);
+                g.ws_endpoints.push(ep.clone());
+                update_room_profile_for_endpoint(
+                    &mut g.room_profile,
+                    &ep.client_id,
+                    &ep.roles,
+                    "wifi_sendspin_ws",
+                    ep.fixed_hw_delay_us,
+                    coord_override,
+                );
+                let names = Self::build_provisioned_names(
+                    &keys_snapshot,
+                    &g.ws_endpoints,
+                    &g.local_alsa_outputs,
+                    &g.noise_client_ids,
+                );
+                let speakers_clone = g.room_profile.speakers.clone();
+                g.sendspin.sync_from_room_profile(&speakers_clone, &names);
+                let prof_clone = g.room_profile.clone();
+                let eq_clone = g.active_eq_profile.clone();
+                g.dsp.swap_eq_profile(&prof_clone, eq_clone);
+                let paired_info = PairedSpeakerEndpointInfo {
+                    client_id: ep.client_id.clone(),
+                    name: ep.name.clone(),
+                    ws_url: Some(ep.ws_url.clone()),
+                    transport_tier: "wifi_sendspin_ws".to_string(),
+                    roles: ep.roles.clone(),
+                    fixed_hw_delay_us: ep.fixed_hw_delay_us,
+                    online: g
+                        .sendspin
+                        .endpoint(&ep.client_id)
+                        .map(|e| e.online)
+                        .unwrap_or(false),
+                };
+                let rec = self.snapshot_record(&g);
+                (paired_info, prof_clone, rec)
+            };
+
+            self.persist_room_record(record).await;
+            if self.inner.lock().await.active_session.is_none() {
+                self.disconnect_all_outputs().await;
+            }
+
+            info!(
+                "Paired WS speaker in room={}: client_id={} roles={:?} layout={}",
+                self.room_id, paired_info.client_id, paired_info.roles, updated_profile.layout
+            );
+            self.broadcast(
+                "room.profile_updated",
+                None,
+                serde_json::to_value(RoomProfileUpdatedPayload {
+                    room_profile_version: updated_profile.room_profile_version,
+                    layout: updated_profile.layout.clone(),
+                })
+                .unwrap_or_else(|_| json!({})),
+            );
+            Ok(SpeakerPairResponse {
+                paired: paired_info,
+                room_profile: updated_profile,
+            })
+        })
+    }
+
+    fn pair_local_output(
+        &self,
+        req: LocalOutputPairRequest,
+    ) -> BoxFuture<'_, Result<SpeakerPairResponse, BackendError>> {
+        Box::pin(async move {
+            let device_id = req.device_id.trim().to_string();
+            let slug: String = device_id
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect();
+            let client_id = req
+                .client_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("local-alsa-{}-{}", self.room_id, slug));
+            let name = req
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("Local ALSA ({device_id})"));
+            let roles: Vec<String> = req
+                .roles
+                .into_iter()
+                .map(|r| r.trim().to_ascii_uppercase())
+                .filter(|r| !r.is_empty())
+                .collect();
+            let fixed_hw_delay_us = req
+                .fixed_hw_delay_us
+                .unwrap_or(DEFAULT_LOCAL_ALSA_HW_DELAY_US);
+
+            let cfg = LocalAlsaOutputConfig {
+                client_id: client_id.clone(),
+                name: name.clone(),
+                device_id: device_id.clone(),
+                roles: roles.clone(),
+                fixed_hw_delay_us,
+            };
+
+            let keys_snapshot = self.shared.keys.read().await.clone();
+            let (paired_info, updated_profile, record) = {
+                let mut g = self.inner.lock().await;
+                if let Some((_, cal)) = g.active_calibration_playback.take() {
+                    cal.cancel();
+                }
+                g.local_alsa_outputs
+                    .retain(|l| l.client_id != cfg.client_id && l.device_id != cfg.device_id);
+                g.local_alsa_outputs.push(cfg.clone());
+                update_room_profile_for_endpoint(
+                    &mut g.room_profile,
+                    &cfg.client_id,
+                    &cfg.roles,
+                    "local_alsa_multich",
+                    cfg.fixed_hw_delay_us,
+                    None,
+                );
+                let names = Self::build_provisioned_names(
+                    &keys_snapshot,
+                    &g.ws_endpoints,
+                    &g.local_alsa_outputs,
+                    &g.noise_client_ids,
+                );
+                let speakers_clone = g.room_profile.speakers.clone();
+                g.sendspin.sync_from_room_profile(&speakers_clone, &names);
+                let prof_clone = g.room_profile.clone();
+                let eq_clone = g.active_eq_profile.clone();
+                g.dsp.swap_eq_profile(&prof_clone, eq_clone);
+                let paired_info = PairedSpeakerEndpointInfo {
+                    client_id: cfg.client_id.clone(),
+                    name: cfg.name.clone(),
+                    ws_url: Some(format!("alsa://{}", cfg.device_id)),
+                    transport_tier: "local_alsa_multich".to_string(),
+                    roles: cfg.roles.clone(),
+                    fixed_hw_delay_us: cfg.fixed_hw_delay_us,
+                    online: g
+                        .sendspin
+                        .endpoint(&cfg.client_id)
+                        .map(|e| e.online)
+                        .unwrap_or(false),
+                };
+                let rec = self.snapshot_record(&g);
+                (paired_info, prof_clone, rec)
+            };
+
+            self.persist_room_record(record).await;
+            if self.inner.lock().await.active_session.is_none() {
+                self.disconnect_all_outputs().await;
+            }
+            info!(
+                "Paired local ALSA output in room={}: client_id={} device={} roles={:?} layout={}",
+                self.room_id, paired_info.client_id, device_id, paired_info.roles, updated_profile.layout
+            );
+            self.broadcast(
+                "room.profile_updated",
+                None,
+                serde_json::to_value(RoomProfileUpdatedPayload {
+                    room_profile_version: updated_profile.room_profile_version,
+                    layout: updated_profile.layout.clone(),
+                })
+                .unwrap_or_else(|_| json!({})),
+            );
+            Ok(SpeakerPairResponse {
+                paired: paired_info,
+                room_profile: updated_profile,
+            })
+        })
+    }
+
+    fn provision_noise_endpoint(
+        &self,
+        req: NoiseEndpointProvisionRequest,
+    ) -> BoxFuture<'_, Result<NoiseEndpointProvisionResponse, BackendError>> {
+        Box::pin(async move {
+            let client_id = req.client_id.trim().to_string();
+            let name = req
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&client_id)
+                .to_string();
+            let roles: Vec<String> = req
+                .roles
+                .into_iter()
+                .map(|r| r.trim().to_ascii_uppercase())
+                .filter(|r| !r.is_empty())
+                .collect();
+            let tier = req
+                .transport_tier
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("wifi_esp32_noise")
+                .to_string();
+            let fixed_hw_delay_us = req.fixed_hw_delay_us.unwrap_or(15_000);
+
+            let psk_config = self
+                .shared
+                .storage
+                .generate_endpoint_psk(&client_id, roles.clone(), &tier, fixed_hw_delay_us)
+                .map_err(|e| {
+                    BackendError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        format!("Failed generating Noise PSK: {e}"),
+                    )
+                })?;
+
+            let keys_snapshot = {
+                let reloaded = self
+                    .shared
+                    .storage
+                    .load_or_init_sendspin_keys()
+                    .map_err(|e| {
+                        BackendError::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "internal_error",
+                            format!("Failed reloading Sendspin keys: {e}"),
+                        )
+                    })?;
+                let mut k_guard = self.shared.keys.write().await;
+                *k_guard = reloaded.clone();
+                reloaded
+            };
+
+            let (paired_info, updated_profile, record) = {
+                let mut g = self.inner.lock().await;
+                if !g.noise_client_ids.iter().any(|c| c == &client_id) {
+                    g.noise_client_ids.push(client_id.clone());
+                }
+                update_room_profile_for_endpoint(
+                    &mut g.room_profile,
+                    &client_id,
+                    &roles,
+                    &tier,
+                    fixed_hw_delay_us,
+                    None,
+                );
+                let names = Self::build_provisioned_names(
+                    &keys_snapshot,
+                    &g.ws_endpoints,
+                    &g.local_alsa_outputs,
+                    &g.noise_client_ids,
+                );
+                let speakers_clone = g.room_profile.speakers.clone();
+                g.sendspin.sync_from_room_profile(&speakers_clone, &names);
+                let prof_clone = g.room_profile.clone();
+                let eq_clone = g.active_eq_profile.clone();
+                g.dsp.swap_eq_profile(&prof_clone, eq_clone);
+                let paired_info = PairedSpeakerEndpointInfo {
+                    client_id: client_id.clone(),
+                    name,
+                    ws_url: None,
+                    transport_tier: tier,
+                    roles,
+                    fixed_hw_delay_us,
+                    online: g
+                        .sendspin
+                        .endpoint(&client_id)
+                        .map(|e| e.online)
+                        .unwrap_or(false),
+                };
+                let rec = self.snapshot_record(&g);
+                (paired_info, prof_clone, rec)
+            };
+
+            self.persist_room_record(record).await;
+            if let Ok(mut m) = self.shared.noise_hub_map.write() {
+                m.insert(paired_info.client_id.clone(), self.live_hub.clone());
+            }
+            info!(
+                "Provisioned Noise KKpsk2 endpoint in room={}: client_id={} roles={:?} layout={}",
+                self.room_id, paired_info.client_id, paired_info.roles, updated_profile.layout
+            );
+            self.broadcast(
+                "room.profile_updated",
+                None,
+                serde_json::to_value(RoomProfileUpdatedPayload {
+                    room_profile_version: updated_profile.room_profile_version,
+                    layout: updated_profile.layout.clone(),
+                })
+                .unwrap_or_else(|_| json!({})),
+            );
+            Ok(NoiseEndpointProvisionResponse {
+                paired: paired_info,
+                psk_config,
+                room_profile: updated_profile,
+            })
+        })
+    }
+
+    fn unpair_speaker(
+        &self,
+        client_id: String,
+    ) -> BoxFuture<'_, Result<SpeakerUnpairResponse, BackendError>> {
+        Box::pin(async move {
+            let cid = client_id.trim().to_string();
+            if cid.is_empty() {
+                return Err(BackendError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "client_id must not be blank",
+                ));
+            }
+
+            let keys_snapshot = self.shared.keys.read().await.clone();
+            let (removed, updated_profile, record) = {
+                let mut g = self.inner.lock().await;
+                if let Some((_, cal)) = g.active_calibration_playback.take() {
+                    cal.cancel();
+                }
+                let b_ws = g.ws_endpoints.len();
+                let b_loc = g.local_alsa_outputs.len();
+                let b_noise = g.noise_client_ids.len();
+                let b_spk = g.room_profile.speakers.len();
+                g.ws_endpoints.retain(|e| e.client_id != cid);
+                g.local_alsa_outputs.retain(|l| l.client_id != cid);
+                g.noise_client_ids.retain(|n| n != &cid);
+                g.room_profile.speakers.retain(|s| s.client_id != cid);
+                let removed = g.ws_endpoints.len() != b_ws
+                    || g.local_alsa_outputs.len() != b_loc
+                    || g.noise_client_ids.len() != b_noise
+                    || g.room_profile.speakers.len() != b_spk;
+                if removed {
+                    g.room_profile.layout = infer_layout_from_speakers(&g.room_profile.speakers);
+                    let has_front = g.room_profile.speakers.iter().any(|s| {
+                        s.role.eq_ignore_ascii_case("FL") || s.role.eq_ignore_ascii_case("STEREO_L")
+                    }) && g.room_profile.speakers.iter().any(|s| {
+                        s.role.eq_ignore_ascii_case("FR") || s.role.eq_ignore_ascii_case("STEREO_R")
+                    });
+                    if !has_front {
+                        g.room_profile.lcr_screen_plane = None;
+                    }
+                    g.room_profile.room_profile_version += 1;
+                    let names = Self::build_provisioned_names(
+                        &keys_snapshot,
+                        &g.ws_endpoints,
+                        &g.local_alsa_outputs,
+                        &g.noise_client_ids,
+                    );
+                    let speakers_clone = g.room_profile.speakers.clone();
+                    g.sendspin.sync_from_room_profile(&speakers_clone, &names);
+                    let prof_clone = g.room_profile.clone();
+                    let eq_clone = g.active_eq_profile.clone();
+                    g.dsp.swap_eq_profile(&prof_clone, eq_clone);
+                }
+                let prof = g.room_profile.clone();
+                let rec = self.snapshot_record(&g);
+                (removed, prof, rec)
+            };
+
+            if removed {
+                self.persist_room_record(record).await;
+                if let Ok(mut m) = self.shared.noise_hub_map.write() {
+                    m.remove(&cid);
+                }
+                if self.inner.lock().await.active_session.is_none() {
+                    self.disconnect_all_outputs().await;
+                }
+                self.broadcast(
+                    "room.profile_updated",
+                    None,
+                    serde_json::to_value(RoomProfileUpdatedPayload {
+                        room_profile_version: updated_profile.room_profile_version,
+                        layout: updated_profile.layout.clone(),
+                    })
+                    .unwrap_or_else(|_| json!({})),
+                );
+            }
+
+            Ok(SpeakerUnpairResponse {
+                removed,
+                client_id: cid,
+                room_profile: updated_profile,
+            })
+        })
+    }
+
+    fn probe_speaker_chime(
+        &self,
+        req: SpeakerProbeChimeRequest,
+    ) -> BoxFuture<'_, Result<(), BackendError>> {
+        Box::pin(async move {
+            if let Some(ref cid) = req.client_id {
+                if let Some(owner) = self
+                    .shared
+                    .claims
+                    .is_claimed_by_other(&format!("ws:{cid}"), Some(&self.room_id))
+                {
+                    return Err(BackendError::new(
+                        StatusCode::CONFLICT,
+                        "speaker_busy",
+                        format!("Speaker '{}' is currently in use by room '{}'", cid, owner),
+                    ));
+                }
+            }
+            let room_name = {
+                let mut g = self.inner.lock().await;
+                if let Some((_, cal)) = g.active_calibration_playback.take() {
+                    cal.cancel();
+                }
+                g.room_profile.room_name.clone()
+            };
+            if self.inner.lock().await.active_session.is_none() {
+                self.disconnect_all_outputs().await;
+            }
+            let signal = req.signal.as_deref().unwrap_or("chime");
+            let gain_dbfs = req.gain_dbfs.unwrap_or(-24.0);
+            let duration_ms = req.duration_ms.unwrap_or(800);
+            probe_ws_speaker_chime(
+                req.ws_url.trim(),
+                req.client_id.as_deref(),
+                &self.shared.server_id,
+                &room_name,
+                signal,
+                gain_dbfs,
+                duration_ms,
+                &self.shared.ssrf_policy,
+            )
+            .await
+            .map_err(|msg| {
+                let code = if msg.contains("url_rejected") {
+                    "url_rejected"
+                } else {
+                    "speaker_offline_critical"
+                };
+                let status = if code == "url_rejected" {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                };
+                BackendError::new(status, code, msg)
+            })
+        })
+    }
+}
+
+/// Server-level multi-room backend managing all rooms hosted by this `spatialfin-avr` process.
+pub struct MultiRoomAvrBackend {
+    shared: Arc<SharedServerState>,
+    rooms: Arc<RwLock<HashMap<String, Arc<RoomBackend>>>>,
+    active_room_id: Arc<RwLock<String>>,
+    /// Synchronous lookup table (`noise client_id -> SendspinLiveHub`) for the `:8937` Noise listener.
+    noise_hub_map: Arc<std::sync::RwLock<HashMap<String, SendspinLiveHub>>>,
+}
+
+impl MultiRoomAvrBackend {
+    pub fn new(
+        storage: AvrStorage,
+        persisted: PersistedAvrState,
+        keys: Arc<RwLock<PersistedSendspinKeys>>,
+        ssrf_policy: SsrfPolicy,
+        sendspin_port: u16,
+        env_ws_targets: &[SendspinWsEndpointConfig],
+    ) -> std::io::Result<Arc<Self>> {
+        Self::new_with_ma(
+            storage,
+            persisted,
+            keys,
+            ssrf_policy,
+            sendspin_port,
+            env_ws_targets,
+            None,
+        )
+    }
+
+    pub fn new_with_ma(
+        storage: AvrStorage,
+        mut persisted: PersistedAvrState,
+        keys: Arc<RwLock<PersistedSendspinKeys>>,
+        ssrf_policy: SsrfPolicy,
+        sendspin_port: u16,
+        env_ws_targets: &[SendspinWsEndpointConfig],
+        music_assistant: Option<MusicAssistantClientConfig>,
+    ) -> std::io::Result<Arc<Self>> {
+        let keys_snapshot = keys
+            .try_read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| storage.load_or_init_sendspin_keys().unwrap());
+        storage.ensure_rooms_initialized(&mut persisted, &keys_snapshot, env_ws_targets)?;
+        let active_id = if persisted.active_room_id.trim().is_empty() {
+            persisted
+                .rooms
+                .first()
+                .map(|r| r.room_id.clone())
+                .unwrap_or_else(|| DEFAULT_ROOM_ID.to_string())
+        } else {
+            persisted.active_room_id.clone()
+        };
+
+        let shared = Arc::new(SharedServerState {
+            server_id: persisted.server_id.clone(),
+            sendspin_port,
+            storage,
+            persisted_state: Mutex::new(persisted.clone()),
+            keys,
+            ssrf_policy,
+            claims: Arc::new(ResourceClaimRegistry::default()),
+            noise_hub_map: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            music_assistant,
+        });
+
+        let mut room_map = HashMap::new();
+        let mut noise_map = HashMap::new();
+        for rec in persisted.rooms {
+            let rid = rec.room_id.clone();
+            let noise_ids = rec.noise_client_ids.clone();
+            let rb = RoomBackend::from_record(rec, shared.clone(), &keys_snapshot);
+            for cid in noise_ids {
+                noise_map.insert(cid, rb.live_hub.clone());
+            }
+            room_map.insert(rid, rb);
+        }
+        if let Ok(mut m) = shared.noise_hub_map.write() {
+            *m = noise_map;
+        }
+        let shared_noise_map = shared.noise_hub_map.clone();
+
+        Ok(Arc::new(Self {
+            shared,
+            rooms: Arc::new(RwLock::new(room_map)),
+            active_room_id: Arc::new(RwLock::new(active_id)),
+            noise_hub_map: shared_noise_map,
+        }))
+    }
+
+    pub async fn default_room(&self) -> Arc<RoomBackend> {
+        let active = self.active_room_id.read().await.clone();
+        let map = self.rooms.read().await;
+        map.get(&active)
+            .cloned()
+            .or_else(|| map.values().next().cloned())
+            .expect("At least one room must always exist")
+    }
+
+    pub async fn get_room(&self, room_id: Option<&str>) -> Result<Arc<RoomBackend>, BackendError> {
+        let target_id = match room_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => id.to_string(),
+            None => self.active_room_id.read().await.clone(),
+        };
+        let map = self.rooms.read().await;
+        map.get(&target_id).cloned().ok_or_else(|| {
+            BackendError::new(
+                StatusCode::NOT_FOUND,
+                "room_not_found",
+                format!("No room found with room_id '{}'", target_id),
+            )
+        })
+    }
+
+    pub fn resolve_noise_hub(&self, client_id: &str) -> Option<SendspinLiveHub> {
+        self.noise_hub_map
+            .read()
+            .ok()
+            .and_then(|m| m.get(client_id).cloned())
+    }
+
+    pub async fn refresh_noise_hub_map(&self) {
+        let rooms_snapshot: Vec<Arc<RoomBackend>> = {
+            let map = self.rooms.read().await;
+            map.values().cloned().collect()
+        };
+        let mut next = HashMap::new();
+        for rb in rooms_snapshot {
+            let g = rb.inner.lock().await;
+            for cid in &g.noise_client_ids {
+                next.insert(cid.clone(), rb.live_hub.clone());
+            }
+        }
+        if let Ok(mut m) = self.noise_hub_map.write() {
+            *m = next;
+        }
+    }
+
+    pub async fn record_noise_heartbeat(&self, client_id: &str, skew_us: i64) {
+        let rooms_snapshot: Vec<Arc<RoomBackend>> = {
+            let map = self.rooms.read().await;
+            map.values().cloned().collect()
+        };
+        for rb in rooms_snapshot {
+            if rb.owns_noise_client(client_id).await {
+                rb.record_external_heartbeat(client_id, skew_us).await;
+            }
+        }
+    }
+
+    pub async fn run_watchdog_tick_all(&self) {
+        let rooms_snapshot: Vec<Arc<RoomBackend>> = {
+            let map = self.rooms.read().await;
+            map.values().cloned().collect()
+        };
+        for rb in rooms_snapshot {
+            rb.run_watchdog_tick().await;
+        }
+    }
+
+    pub async fn shutdown_all(&self) {
+        let rooms_snapshot: Vec<Arc<RoomBackend>> = {
+            let map = self.rooms.read().await;
+            map.values().cloned().collect()
+        };
+        for rb in rooms_snapshot {
+            rb.shutdown_gracefully().await;
+        }
+    }
+
+    pub async fn default_ws_tx(&self) -> broadcast::Sender<WsEnvelope> {
+        self.default_room().await.ws_tx.clone()
+    }
+}
+
+impl ControlPlaneBackend for MultiRoomAvrBackend {
+    fn resolve_room_backend(
+        &self,
+        room_id: Option<String>,
+    ) -> BoxFuture<'_, Result<Option<Arc<dyn ControlPlaneBackend>>, BackendError>> {
+        Box::pin(async move {
+            let rb = self.get_room(room_id.as_deref()).await?;
+            let dyn_rb: Arc<dyn ControlPlaneBackend> = rb;
+            Ok(Some(dyn_rb))
+        })
+    }
+
+    fn subscribe_room_ws_events(
+        &self,
+        room_id: Option<String>,
+    ) -> BoxFuture<'_, Result<Option<broadcast::Receiver<WsEnvelope>>, BackendError>> {
+        Box::pin(async move {
+            let rb = self.get_room(room_id.as_deref()).await?;
+            Ok(Some(rb.ws_tx.subscribe()))
+        })
+    }
+
+    fn list_rooms(&self) -> BoxFuture<'_, Result<RoomsListResponse, BackendError>> {
+        Box::pin(async move {
+            let active_id = self.active_room_id.read().await.clone();
+            let rooms_snapshot: Vec<Arc<RoomBackend>> = {
+                let map = self.rooms.read().await;
+                map.values().cloned().collect()
+            };
+            let mut summaries = Vec::with_capacity(rooms_snapshot.len());
+            for rb in rooms_snapshot {
+                let is_def = rb.room_id == active_id;
+                summaries.push(rb.summary(is_def).await);
+            }
+            summaries.sort_by(|a, b| {
+                b.is_default
+                    .cmp(&a.is_default)
+                    .then_with(|| a.room_name.to_ascii_lowercase().cmp(&b.room_name.to_ascii_lowercase()))
+            });
+            Ok(RoomsListResponse {
+                server_id: self.shared.server_id.clone(),
+                active_room_id: active_id,
+                rooms: summaries,
+            })
+        })
+    }
+
+    fn create_room(
+        &self,
+        req: CreateRoomRequest,
+    ) -> BoxFuture<'_, Result<RoomSummary, BackendError>> {
+        Box::pin(async move {
+            let clean_name = req.room_name.trim().to_string();
+            let slug: String = clean_name
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>()
+                .trim_matches('-')
+                .chars()
+                .take(24)
+                .collect();
+            let short_id = &uuid::Uuid::new_v4().simple().to_string()[..6];
+            let room_id = if slug.is_empty() {
+                format!("room-{short_id}")
+            } else {
+                format!("room-{slug}-{short_id}")
+            };
+
+            let record = PersistedRoomRecord {
+                room_id: room_id.clone(),
+                room_profile: AvrStorage::empty_room_profile(&clean_name),
+                ws_endpoints: Vec::new(),
+                local_alsa_outputs: Vec::new(),
+                noise_client_ids: Vec::new(),
+            };
+            let keys_snapshot = self.shared.keys.read().await.clone();
+            let rb = RoomBackend::from_record(record.clone(), self.shared.clone(), &keys_snapshot);
+
+            {
+                let mut map = self.rooms.write().await;
+                map.insert(room_id.clone(), rb.clone());
+            }
+            {
+                let mut st = self.shared.persisted_state.lock().await;
+                st.rooms.push(record);
+                if let Err(e) = self.shared.storage.sync_legacy_mirror_and_save(&mut st) {
+                    return Err(BackendError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        format!("Failed saving new room: {e}"),
+                    ));
+                }
+            }
+            info!("Created room_id={} name='{}'", room_id, clean_name);
+            Ok(rb.summary(false).await)
+        })
+    }
+
+    fn update_room(
+        &self,
+        room_id: String,
+        req: UpdateRoomRequest,
+    ) -> BoxFuture<'_, Result<RoomSummary, BackendError>> {
+        Box::pin(async move {
+            let rb = self.get_room(Some(&room_id)).await?;
+            if let Some(new_name) = req.room_name {
+                rb.rename(new_name.trim().to_string()).await;
+            }
+            if req.make_default == Some(true) {
+                {
+                    let mut active = self.active_room_id.write().await;
+                    *active = room_id.clone();
+                }
+                let mut st = self.shared.persisted_state.lock().await;
+                st.active_room_id = room_id.clone();
+                let _ = self.shared.storage.sync_legacy_mirror_and_save(&mut st);
+            }
+            let is_def = *self.active_room_id.read().await == room_id;
+            Ok(rb.summary(is_def).await)
+        })
+    }
+
+    fn delete_room(
+        &self,
+        room_id: String,
+    ) -> BoxFuture<'_, Result<DeleteRoomResponse, BackendError>> {
+        Box::pin(async move {
+            let rb = self.get_room(Some(&room_id)).await?;
+            if rb.is_cinema_session_active().await {
+                return Err(BackendError::new(
+                    StatusCode::CONFLICT,
+                    "session_busy",
+                    "Stop active playback in this room before deleting it",
+                ));
+            }
+            let remaining_id = {
+                let mut map = self.rooms.write().await;
+                if map.len() <= 1 {
+                    return Err(BackendError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "Cannot delete the last remaining room",
+                    ));
+                }
+                map.remove(&room_id);
+                let mut active = self.active_room_id.write().await;
+                if *active == room_id {
+                    let fallback = map
+                        .keys()
+                        .next()
+                        .cloned()
+                        .unwrap_or_else(|| DEFAULT_ROOM_ID.to_string());
+                    *active = fallback;
+                }
+                active.clone()
+            };
+            rb.shutdown_gracefully().await;
+            {
+                let mut st = self.shared.persisted_state.lock().await;
+                st.rooms.retain(|r| r.room_id != room_id);
+                st.active_room_id = remaining_id.clone();
+                let _ = self.shared.storage.sync_legacy_mirror_and_save(&mut st);
+            }
+            self.refresh_noise_hub_map().await;
+            info!("Deleted room_id={} active_room_id={}", room_id, remaining_id);
+            Ok(DeleteRoomResponse {
+                deleted: true,
+                room_id,
+                active_room_id: remaining_id,
+            })
+        })
+    }
+
+    fn discover_local_outputs(
+        &self,
+    ) -> BoxFuture<'_, Result<LocalOutputsDiscoverResponse, BackendError>> {
+        Box::pin(async move {
+            let (alsa_supported, mut devices) = discover_local_alsa_outputs().await;
+            let rooms_snapshot: Vec<Arc<RoomBackend>> = {
+                let map = self.rooms.read().await;
+                map.values().cloned().collect()
+            };
+            let mut assignments: HashMap<String, (String, Vec<String>)> = HashMap::new();
+            for rb in rooms_snapshot {
+                for (dev_id, roles) in rb.local_alsa_assignments().await {
+                    assignments.insert(dev_id, (rb.room_id.clone(), roles));
+                }
+            }
+            for dev in &mut devices {
+                if let Some((rid, roles)) = assignments.get(&dev.device_id) {
+                    dev.assigned_room_id = Some(rid.clone());
+                    dev.assigned_roles = roles.clone();
+                }
+            }
+            Ok(LocalOutputsDiscoverResponse {
+                alsa_supported,
+                devices,
+            })
+        })
+    }
+
+    fn probe_local_output_chime(
+        &self,
+        req: LocalOutputProbeChimeRequest,
+    ) -> BoxFuture<'_, Result<(), BackendError>> {
+        Box::pin(async move {
+            let dev_id = req.device_id.trim().to_string();
+            if let Some(owner) = self
+                .shared
+                .claims
+                .is_claimed_by_other(&format!("alsa:{dev_id}"), None)
+            {
+                return Err(BackendError::new(
+                    StatusCode::CONFLICT,
+                    "speaker_busy",
+                    format!("Local output '{}' is currently in use by room '{}'", dev_id, owner),
+                ));
+            }
+            let signal = req.signal.as_deref().unwrap_or("chime");
+            let gain = req.gain_dbfs.unwrap_or(-24.0);
+            let dur = req.duration_ms.unwrap_or(800);
+            probe_local_alsa_chime(&dev_id, signal, gain, dur)
+                .await
+                .map_err(|msg| BackendError::new(StatusCode::SERVICE_UNAVAILABLE, "output_unavailable", msg))
+        })
+    }
+
+    // Default single-room delegation for callers without room_id
+    fn info(&self) -> BoxFuture<'_, HelloOkPayload> {
+        Box::pin(async move { self.default_room().await.info().await })
+    }
+    fn status(&self) -> BoxFuture<'_, AvrStatusResponse> {
+        Box::pin(async move { self.default_room().await.status().await })
+    }
+    fn get_room_profile(&self) -> BoxFuture<'_, (RoomProfileResponse, String)> {
+        Box::pin(async move { self.default_room().await.get_room_profile().await })
+    }
+    fn put_room_profile(
+        &self,
+        if_match: Option<String>,
+        profile: RoomProfileResponse,
+    ) -> BoxFuture<'_, Result<(RoomProfileResponse, String), BackendError>> {
+        Box::pin(async move {
+            self.default_room()
+                .await
+                .put_room_profile(if_match, profile)
+                .await
+        })
+    }
+    fn on_clients_changed(&self, clients: Vec<PairedClientRecord>) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let mut st = self.shared.persisted_state.lock().await;
+            st.clients = clients;
+            let _ = self.shared.storage.sync_legacy_mirror_and_save(&mut st);
+        })
+    }
+    fn is_cinema_session_active(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async move { self.default_room().await.is_cinema_session_active().await })
+    }
+    fn session_start(
+        &self,
+        client_id: String,
+        session_id: String,
+        req: SessionStartRequest,
+    ) -> BoxFuture<'_, Result<SessionStartOkPayload, BackendError>> {
+        Box::pin(async move {
+            self.default_room()
+                .await
+                .session_start(client_id, session_id, req)
+                .await
+        })
+    }
+    fn session_heartbeat(
+        &self,
+        session_id: String,
+        payload: SessionHeartbeatPayload,
+    ) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.default_room()
+                .await
+                .session_heartbeat(session_id, payload)
+                .await
+        })
+    }
+    fn session_stop(
+        &self,
+        session_id: String,
+        req: SessionStopRequest,
+    ) -> BoxFuture<'_, Result<SessionStopOkPayload, BackendError>> {
+        Box::pin(async move { self.default_room().await.session_stop(session_id, req).await })
+    }
+    fn playback_load(
+        &self,
+        session_id: String,
+        req: PlaybackLoadRequest,
+    ) -> BoxFuture<'_, Result<PlaybackLoadOkPayload, BackendError>> {
+        Box::pin(async move { self.default_room().await.playback_load(session_id, req).await })
+    }
+    fn playback_ready(
+        &self,
+        session_id: String,
+        req: PlaybackReadyRequest,
+    ) -> BoxFuture<'_, Result<PlaybackReadyOkPayload, BackendError>> {
+        Box::pin(async move { self.default_room().await.playback_ready(session_id, req).await })
+    }
+    fn playback_pause(
+        &self,
+        session_id: String,
+        req: PlaybackPauseRequest,
+    ) -> BoxFuture<'_, Result<PlaybackPauseOkPayload, BackendError>> {
+        Box::pin(async move { self.default_room().await.playback_pause(session_id, req).await })
+    }
+    fn playback_stall(
+        &self,
+        session_id: String,
+        req: PlaybackStallRequest,
+    ) -> BoxFuture<'_, Result<(), BackendError>> {
+        Box::pin(async move { self.default_room().await.playback_stall(session_id, req).await })
+    }
+    fn playback_video_timing(
+        &self,
+        session_id: String,
+        payload: PlaybackVideoTimingPayload,
+    ) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.default_room()
+                .await
+                .playback_video_timing(session_id, payload)
+                .await
+        })
+    }
+    fn set_volume(
+        &self,
+        req: RoomSetVolumeRequest,
+    ) -> BoxFuture<'_, Result<RoomSetVolumeOkPayload, BackendError>> {
+        Box::pin(async move { self.default_room().await.set_volume(req).await })
+    }
+    fn set_eq_bypass(
+        &self,
+        req: RoomSetEqBypassRequest,
+    ) -> BoxFuture<'_, Result<RoomSetEqBypassOkPayload, BackendError>> {
+        Box::pin(async move { self.default_room().await.set_eq_bypass(req).await })
+    }
+    fn set_upmix_mode(
+        &self,
+        req: RoomSetUpmixModeRequest,
+    ) -> BoxFuture<'_, Result<RoomSetUpmixModeOkPayload, BackendError>> {
+        Box::pin(async move { self.default_room().await.set_upmix_mode(req).await })
+    }
+    fn play_chime(&self, req: CalibrationChimeRequest) -> BoxFuture<'_, Result<(), BackendError>> {
+        Box::pin(async move { self.default_room().await.play_chime(req).await })
+    }
+    fn play_center_snap(
+        &self,
+        req: CalibrationCenterSnapPayload,
+    ) -> BoxFuture<'_, Result<CalibrationCenterSnapOkPayload, BackendError>> {
+        Box::pin(async move { self.default_room().await.play_center_snap(req).await })
+    }
+    fn play_lip_sync_chirp(
+        &self,
+        req: CalibrationLipSyncChirpPayload,
+    ) -> BoxFuture<'_, Result<CalibrationLipSyncChirpOkPayload, BackendError>> {
+        Box::pin(async move { self.default_room().await.play_lip_sync_chirp(req).await })
+    }
+    fn start_sweep(
+        &self,
+        req: CalibrationSweepStartRequest,
+    ) -> BoxFuture<'_, Result<CalibrationSweepStartResponse, BackendError>> {
+        Box::pin(async move { self.default_room().await.start_sweep(req).await })
+    }
+    fn abort_sweep(
+        &self,
+        sweep_id: String,
+    ) -> BoxFuture<'_, Result<CalibrationSweepAbortResponse, BackendError>> {
+        Box::pin(async move { self.default_room().await.abort_sweep(sweep_id).await })
+    }
+    fn upload_sweep(
+        &self,
+        files: UploadedSweepFiles,
+    ) -> BoxFuture<'_, Result<CalibrationSweepUploadResponse, BackendError>> {
+        Box::pin(async move { self.default_room().await.upload_sweep(files).await })
+    }
+    fn upload_bundle(
+        &self,
+        bundle: UploadedBundleFiles,
+    ) -> BoxFuture<'_, Result<CalibrationBundleResponse, BackendError>> {
+        Box::pin(async move { self.default_room().await.upload_bundle(bundle).await })
+    }
+    fn apply_calibration(
+        &self,
+        req: CalibrationApplyRequest,
+    ) -> BoxFuture<'_, Result<CalibrationApplyResponse, BackendError>> {
+        Box::pin(async move { self.default_room().await.apply_calibration(req).await })
+    }
+    fn revert_calibration(&self) -> BoxFuture<'_, Result<CalibrationRevertResponse, BackendError>> {
+        Box::pin(async move { self.default_room().await.revert_calibration().await })
+    }
+    fn list_speakers(&self) -> BoxFuture<'_, Result<SpeakersListResponse, BackendError>> {
+        Box::pin(async move { self.default_room().await.list_speakers().await })
+    }
+    fn discover_speakers(&self) -> BoxFuture<'_, Result<SpeakersDiscoverResponse, BackendError>> {
+        Box::pin(async move { self.default_room().await.discover_speakers().await })
+    }
+    fn pair_speaker(
+        &self,
+        req: SpeakerPairRequest,
+    ) -> BoxFuture<'_, Result<SpeakerPairResponse, BackendError>> {
+        Box::pin(async move { self.default_room().await.pair_speaker(req).await })
+    }
+    fn unpair_speaker(
+        &self,
+        client_id: String,
+    ) -> BoxFuture<'_, Result<SpeakerUnpairResponse, BackendError>> {
+        Box::pin(async move { self.default_room().await.unpair_speaker(client_id).await })
+    }
+    fn probe_speaker_chime(
+        &self,
+        req: SpeakerProbeChimeRequest,
+    ) -> BoxFuture<'_, Result<(), BackendError>> {
+        Box::pin(async move { self.default_room().await.probe_speaker_chime(req).await })
+    }
+    fn pair_local_output(
+        &self,
+        req: LocalOutputPairRequest,
+    ) -> BoxFuture<'_, Result<SpeakerPairResponse, BackendError>> {
+        Box::pin(async move { self.default_room().await.pair_local_output(req).await })
+    }
+    fn provision_noise_endpoint(
+        &self,
+        req: NoiseEndpointProvisionRequest,
+    ) -> BoxFuture<'_, Result<NoiseEndpointProvisionResponse, BackendError>> {
+        Box::pin(async move {
+            let res = self.default_room().await.provision_noise_endpoint(req).await;
+            if res.is_ok() {
+                self.refresh_noise_hub_map().await;
+            }
+            res
+        })
+    }
+}

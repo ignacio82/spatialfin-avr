@@ -1,5 +1,7 @@
+use crate::ma_bridge::MusicAssistantClientConfig;
 use crate::sendspin_ws::{SendspinWsEndpointConfig, DEFAULT_WS_FIXED_HW_DELAY_US};
 use avr_protocol::ssrf::SsrfPolicy;
+use avr_protocol::RedactedSecret;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
@@ -14,6 +16,7 @@ pub struct AvrConfig {
     pub advertised_host: String,
     pub use_tls: bool,
     pub sendspin_ws_targets: Vec<SendspinWsEndpointConfig>,
+    pub music_assistant: Option<MusicAssistantClientConfig>,
 }
 
 /// Parses `SPATIALFIN_AVR_SENDSPIN_WS_TARGETS` formatted as
@@ -93,6 +96,24 @@ impl AvrConfig {
         let sendspin_ws_targets = std::env::var("SPATIALFIN_AVR_SENDSPIN_WS_TARGETS")
             .map(|v| parse_sendspin_ws_targets_env(&v))
             .unwrap_or_default();
+        let music_assistant = std::env::var("SPATIALFIN_AVR_MA_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|base_url| {
+                let token = std::env::var("SPATIALFIN_AVR_MA_TOKEN")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(RedactedSecret::new);
+                let auto_resume = std::env::var("SPATIALFIN_AVR_MA_AUTO_RESUME")
+                    .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+                    .unwrap_or(false);
+                MusicAssistantClientConfig {
+                    base_url,
+                    token,
+                    auto_resume,
+                }
+            });
 
         Self {
             port,
@@ -105,6 +126,7 @@ impl AvrConfig {
             advertised_host,
             use_tls,
             sendspin_ws_targets,
+            music_assistant,
         }
     }
 

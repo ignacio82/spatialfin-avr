@@ -1,5 +1,6 @@
 use crate::dsp::{
-    DriftMicroResampler, RoomEqProfile, TheaterDspEngine, VideoDriftController, DSP_BLOCK_FRAMES,
+    DriftMicroResampler, RoomEqProfile, TheaterDspEngine, UpmixMode, VideoDriftController,
+    DSP_BLOCK_FRAMES,
 };
 use crate::ingest::{open_audio_source_stream_blocking, IngestPacket, RangeReaderConfig, DEFAULT_RANGE_SKIP_THRESHOLD_BYTES};
 use crate::sendspin::SendspinLiveHub;
@@ -11,7 +12,7 @@ use avr_protocol::{
     DEFAULT_SENDSPIN_BUFFER_US,
 };
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -19,11 +20,12 @@ use tracing::{info, warn};
 
 const FADE_IN_FRAMES: usize = 1_440; // 30 ms at 48 kHz
 
-/// Lock-free runtime parameters shared between `AvrDaemonBackend` RPCs and `spatialfin-dsp-rt`.
+/// Lock-free runtime parameters shared between `RoomBackend` RPCs and `spatialfin-dsp-rt`.
 pub struct LiveRuntimeControl {
     master_volume_bits: AtomicU64,
     muted: AtomicBool,
     eq_bypass: AtomicBool,
+    upmix_mode: AtomicU8,
     target_ppm_bits: AtomicU64,
 }
 
@@ -33,6 +35,7 @@ impl LiveRuntimeControl {
             master_volume_bits: AtomicU64::new(master_volume.to_bits()),
             muted: AtomicBool::new(muted),
             eq_bypass: AtomicBool::new(eq_bypass),
+            upmix_mode: AtomicU8::new(UpmixMode::Native as u8),
             target_ppm_bits: AtomicU64::new(0.0_f64.to_bits()),
         }
     }
@@ -47,15 +50,20 @@ impl LiveRuntimeControl {
         self.eq_bypass.store(bypass, Ordering::Relaxed);
     }
 
+    pub fn set_upmix_mode(&self, mode: UpmixMode) {
+        self.upmix_mode.store(mode as u8, Ordering::Relaxed);
+    }
+
     pub fn set_target_ppm(&self, ppm: f64) {
         self.target_ppm_bits.store(ppm.to_bits(), Ordering::Relaxed);
     }
 
-    pub fn snapshot(&self) -> (f64, bool, bool, f64) {
+    pub fn snapshot(&self) -> (f64, bool, bool, UpmixMode, f64) {
         (
             f64::from_bits(self.master_volume_bits.load(Ordering::Relaxed)),
             self.muted.load(Ordering::Relaxed),
             self.eq_bypass.load(Ordering::Relaxed),
+            UpmixMode::from_u8(self.upmix_mode.load(Ordering::Relaxed)),
             f64::from_bits(self.target_ppm_bits.load(Ordering::Relaxed)),
         )
     }
@@ -172,6 +180,7 @@ fn run_pipeline_loop(params: PipelineLaunchParams, stop: Arc<AtomicBool>, launch
     });
 
     let mut renderer: Box<dyn SpatialRenderer> = if params.source_codec.eq_ignore_ascii_case("truehd")
+        || source.codec_name().eq_ignore_ascii_case("truehd")
     {
         Box::new(TrueHdAtmosRenderer::new(
             params.room_profile.layout.clone(),
@@ -189,8 +198,10 @@ fn run_pipeline_loop(params: PipelineLaunchParams, stop: Arc<AtomicBool>, launch
         params.eq_profile.clone(),
         params.max_safe_volume,
     );
-    dsp.set_volume(params.master_volume, params.muted);
-    dsp.set_eq_bypass(params.eq_bypass);
+    let (init_vol, init_muted, init_eq_bypass, init_upmix, _) = live_control.snapshot();
+    dsp.set_volume(init_vol, init_muted);
+    dsp.set_eq_bypass(init_eq_bypass);
+    dsp.set_upmix_mode(init_upmix);
 
     let mut resampler = DriftMicroResampler::new();
     let mut eof_reached = false;
@@ -204,15 +215,16 @@ fn run_pipeline_loop(params: PipelineLaunchParams, stop: Arc<AtomicBool>, launch
     };
 
     info!(
-        "spatialfin-dsp-rt streaming codec={} start_pts_us={} t_dac_0_us={} peers={}",
+        "spatialfin-dsp-rt streaming codec={} mode={} start_pts_us={} t_dac_0_us={} peers={}",
         source.codec_name(),
+        renderer.status().renderer_mode,
         params.start_pts_us,
         params.t_dac_0_avr_us,
         params.live_hub.connected_peer_count()
     );
 
     while !stop.load(Ordering::SeqCst) {
-        let (_, _, _, target_ppm) = live_control.snapshot();
+        let (_, _, _, _, target_ppm) = live_control.snapshot();
 
         while !eof_reached && !resampler.can_pull_480() {
             // Re-check stop flag between network decodes
@@ -221,14 +233,40 @@ fn run_pipeline_loop(params: PipelineLaunchParams, stop: Arc<AtomicBool>, launch
             }
             match source.next_chunk_48k() {
                 Ok(Some(chunk)) => {
-                    let pkt = IngestPacket::DecodedPcm {
-                        pts_us: chunk.pts_us,
-                        sample_rate_hz: chunk.sample_rate_hz,
-                        channels: chunk.channels,
-                        interleaved: chunk.interleaved_48k,
-                    };
-                    if let Ok(logical) = renderer.render(&pkt) {
-                        resampler.push_block(&logical);
+                    let mut pushed_atmos = false;
+                    if !chunk.raw_truehd_packets.is_empty() && !renderer.status().fallback_active {
+                        for (pkt_pts, data, is_major_sync) in chunk.raw_truehd_packets {
+                            let raw_pkt = IngestPacket::Compressed {
+                                codec: "truehd".to_string(),
+                                pts_us: pkt_pts,
+                                data,
+                                is_major_sync,
+                            };
+                            if let Ok(logical) = renderer.render(&raw_pkt) {
+                                if !renderer.status().fallback_active && logical.frames > 0 {
+                                    resampler.push_block(&logical);
+                                    pushed_atmos = true;
+                                }
+                            }
+                            if renderer.status().fallback_active {
+                                warn!(
+                                    "TrueHD Atmos renderer failed over to FFmpeg PCM bed: {:?}",
+                                    renderer.status().fallback_reason
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    if !pushed_atmos {
+                        let pkt = IngestPacket::DecodedPcm {
+                            pts_us: chunk.pts_us,
+                            sample_rate_hz: chunk.sample_rate_hz,
+                            channels: chunk.channels,
+                            interleaved: chunk.interleaved_48k,
+                        };
+                        if let Ok(logical) = renderer.render(&pkt) {
+                            resampler.push_block(&logical);
+                        }
                     }
                 }
                 Ok(None) => {
@@ -261,9 +299,10 @@ fn run_pipeline_loop(params: PipelineLaunchParams, stop: Arc<AtomicBool>, launch
             fade_samples_done = (fade_samples_done + block.frames).min(FADE_IN_FRAMES);
         }
 
-        let (vol, muted, eq_bypass, _) = live_control.snapshot();
+        let (vol, muted, eq_bypass, upmix_mode, _) = live_control.snapshot();
         dsp.set_volume(vol, muted);
         dsp.set_eq_bypass(eq_bypass);
+        dsp.set_upmix_mode(upmix_mode);
 
         let processed = dsp.process_block(&block);
         let play_at_avr_us = params.t_dac_0_avr_us + block_idx * 10_000;
