@@ -23,6 +23,14 @@ pub struct ActivePipelineHandle {
 }
 
 impl ActivePipelineHandle {
+    /// Signals the pipeline thread to exit without blocking the caller (used on hot RPC paths
+    /// such as `playback.ready` / `playback.pause` / `playback.stall` so `T_play` lead budgets
+    /// are never stalled by an in-flight HTTP Range read).
+    pub fn cancel(mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        self.thread.take();
+    }
+
     pub fn stop(mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         if let Some(h) = self.thread.take() {

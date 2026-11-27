@@ -183,7 +183,8 @@ impl AvrDaemonBackend {
                 }
             }
 
-            if released.is_some() {
+            if let Some((ref sid, reason)) = released {
+                warn!("Watchdog releasing session_id={} reason={}", sid, reason);
                 if let Some(p) = g.active_pipeline.take() {
                     p.stop();
                 }
@@ -451,6 +452,10 @@ impl ControlPlaneBackend for AvrDaemonBackend {
             }
             g.dsp.drift.reset();
             let codec = req.source_codec.unwrap_or_else(|| "flac".to_string());
+            info!(
+                "session.start accepted session_id={} client_id={} codec={} target_pts_us={} force_takeover={}",
+                session_id, client_id, codec, req.target_pts_us, req.force_takeover
+            );
             g.active_session = Some(ActiveCinemaSession {
                 session_id,
                 _owner_client_id: client_id,
@@ -506,6 +511,7 @@ impl ControlPlaneBackend for AvrDaemonBackend {
                 p.stop();
             }
             if let Some(mut s) = g.active_session.take() {
+                info!("session.stop session_id={} reason={}", s.session_id, _req.reason);
                 s.jellyfin_token = None;
             }
             g.sendspin.stream_clear_all();
@@ -546,6 +552,8 @@ impl ControlPlaneBackend for AvrDaemonBackend {
             s.barrier_seq = req.barrier_seq;
             s.target_pts_us = req.target_pts_us;
             s.state = "priming".to_string();
+            s.last_heartbeat = Instant::now();
+            s.paused_since = None;
             if let Some(url) = req.stream_url {
                 s.stream_url = url;
             }
@@ -573,7 +581,6 @@ impl ControlPlaneBackend for AvrDaemonBackend {
     ) -> BoxFuture<'_, Result<PlaybackReadyOkPayload, BackendError>> {
         Box::pin(async move {
             let mut g = self.inner.lock().await;
-            let now_us = clock_boottime_us();
             let dsp_delay_us = g.dsp.dsp_group_delay_us();
             let layout = g.persisted.room_profile.layout.clone();
             let Some(ref mut s) = g.active_session else {
@@ -599,9 +606,15 @@ impl ControlPlaneBackend for AvrDaemonBackend {
             }
             s.barrier_seq = req.barrier_seq;
             s.state = "playing".to_string();
+            s.last_heartbeat = Instant::now();
+            s.paused_since = None;
             let codec = s.source_codec.clone();
             let is_truehd = codec.eq_ignore_ascii_case("truehd");
 
+            if let Some(prev) = g.active_pipeline.take() {
+                prev.cancel();
+            }
+            let now_us = clock_boottime_us();
             let (_t_dac_0, t_play_avr_us, breakdown) = compute_causal_launch(
                 now_us,
                 40_000,
@@ -639,10 +652,11 @@ impl ControlPlaneBackend for AvrDaemonBackend {
                     live_hub: self.live_hub.clone(),
                 }
             };
-            if let Some(prev) = g.active_pipeline.take() {
-                prev.stop();
-            }
             g.active_pipeline = Some(spawn_session_pipeline(launch_params));
+            info!(
+                "playback.ready session_id={} barrier_seq={} actual_pts_us={} t_play_avr_us={} codec={} layout={}",
+                session_id, req.barrier_seq, req.actual_pts_us, t_play_avr_us, codec, layout
+            );
 
             Ok(PlaybackReadyOkPayload {
                 barrier_seq: req.barrier_seq,
@@ -671,11 +685,12 @@ impl ControlPlaneBackend for AvrDaemonBackend {
             if let Some(ref mut s) = g.active_session {
                 if s.session_id == session_id {
                     s.state = "paused".to_string();
+                    s.last_heartbeat = Instant::now();
                     s.paused_since = Some(Instant::now());
                 }
             }
             if let Some(p) = g.active_pipeline.take() {
-                p.stop();
+                p.cancel();
             }
             if req.flush {
                 g.sendspin.stream_clear_all();
@@ -698,10 +713,11 @@ impl ControlPlaneBackend for AvrDaemonBackend {
             if let Some(ref mut s) = g.active_session {
                 if s.session_id == session_id {
                     s.state = "stalled".to_string();
+                    s.last_heartbeat = Instant::now();
                 }
             }
             if let Some(p) = g.active_pipeline.take() {
-                p.stop();
+                p.cancel();
             }
             g.sendspin.stream_clear_all();
             self.live_hub.broadcast_stream_clear();
@@ -718,10 +734,11 @@ impl ControlPlaneBackend for AvrDaemonBackend {
             let now_us = clock_boottime_us();
             let resync = {
                 let mut g = self.inner.lock().await;
-                let Some(ref s) = g.active_session else { return };
+                let Some(ref mut s) = g.active_session else { return };
                 if s.session_id != session_id || payload.barrier_seq != s.barrier_seq {
                     return;
                 }
+                s.last_heartbeat = Instant::now();
                 let (drift_us, _ppm, emit) = g.dsp.drift.on_video_timing(
                     payload.media_pts_us,
                     payload.visible_avr_us,
@@ -1113,21 +1130,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
 
     let mut sendspin = SendspinDownstreamBridge::new(cfg.sendspin_port);
-    // Register logical endpoints from persisted room profile
-    let mut grouped: BTreeMap<String, (String, Vec<(String, u32)>)> = BTreeMap::new();
-    for sp in &persisted.room_profile.speakers {
-        let entry = grouped
-            .entry(sp.client_id.clone())
-            .or_insert_with(|| (sp.transport_tier.clone(), Vec::new()));
-        entry.1.push((sp.role.clone(), sp.channel_index));
-    }
-    for (client_id, (tier, roles)) in grouped {
-        sendspin.register_endpoint(DownstreamEndpoint::new(
-            client_id.clone(),
-            client_id,
-            tier,
-            roles,
-        ));
+    // Register only Sendspin endpoints that have been provisioned in sendspin_keys.json.
+    // On a fresh/unprovisioned install (no paired physical sinks yet), sendspin stays empty so
+    // dry-run/standalone theater sessions work while still enforcing critical front-stage online
+    // checks once real FL/FC/FR sinks are provisioned via `spatialfin-avr sendspin-pair`.
+    {
+        let keys_guard = keys.read().await;
+        let provisioned_ids: std::collections::HashSet<&str> = keys_guard
+            .endpoints
+            .iter()
+            .map(|e| e.client_id.as_str())
+            .collect();
+        let mut grouped: BTreeMap<String, (String, Vec<(String, u32)>)> = BTreeMap::new();
+        for sp in &persisted.room_profile.speakers {
+            if !provisioned_ids.contains(sp.client_id.as_str()) {
+                continue;
+            }
+            let entry = grouped
+                .entry(sp.client_id.clone())
+                .or_insert_with(|| (sp.transport_tier.clone(), Vec::new()));
+            entry.1.push((sp.role.clone(), sp.channel_index));
+        }
+        for (client_id, (tier, roles)) in grouped {
+            let mut ep = DownstreamEndpoint::new(client_id.clone(), client_id, tier, roles);
+            ep.online = false;
+            sendspin.register_endpoint(ep);
+        }
     }
 
     let active_eq = RoomEqProfile::default();

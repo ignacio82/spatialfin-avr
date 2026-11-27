@@ -15,7 +15,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 pub async fn ws_upgrade_handler(
     State(state): State<Arc<ControlPlaneState>>,
@@ -48,6 +48,7 @@ async fn handle_ws_connection(
     authenticated_client_id: String,
     socket: WebSocket,
 ) {
+    info!("Theater WS connected client_id={}", authenticated_client_id);
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut events_rx = state.ws_events_tx.subscribe();
 
@@ -118,6 +119,7 @@ async fn handle_ws_connection(
     }
 
     state.ws_observer_count.fetch_sub(1, Ordering::SeqCst);
+    info!("Theater WS disconnected client_id={}", authenticated_client_id);
 }
 
 fn rpc_ok(id: Option<String>, session_id: Option<String>, payload: Value) -> WsEnvelope {
@@ -138,6 +140,12 @@ fn rpc_err(
     message: impl Into<String>,
     retryable: bool,
 ) -> WsEnvelope {
+    let code_str = code.into();
+    let msg_str = message.into();
+    warn!(
+        "Theater WS rpc.error code={} session_id={:?} retryable={} message={}",
+        code_str, session_id, retryable, msg_str
+    );
     WsEnvelope {
         v: PROTOCOL_VERSION,
         msg_type: "rpc.error".to_string(),
@@ -145,8 +153,8 @@ fn rpc_err(
         session_id,
         ts_us: clock_boottime_us(),
         payload: serde_json::to_value(RpcErrorPayload {
-            code: code.into(),
-            message: message.into(),
+            code: code_str,
+            message: msg_str,
             retryable,
             details: None,
         })
@@ -365,8 +373,13 @@ async fn dispatch_text_frame(
                     ));
                 }
             };
+            let barrier_seq = req.barrier_seq;
             let res = state.backend.playback_stall(sid, req).await;
-            Some(map_backend_res(env.id, env.session_id, res.map(|()| json!({"stalled": true}))))
+            Some(map_backend_res(
+                env.id,
+                env.session_id,
+                res.map(|()| json!({"barrier_seq": barrier_seq, "flushed": true})),
+            ))
         }
         "playback.video_timing" => {
             if let (Some(sid), Ok(payload)) = (
