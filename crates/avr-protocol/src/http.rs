@@ -190,6 +190,7 @@ pub struct ControlPlaneState {
     pub advertised_port: u16,
     pub use_tls: bool,
     pub temp_dir: PathBuf,
+    pub local_admin_secret: Option<String>,
     pub ssrf_policy: SsrfPolicy,
     pub auth: Mutex<AuthManager>,
     pub backend: Arc<dyn ControlPlaneBackend>,
@@ -266,10 +267,24 @@ async fn info_handler(
 
 async fn pair_pin_handler(
     State(state): State<Arc<ControlPlaneState>>,
+    extensions: axum::http::Extensions,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = authorize_headers(&state, &headers).await {
-        return resp;
+    let peer_is_loopback = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().is_loopback())
+        .unwrap_or(false);
+    let local_admin_ok = peer_is_loopback
+        && state.local_admin_secret.as_deref().is_some_and(|expected| {
+            headers
+                .get("X-Avr-Local-Admin")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|got| !expected.is_empty() && got == expected)
+        });
+    if !local_admin_ok {
+        if let Err(resp) = authorize_headers(&state, &headers).await {
+            return resp;
+        }
     }
     let mut auth = state.auth.lock().await;
     match auth.arm_pin(&state.advertised_host, state.advertised_port, state.use_tls) {

@@ -1088,6 +1088,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut req = reqwest::Client::new().post(&url);
             if let Some(tok) = token {
                 req = req.header("Authorization", format!("Bearer {}", tok));
+            } else if let Ok(admin_secret) = std::fs::read_to_string(cfg.data_dir.join("admin_secret")) {
+                let trimmed = admin_secret.trim();
+                if !trimmed.is_empty() {
+                    req = req.header("X-Avr-Local-Admin", trimmed);
+                }
             }
             let resp = req.send().await?;
             println!("{}", resp.text().await?);
@@ -1202,12 +1207,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         env!("CARGO_PKG_VERSION"),
     );
 
+    let admin_secret = format!("adm-{}", uuid::Uuid::new_v4().simple());
+    let _ = spatialfin_avr::storage::atomic_write_0600(
+        &cfg.data_dir.join("admin_secret"),
+        admin_secret.as_bytes(),
+    );
+
     let state = Arc::new(ControlPlaneState {
         started_at: Instant::now(),
         advertised_host: cfg.advertised_host.clone(),
         advertised_port: cfg.port,
         use_tls: cfg.use_tls,
         temp_dir: cfg.data_dir.join("tmp"),
+        local_admin_secret: Some(admin_secret),
         ssrf_policy: cfg.ssrf_policy(),
         auth: Mutex::new(auth),
         backend: backend.clone(),
