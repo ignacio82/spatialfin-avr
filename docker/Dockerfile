@@ -42,6 +42,9 @@ ENV SPATIALFIN_AVR_PORT=1984 \
     SPATIALFIN_AVR_SENDSPIN_PORT=8937 \
     SPATIALFIN_AVR_DATA_DIR=/data \
     SPATIALFIN_AVR_ROOM_NAME="Living Room Theater" \
+    SPATIALFIN_AVR_USE_TLS=false \
+    SPATIALFIN_AVR_DISABLE_HTTP=false \
+    SPATIALFIN_AVR_CORS_ORIGINS="" \
     RUST_LOG=info
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

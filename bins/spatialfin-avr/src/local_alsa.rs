@@ -5,9 +5,39 @@ use crate::sendspin::SendspinLiveHub;
 use avr_protocol::BUS_SAMPLE_RATE_HZ;
 use avr_protocol::LocalAudioOutputDevice;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "alsa-native")]
+use std::collections::HashMap;
+#[cfg(feature = "alsa-native")]
+use std::sync::OnceLock;
 use std::sync::Arc;
 use tokio::sync::{watch, Mutex};
 use tracing::{info, warn};
+
+/// Startup/idle-probed ALSA capability cache so active playback (`EBUSY`) serves cached
+/// formats/channels with `in_use = true` instead of emitting false 2-channel ARC warnings.
+#[cfg(feature = "alsa-native")]
+fn alsa_capabilities_cache() -> &'static std::sync::Mutex<HashMap<String, LocalAudioOutputDevice>> {
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<String, LocalAudioOutputDevice>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Pure helper computing an HDMI 2-channel ARC capability warning only when a clean hardware
+/// probe confirmed `max_channels <= 2`.
+pub fn compute_alsa_capability_warning(
+    kind: &str,
+    max_channels: u32,
+    probe_succeeded: bool,
+) -> Option<String> {
+    if probe_succeeded && kind.eq_ignore_ascii_case("hdmi") && max_channels <= 2 {
+        Some(
+            "HDMI output currently advertises stereo (2-channel) PCM only. Enable eARC or multi-channel LPCM passthrough on your TV/soundbar for 5.1/7.1 audio."
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
 
 pub const DEFAULT_LOCAL_ALSA_HW_DELAY_US: i64 = 12_000;
 
@@ -30,6 +60,7 @@ pub struct LocalAlsaOutputConfig {
 /// - 2ch: `FL, FR`
 /// - 6ch (5.1): `FL, FR, SL/BL, SR/BR, FC, LFE`
 /// - 8ch (7.1): `FL, FR, BL, BR, FC, LFE, SL, SR`
+///
 /// Falls back to identity channel order for custom/non-standard role combinations.
 pub fn compute_alsa_channel_remap(roles: &[String], dst_channels: usize) -> Vec<Option<usize>> {
     let dst = dst_channels.max(1);
@@ -81,11 +112,11 @@ pub fn compute_alsa_channel_remap(roles: &[String], dst_channels: usize) -> Vec<
     }
 
     // Identity / mono-to-stereo duplication fallback
-    for c in 0..dst {
+    for (c, slot) in map.iter_mut().enumerate().take(dst) {
         if c < roles.len() {
-            map[c] = Some(c);
+            *slot = Some(c);
         } else if roles.len() == 1 {
-            map[c] = Some(0);
+            *slot = Some(0);
         }
     }
     map
@@ -191,10 +222,17 @@ pub async fn discover_local_alsa_outputs() -> (bool, Vec<LocalAudioOutputDevice>
 fn discover_local_alsa_outputs_blocking() -> (bool, Vec<LocalAudioOutputDevice>) {
     use alsa::card::Iter as CardIter;
     use alsa::ctl::{Ctl, DeviceIter};
-    use alsa::pcm::{HwParams, PCM};
+    use alsa::pcm::{Format, HwParams, PCM};
     use alsa::Direction;
 
+    let cached_snapshot: HashMap<String, LocalAudioOutputDevice> = alsa_capabilities_cache()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
     let mut devices = Vec::new();
+    let mut freshly_probed: Vec<LocalAudioOutputDevice> = Vec::new();
+
     for card_res in CardIter::new() {
         let Ok(card) = card_res else { continue };
         let card_idx = card.get_index();
@@ -218,30 +256,105 @@ fn discover_local_alsa_outputs_blocking() -> (bool, Vec<LocalAudioOutputDevice>)
             let device_id = format!("plughw:{card_idx},{dev_idx}");
             let hw_probe_id = format!("hw:{card_idx},{dev_idx}");
 
-            // Non-blocking hardware probe to inspect channel range (HDMI often supports 2..8 ch)
-            let (min_ch, max_ch) = match PCM::new(&hw_probe_id, Direction::Playback, true) {
-                Ok(pcm) => match HwParams::any(&pcm) {
-                    Ok(hwp) => {
-                        let lo = hwp.get_channels_min().unwrap_or(2).clamp(1, 12);
-                        let hi = hwp.get_channels_max().unwrap_or(2).clamp(lo, 12);
-                        (lo, hi)
+            // Non-blocking hardware probe to inspect formats and channel range.
+            // If the device is actively playing (`EBUSY`), serve startup-cached capabilities
+            // with `in_use = true` rather than emitting a false 2-ch ARC warning.
+            let dev = match PCM::new(&hw_probe_id, Direction::Playback, true) {
+                Ok(pcm) => {
+                    let (min_ch, max_ch, probe_ok) = match HwParams::any(&pcm) {
+                        Ok(hwp) => {
+                            let lo = hwp.get_channels_min().unwrap_or(2).clamp(1, 12);
+                            let hi = hwp.get_channels_max().unwrap_or(2).clamp(lo, 12);
+                            (lo, hi, true)
+                        }
+                        Err(_) => (2, if kind == "hdmi" { 8 } else { 2 }, false),
+                    };
+
+                    let mut supported_formats = Vec::new();
+                    for (label, fmt) in [
+                        ("S32LE", Format::s32()),
+                        ("S24_3LE", Format::s24_3()),
+                        ("S16LE", Format::s16()),
+                    ] {
+                        if let Ok(hwp) = HwParams::any(&pcm) {
+                            if hwp.test_format(fmt).is_ok() {
+                                supported_formats.push(label.to_string());
+                            }
+                        }
                     }
-                    Err(_) => (2, if kind == "hdmi" { 8 } else { 2 }),
-                },
-                Err(_) => (2, if kind == "hdmi" { 8 } else { 2 }),
+
+                    let mut supported_channel_counts = Vec::new();
+                    for ch in [2u32, 4, 6, 8] {
+                        if let Ok(hwp) = HwParams::any(&pcm) {
+                            if hwp.test_channels(ch).is_ok() {
+                                supported_channel_counts.push(ch);
+                            }
+                        }
+                    }
+                    let effective_max = supported_channel_counts
+                        .iter()
+                        .copied()
+                        .max()
+                        .unwrap_or(max_ch)
+                        .max(min_ch);
+                    let capability_warning =
+                        compute_alsa_capability_warning(&kind, effective_max, probe_ok);
+
+                    let probed = LocalAudioOutputDevice {
+                        device_id: device_id.clone(),
+                        name: format!("{} · {}", card_name.trim(), dev_name.trim()),
+                        card_index: card_idx,
+                        device_index: dev_idx,
+                        min_channels: min_ch,
+                        max_channels: effective_max,
+                        kind,
+                        assigned_room_id: None,
+                        assigned_roles: Vec::new(),
+                        supported_formats,
+                        supported_channel_counts,
+                        in_use: false,
+                        capability_warning,
+                    };
+                    if probe_ok {
+                        freshly_probed.push(probed.clone());
+                    }
+                    probed
+                }
+                Err(_) => {
+                    if let Some(mut cached) = cached_snapshot.get(&device_id).cloned() {
+                        cached.in_use = true;
+                        cached.assigned_room_id = None;
+                        cached.assigned_roles.clear();
+                        cached
+                    } else {
+                        LocalAudioOutputDevice {
+                            device_id,
+                            name: format!("{} · {}", card_name.trim(), dev_name.trim()),
+                            card_index: card_idx,
+                            device_index: dev_idx,
+                            min_channels: 2,
+                            max_channels: if kind == "hdmi" { 8 } else { 2 },
+                            kind,
+                            assigned_room_id: None,
+                            assigned_roles: Vec::new(),
+                            supported_formats: Vec::new(),
+                            supported_channel_counts: Vec::new(),
+                            in_use: true,
+                            capability_warning: None,
+                        }
+                    }
+                }
             };
 
-            devices.push(LocalAudioOutputDevice {
-                device_id,
-                name: format!("{} · {}", card_name.trim(), dev_name.trim()),
-                card_index: card_idx,
-                device_index: dev_idx,
-                min_channels: min_ch,
-                max_channels: max_ch,
-                kind,
-                assigned_room_id: None,
-                assigned_roles: Vec::new(),
-            });
+            devices.push(dev);
+        }
+    }
+
+    if !freshly_probed.is_empty() {
+        if let Ok(mut cache) = alsa_capabilities_cache().lock() {
+            for dev in freshly_probed {
+                cache.insert(dev.device_id.clone(), dev);
+            }
         }
     }
 
@@ -403,7 +516,7 @@ impl LocalAlsaOutputManager {
         {
             let _ = (hub, on_heartbeat);
             warn!("Local ALSA outputs configured, but spatialfin-avr was compiled without alsa-native");
-            return Vec::new();
+            Vec::new()
         }
 
         #[cfg(feature = "alsa-native")]
@@ -496,7 +609,7 @@ fn run_local_alsa_thread(
     use std::time::{Duration, Instant};
 
     let dst_channels: u32 = match cfg.roles.len() {
-        0 | 1 | 2 => 2,
+        0..=2 => 2,
         3..=6 => 6,
         _ => 8,
     };

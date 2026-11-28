@@ -9,19 +9,20 @@ use crate::calibration_tier2::{
     REF_CHIRP_DURATION_S,
 };
 use crate::dsp::{
-    compute_causal_launch, compute_room_timing_delays, RoomEqProfile, TheaterDspEngine, UpmixMode,
-    VideoDriftController,
+    compute_causal_launch, compute_logical_crossovers, compute_room_timing_delays, RoomEqProfile,
+    TheaterDspEngine, UpmixMode, VideoDriftController,
 };
 use crate::local_alsa::{
     discover_local_alsa_outputs, probe_local_alsa_chime, LocalAlsaOutputConfig,
     LocalAlsaOutputManager, DEFAULT_LOCAL_ALSA_HW_DELAY_US,
 };
 use crate::ma_bridge::{
-    pause_matching_ma_players, resume_ma_players, MusicAssistantClientConfig,
-    MusicAssistantHandoffAdapter,
+    normalized_ma_origin, pause_matching_ma_players, resume_ma_players, MaConfigSource,
+    MusicAssistantClientConfig, MusicAssistantHandoffAdapter, RuntimeMusicAssistantState,
 };
 use crate::runtime::{
-    spawn_session_pipeline, ActivePipelineHandle, LiveRuntimeControl, PipelineLaunchParams,
+    spawn_session_pipeline, ActivePipelineHandle, LiveRendererSnapshot, LiveRuntimeControl,
+    PipelineLaunchParams,
 };
 use crate::sendspin::{EndpointEvent, SendspinDownstreamBridge, SendspinLiveHub};
 use crate::sendspin_ws::{
@@ -29,14 +30,15 @@ use crate::sendspin_ws::{
     SendspinWsEndpointConfig, SendspinWsSessionManager, DEFAULT_WS_FIXED_HW_DELAY_US,
 };
 use crate::storage::{
-    default_coord_for_role, default_speaker, infer_layout_from_speakers, AvrStorage,
-    PersistedAvrState, PersistedRoomRecord, PersistedSendspinKeys, DEFAULT_ROOM_ID,
+    default_coord_for_role, default_room_master_volume, default_room_upmix_mode, default_speaker,
+    infer_layout_from_speakers, AvrStorage, PersistedAvrState, PersistedMusicAssistantConfig,
+    PersistedRoomRecord, PersistedSendspinKeys, DEFAULT_ROOM_ID,
 };
 use avr_protocol::auth::PairedClientRecord;
 use avr_protocol::http::{
     BackendError, BoxFuture, ControlPlaneBackend, UploadedBundleFiles, UploadedSweepFiles,
 };
-use avr_protocol::ssrf::SsrfPolicy;
+use avr_protocol::ssrf::{validate_stream_url_syntax, SsrfPolicy};
 use avr_protocol::{
     clock_boottime_us, default_advertised_codecs, AvrStatusResponse, CalibrationApplyRequest,
     CalibrationApplyResponse, CalibrationBundleResponse, CalibrationCenterSnapOkPayload,
@@ -44,11 +46,12 @@ use avr_protocol::{
     CalibrationLipSyncChirpPayload, CalibrationRevertResponse, CalibrationSweepAbortResponse,
     CalibrationSweepStartRequest, CalibrationSweepStartResponse, CalibrationSweepUploadResponse,
     CreateRoomRequest, DeleteRoomResponse, HelloOkPayload, LocalOutputPairRequest,
-    LocalOutputProbeChimeRequest, LocalOutputsDiscoverResponse, NoiseEndpointProvisionRequest,
-    NoiseEndpointProvisionResponse, PairedSpeakerEndpointInfo, PlaybackLoadOkPayload,
-    PlaybackLoadRequest, PlaybackPauseOkPayload, PlaybackPauseRequest, PlaybackReadyOkPayload,
-    PlaybackReadyRequest, PlaybackResyncRequiredPayload, PlaybackStallRequest,
-    PlaybackVideoTimingPayload, RedactedSecret, RoomProfileResponse, RoomProfileUpdatedPayload,
+    LocalOutputProbeChimeRequest, LocalOutputsDiscoverResponse, MusicAssistantSettingsRequest,
+    MusicAssistantSettingsResponse, NoiseEndpointProvisionRequest, NoiseEndpointProvisionResponse,
+    PairedSpeakerEndpointInfo, PlaybackLoadOkPayload, PlaybackLoadRequest, PlaybackPauseOkPayload,
+    PlaybackPauseRequest, PlaybackReadyOkPayload, PlaybackReadyRequest,
+    PlaybackResyncRequiredPayload, PlaybackStallRequest, PlaybackVideoTimingPayload,
+    RedactedSecret, RoomControlsUpdateRequest, RoomProfileResponse, RoomProfileUpdatedPayload,
     RoomSetEqBypassOkPayload, RoomSetEqBypassRequest, RoomSetUpmixModeOkPayload,
     RoomSetUpmixModeRequest, RoomSetVolumeOkPayload, RoomSetVolumeRequest, RoomSpeakerConfig,
     RoomStateChangedPayload, RoomSummary, RoomsListResponse, SessionHeartbeatPayload,
@@ -111,11 +114,74 @@ pub struct SharedServerState {
     pub sendspin_port: u16,
     pub storage: AvrStorage,
     pub persisted_state: Mutex<PersistedAvrState>,
+    pub pending_room_saves: std::sync::Mutex<HashMap<String, PersistedRoomRecord>>,
+    pub save_notify: Arc<tokio::sync::Notify>,
     pub keys: Arc<RwLock<PersistedSendspinKeys>>,
     pub ssrf_policy: SsrfPolicy,
     pub claims: Arc<ResourceClaimRegistry>,
     pub noise_hub_map: Arc<std::sync::RwLock<HashMap<String, SendspinLiveHub>>>,
-    pub music_assistant: Option<MusicAssistantClientConfig>,
+    pub music_assistant: Arc<RwLock<RuntimeMusicAssistantState>>,
+}
+
+impl SharedServerState {
+    fn drain_pending_room_saves(&self) -> HashMap<String, PersistedRoomRecord> {
+        let mut guard = self.pending_room_saves.lock().unwrap();
+        std::mem::take(&mut *guard)
+    }
+
+    fn apply_record_to_state(st: &mut PersistedAvrState, record: PersistedRoomRecord) {
+        if let Some(slot) = st.rooms.iter_mut().find(|r| r.room_id == record.room_id) {
+            *slot = record;
+        } else {
+            st.rooms.push(record);
+        }
+    }
+
+    fn merge_pending_into_locked(&self, st: &mut PersistedAvrState) -> bool {
+        let pending = self.drain_pending_room_saves();
+        if pending.is_empty() {
+            return false;
+        }
+        for (_, rec) in pending {
+            // Only apply if the room still exists in persisted state (never resurrect deleted rooms).
+            if let Some(slot) = st.rooms.iter_mut().find(|r| r.room_id == rec.room_id) {
+                *slot = rec;
+            }
+        }
+        true
+    }
+
+    /// Persists `record` immediately via the single serialized `avr_state.json` writer,
+    /// coalescing any other queued debounced room snapshots in the same atomic rename.
+    pub async fn persist_room_now(&self, record: PersistedRoomRecord) {
+        let rid = record.room_id.clone();
+        let mut st = self.persisted_state.lock().await;
+        let _ = self.merge_pending_into_locked(&mut st);
+        Self::apply_record_to_state(&mut st, record);
+        if let Err(e) = self.storage.sync_legacy_mirror_and_save(&mut st) {
+            warn!("Failed saving room '{}' state: {}", rid, e);
+        }
+    }
+
+    /// Queues a room snapshot for coalesced `500 ms` persistence (used for rapid volume drags).
+    pub fn enqueue_debounced_room_save(&self, record: PersistedRoomRecord) {
+        {
+            let mut guard = self.pending_room_saves.lock().unwrap();
+            guard.insert(record.room_id.clone(), record);
+        }
+        self.save_notify.notify_one();
+    }
+
+    /// Flushes any queued debounced room snapshots to disk immediately (used by the 500 ms
+    /// coalescing worker and the `SIGTERM`/`SIGINT` shutdown barrier).
+    pub async fn flush_pending_room_saves(&self) {
+        let mut st = self.persisted_state.lock().await;
+        if self.merge_pending_into_locked(&mut st) {
+            if let Err(e) = self.storage.sync_legacy_mirror_and_save(&mut st) {
+                warn!("Failed flushing coalesced room state: {}", e);
+            }
+        }
+    }
 }
 
 struct ActiveCinemaSession {
@@ -161,9 +227,17 @@ pub struct RoomBackend {
     ws_manager: Arc<SendspinWsSessionManager>,
     local_alsa: Arc<LocalAlsaOutputManager>,
     live_control: Arc<LiveRuntimeControl>,
+    live_renderer: Arc<LiveRendererSnapshot>,
     shared_drift: Arc<std::sync::Mutex<VideoDriftController>>,
     inner: Arc<Mutex<RoomInner>>,
     pub ws_tx: broadcast::Sender<WsEnvelope>,
+}
+
+fn sanitize_persisted_upmix_mode(raw: &str) -> String {
+    match raw {
+        "native" | "dts_height_upmix" | "all_channel_stereo" | "neural_height" => raw.to_string(),
+        _ => default_room_upmix_mode(),
+    }
 }
 
 impl RoomBackend {
@@ -174,11 +248,26 @@ impl RoomBackend {
     ) -> Arc<Self> {
         let active_eq = shared.storage.load_room_active_eq_profile(&record.room_id);
         let backup_eq = shared.storage.load_room_backup_eq_profile(&record.room_id);
-        let dsp = TheaterDspEngine::new(
+        let master_volume = if record.master_volume.is_finite() {
+            record.master_volume.clamp(0.0, DEFAULT_MAX_SAFE_VOLUME)
+        } else {
+            default_room_master_volume()
+        };
+        let muted = record.muted;
+        let eq_bypass = record.eq_bypass;
+        let upmix_mode = sanitize_persisted_upmix_mode(&record.upmix_mode);
+        let parsed_upmix = UpmixMode::from_str_name(&upmix_mode);
+        let crossovers = compute_logical_crossovers(&record.room_profile.speakers);
+
+        let mut dsp = TheaterDspEngine::new(
             &record.room_profile,
             active_eq.clone(),
             DEFAULT_MAX_SAFE_VOLUME,
         );
+        let (hydrated_vol, hydrated_muted) = dsp.set_volume(master_volume, muted);
+        dsp.set_eq_bypass(eq_bypass);
+        dsp.set_upmix_mode(parsed_upmix);
+
         let mut sendspin = SendspinDownstreamBridge::new(shared.sendspin_port);
         let names = Self::build_provisioned_names(
             keys_snapshot,
@@ -196,7 +285,14 @@ impl RoomBackend {
             live_hub: SendspinLiveHub::new(),
             ws_manager: Arc::new(SendspinWsSessionManager::new()),
             local_alsa: Arc::new(LocalAlsaOutputManager::new()),
-            live_control: Arc::new(LiveRuntimeControl::new(0.75, false, false)),
+            live_control: Arc::new(LiveRuntimeControl::new_with_mode(
+                hydrated_vol,
+                hydrated_muted,
+                eq_bypass,
+                parsed_upmix,
+                &crossovers,
+            )),
+            live_renderer: Arc::new(LiveRendererSnapshot::new()),
             shared_drift: Arc::new(std::sync::Mutex::new(VideoDriftController::default())),
             inner: Arc::new(Mutex::new(RoomInner {
                 room_profile: record.room_profile,
@@ -215,12 +311,16 @@ impl RoomBackend {
                 draft_eq_profile: None,
                 active_sweep: None,
                 tier2_draft: None,
-                master_volume: 0.75,
-                muted: false,
-                upmix_mode: "native".to_string(),
+                master_volume: hydrated_vol,
+                muted: hydrated_muted,
+                upmix_mode,
             })),
             ws_tx,
         })
+    }
+
+    pub fn live_renderer_snapshot(&self) -> Arc<LiveRendererSnapshot> {
+        self.live_renderer.clone()
     }
 
     fn build_provisioned_names(
@@ -357,15 +457,7 @@ impl RoomBackend {
     }
 
     async fn persist_room_record(&self, record: PersistedRoomRecord) {
-        let mut st = self.shared.persisted_state.lock().await;
-        if let Some(slot) = st.rooms.iter_mut().find(|r| r.room_id == self.room_id) {
-            *slot = record;
-        } else {
-            st.rooms.push(record);
-        }
-        if let Err(e) = self.shared.storage.sync_legacy_mirror_and_save(&mut st) {
-            warn!("Failed saving room '{}' state: {}", self.room_id, e);
-        }
+        self.shared.persist_room_now(record).await;
     }
 
     fn snapshot_record(&self, g: &RoomInner) -> PersistedRoomRecord {
@@ -375,6 +467,10 @@ impl RoomBackend {
             ws_endpoints: g.ws_endpoints.clone(),
             local_alsa_outputs: g.local_alsa_outputs.clone(),
             noise_client_ids: g.noise_client_ids.clone(),
+            master_volume: g.master_volume,
+            muted: g.muted,
+            eq_bypass: g.dsp.eq_bypass(),
+            upmix_mode: g.upmix_mode.clone(),
         }
     }
 
@@ -626,6 +722,7 @@ impl RoomBackend {
             });
             g.sendspin.stream_clear_all();
             self.live_hub.broadcast_stream_clear();
+            self.live_renderer.reset();
             g.ma_bridge.on_cinema_session_stop();
             sid
         };
@@ -684,9 +781,20 @@ impl RoomBackend {
                 }
                 g.sendspin.stream_clear_all();
                 self.live_hub.broadcast_stream_clear();
+                self.live_renderer.reset();
                 g.ma_bridge.on_cinema_session_stop();
             } else if let Some(ref s) = g.active_session {
                 let is_truehd = s.source_codec.eq_ignore_ascii_case("truehd");
+                let (live_mode, active_oamd_objects, fallback_active, fallback_reason) =
+                    self.live_renderer.read();
+                let renderer_mode = live_mode
+                    .unwrap_or(if is_truehd { "truehd_vbap" } else { "bed" })
+                    .to_string();
+                let chain_renderer = if renderer_mode == "truehd_vbap" {
+                    "truehd+vbap"
+                } else {
+                    "ffmpeg-bed"
+                };
                 let (drift_us, ppm) = self
                     .shared_drift
                     .lock()
@@ -697,15 +805,14 @@ impl RoomBackend {
                     avr_protocol::TelemetrySessionPayload {
                         state: s.state.clone(),
                         codec_active: s.source_codec.clone(),
-                        renderer_mode: if is_truehd { "truehd_vbap" } else { "bed" }.to_string(),
+                        renderer_mode,
                         active_decode_chain: format!(
                             "{} -> {}({}) -> rust-dsp -> sendspin",
-                            s.source_codec,
-                            if is_truehd { "truehd+vbap" } else { "ffmpeg-bed" },
-                            g.room_profile.layout
+                            s.source_codec, chain_renderer, g.room_profile.layout
                         ),
-                        fallback_active: false,
-                        fallback_reason: None,
+                        active_oamd_objects,
+                        fallback_active,
+                        fallback_reason: fallback_reason.map(str::to_string),
                         drift_us,
                         resampler_ppm: ppm,
                         dsp_group_delay_us: g.dsp.dsp_group_delay_us(),
@@ -879,24 +986,42 @@ impl ControlPlaneBackend for RoomBackend {
     fn status(&self) -> BoxFuture<'_, AvrStatusResponse> {
         Box::pin(async move {
             let g = self.inner.lock().await;
-            let (session_id, state, codec_active, renderer_mode, decode_chain) =
-                if let Some(ref s) = g.active_session {
-                    let is_truehd = s.source_codec.eq_ignore_ascii_case("truehd");
-                    (
-                        Some(s.session_id.clone()),
-                        s.state.clone(),
-                        Some(s.source_codec.clone()),
-                        Some(if is_truehd { "truehd_vbap" } else { "bed" }.to_string()),
-                        Some(format!(
-                            "{} -> {}({}) -> rust-dsp -> sendspin",
-                            s.source_codec,
-                            if is_truehd { "truehd+vbap" } else { "ffmpeg-bed" },
-                            g.room_profile.layout
-                        )),
-                    )
+            let (
+                session_id,
+                state,
+                codec_active,
+                renderer_mode,
+                decode_chain,
+                active_oamd_objects,
+                fallback_active,
+                fallback_reason,
+            ) = if let Some(ref s) = g.active_session {
+                let is_truehd = s.source_codec.eq_ignore_ascii_case("truehd");
+                let (live_mode, oamd_objects, fb_active, fb_reason) = self.live_renderer.read();
+                let mode_str = live_mode
+                    .unwrap_or(if is_truehd { "truehd_vbap" } else { "bed" })
+                    .to_string();
+                let chain_renderer = if mode_str == "truehd_vbap" {
+                    "truehd+vbap"
                 } else {
-                    (None, "idle".to_string(), None, None, None)
+                    "ffmpeg-bed"
                 };
+                (
+                    Some(s.session_id.clone()),
+                    s.state.clone(),
+                    Some(s.source_codec.clone()),
+                    Some(mode_str),
+                    Some(format!(
+                        "{} -> {}({}) -> rust-dsp -> sendspin",
+                        s.source_codec, chain_renderer, g.room_profile.layout
+                    )),
+                    oamd_objects,
+                    Some(fb_active),
+                    fb_reason.map(str::to_string),
+                )
+            } else {
+                (None, "idle".to_string(), None, None, None, None, None, None)
+            };
             let (drift_us, ppm) = self
                 .shared_drift
                 .lock()
@@ -908,6 +1033,9 @@ impl ControlPlaneBackend for RoomBackend {
                 codec_active,
                 renderer_mode,
                 active_decode_chain: decode_chain,
+                active_oamd_objects,
+                fallback_active,
+                fallback_reason,
                 drift_us,
                 resampler_ppm: ppm,
                 dsp_group_delay_us: g.dsp.dsp_group_delay_us(),
@@ -950,7 +1078,7 @@ impl ControlPlaneBackend for RoomBackend {
                 if let Some(ref im) = if_match {
                     if im.trim() != expected_etag && im.trim() != "*" {
                         return Err(BackendError::new(
-                            StatusCode::CONFLICT,
+                            StatusCode::PRECONDITION_FAILED,
                             "version_conflict",
                             format!("If-Match {} did not match current {}", im, expected_etag),
                         ));
@@ -990,6 +1118,8 @@ impl ControlPlaneBackend for RoomBackend {
                     .sync_from_room_profile(&profile.speakers, &names);
                 let eq_clone = g.active_eq_profile.clone();
                 g.dsp.swap_eq_profile(&profile, eq_clone);
+                self.live_control
+                    .set_crossovers_from_speakers(&profile.speakers);
                 let new_etag = format!("\"v{}\"", profile.room_profile_version);
                 let rec = self.snapshot_record(&g);
                 (profile, new_etag, rec)
@@ -1011,6 +1141,7 @@ impl ControlPlaneBackend for RoomBackend {
     fn on_clients_changed(&self, clients: Vec<PairedClientRecord>) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             let mut st = self.shared.persisted_state.lock().await;
+            let _ = self.shared.merge_pending_into_locked(&mut st);
             st.clients = clients;
             let _ = self.shared.storage.sync_legacy_mirror_and_save(&mut st);
         })
@@ -1070,7 +1201,8 @@ impl ControlPlaneBackend for RoomBackend {
 
             // Best-effort Music Assistant handoff: pause any active MA players matching this
             // room's speakers before connecting WS outputs so Sendspin slots are yielded cleanly.
-            let paused_ma_ids = if let Some(ref ma_cfg) = self.shared.music_assistant {
+            let ma_cfg_opt = self.shared.music_assistant.read().await.config.clone();
+            let paused_ma_ids = if let Some(ref ma_cfg) = ma_cfg_opt {
                 let mut hints: Vec<String> = vec![room_name.clone()];
                 for ws in &ws_endpoints {
                     hints.push(ws.client_id.clone());
@@ -1213,12 +1345,14 @@ impl ControlPlaneBackend for RoomBackend {
                 }
                 g.sendspin.stream_clear_all();
                 self.live_hub.broadcast_stream_clear();
+                self.live_renderer.reset();
                 let paused_ma = g.ma_bridge.on_cinema_session_stop();
                 (true, paused_ma)
             };
             if stopped {
                 self.disconnect_all_outputs().await;
-                if let Some(ref ma_cfg) = self.shared.music_assistant {
+                let ma_cfg_opt = self.shared.music_assistant.read().await.config.clone();
+                if let Some(ref ma_cfg) = ma_cfg_opt {
                     if !paused_ma.is_empty() {
                         let _ = resume_ma_players(ma_cfg, &self.shared.ssrf_policy, &paused_ma).await;
                     }
@@ -1274,6 +1408,7 @@ impl ControlPlaneBackend for RoomBackend {
             if let Some(p) = g.active_pipeline.take() {
                 p.stop();
             }
+            self.live_renderer.reset();
             g.sendspin.stream_clear_all();
             self.live_hub.broadcast_stream_clear();
             Ok(PlaybackLoadOkPayload {
@@ -1338,6 +1473,7 @@ impl ControlPlaneBackend for RoomBackend {
                 d.record_emitted(t_play_avr_us, req.actual_pts_us);
             }
             self.live_control.set_target_ppm(0.0);
+            self.live_renderer.reset();
 
             let launch_params = {
                 let Some(ref s) = g.active_session else {
@@ -1365,6 +1501,7 @@ impl ControlPlaneBackend for RoomBackend {
                     ssrf_policy: self.shared.ssrf_policy.clone(),
                     live_hub: self.live_hub.clone(),
                     live_control: Some(self.live_control.clone()),
+                    live_renderer: Some(self.live_renderer.clone()),
                     shared_drift: Some(self.shared_drift.clone()),
                 }
             };
@@ -1412,6 +1549,7 @@ impl ControlPlaneBackend for RoomBackend {
             if let Some(p) = g.active_pipeline.take() {
                 p.cancel();
             }
+            self.live_renderer.reset();
             if req.flush {
                 g.sendspin.stream_clear_all();
                 self.live_hub.broadcast_stream_clear();
@@ -1439,6 +1577,7 @@ impl ControlPlaneBackend for RoomBackend {
             if let Some(p) = g.active_pipeline.take() {
                 p.cancel();
             }
+            self.live_renderer.reset();
             g.sendspin.stream_clear_all();
             self.live_hub.broadcast_stream_clear();
             Ok(())
@@ -1500,14 +1639,21 @@ impl ControlPlaneBackend for RoomBackend {
         req: RoomSetVolumeRequest,
     ) -> BoxFuture<'_, Result<RoomSetVolumeOkPayload, BackendError>> {
         Box::pin(async move {
-            let (vol, muted, eq_bypass, upmix) = {
+            let (vol, muted, eq_bypass, upmix, muted_changed, record) = {
                 let mut g = self.inner.lock().await;
+                let prev_muted = g.muted;
                 let (v, m) = g.dsp.set_volume(req.volume, req.muted);
                 g.master_volume = v;
                 g.muted = m;
                 self.live_control.set_volume(v, m);
-                (v, m, g.dsp.eq_bypass(), g.upmix_mode.clone())
+                let rec = self.snapshot_record(&g);
+                (v, m, g.dsp.eq_bypass(), g.upmix_mode.clone(), m != prev_muted, rec)
             };
+            if muted_changed {
+                self.persist_room_record(record).await;
+            } else {
+                self.shared.enqueue_debounced_room_save(record);
+            }
             self.broadcast(
                 "room.state_changed",
                 None,
@@ -1531,12 +1677,14 @@ impl ControlPlaneBackend for RoomBackend {
         req: RoomSetEqBypassRequest,
     ) -> BoxFuture<'_, Result<RoomSetEqBypassOkPayload, BackendError>> {
         Box::pin(async move {
-            let (delay_us, vol, muted, upmix) = {
+            let (delay_us, vol, muted, upmix, record) = {
                 let mut g = self.inner.lock().await;
                 let d = g.dsp.set_eq_bypass(req.bypass);
                 self.live_control.set_eq_bypass(req.bypass);
-                (d, g.master_volume, g.muted, g.upmix_mode.clone())
+                let rec = self.snapshot_record(&g);
+                (d, g.master_volume, g.muted, g.upmix_mode.clone(), rec)
             };
+            self.persist_room_record(record).await;
             self.broadcast(
                 "room.state_changed",
                 None,
@@ -1571,14 +1719,16 @@ impl ControlPlaneBackend for RoomBackend {
                     format!("Unsupported upmix_mode '{}'", req.mode),
                 ));
             }
-            let (vol, muted, eq_bypass) = {
+            let (vol, muted, eq_bypass, record) = {
                 let mut g = self.inner.lock().await;
                 g.upmix_mode = req.mode.clone();
                 let parsed = UpmixMode::from_str_name(&req.mode);
                 g.dsp.set_upmix_mode(parsed);
                 self.live_control.set_upmix_mode(parsed);
-                (g.master_volume, g.muted, g.dsp.eq_bypass())
+                let rec = self.snapshot_record(&g);
+                (g.master_volume, g.muted, g.dsp.eq_bypass(), rec)
             };
+            self.persist_room_record(record).await;
             self.broadcast(
                 "room.state_changed",
                 None,
@@ -1593,6 +1743,86 @@ impl ControlPlaneBackend for RoomBackend {
             Ok(RoomSetUpmixModeOkPayload {
                 upmix_mode: req.mode,
             })
+        })
+    }
+
+    fn update_room_controls(
+        &self,
+        req: RoomControlsUpdateRequest,
+    ) -> BoxFuture<'_, Result<AvrStatusResponse, BackendError>> {
+        Box::pin(async move {
+            if let Some(v) = req.master_volume {
+                if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                    return Err(BackendError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_volume",
+                        format!("master_volume ({}) must be a finite number in [0.0, 1.0]", v),
+                    ));
+                }
+            }
+            if let Some(ref mode) = req.upmix_mode {
+                if mode != "native"
+                    && mode != "dts_height_upmix"
+                    && mode != "all_channel_stereo"
+                    && mode != "neural_height"
+                {
+                    return Err(BackendError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_upmix_mode",
+                        format!("Unsupported upmix_mode '{}'", mode),
+                    ));
+                }
+            }
+
+            let has_discrete_change =
+                req.muted.is_some() || req.eq_bypass.is_some() || req.upmix_mode.is_some();
+            let has_any_change = has_discrete_change || req.master_volume.is_some();
+
+            if has_any_change {
+                let (vol, muted, eq_bypass, upmix, record) = {
+                    let mut g = self.inner.lock().await;
+                    if req.master_volume.is_some() || req.muted.is_some() {
+                        let target_vol = req.master_volume.unwrap_or(g.master_volume);
+                        let target_muted = req.muted.unwrap_or(g.muted);
+                        let (v, m) = g.dsp.set_volume(target_vol, target_muted);
+                        g.master_volume = v;
+                        g.muted = m;
+                        self.live_control.set_volume(v, m);
+                    }
+                    if let Some(bypass) = req.eq_bypass {
+                        g.dsp.set_eq_bypass(bypass);
+                        self.live_control.set_eq_bypass(bypass);
+                    }
+                    if let Some(mode) = req.upmix_mode {
+                        let parsed = UpmixMode::from_str_name(&mode);
+                        g.upmix_mode = mode;
+                        g.dsp.set_upmix_mode(parsed);
+                        self.live_control.set_upmix_mode(parsed);
+                    }
+                    let rec = self.snapshot_record(&g);
+                    (g.master_volume, g.muted, g.dsp.eq_bypass(), g.upmix_mode.clone(), rec)
+                };
+
+                if has_discrete_change {
+                    self.persist_room_record(record).await;
+                } else {
+                    self.shared.enqueue_debounced_room_save(record);
+                }
+
+                self.broadcast(
+                    "room.state_changed",
+                    None,
+                    serde_json::to_value(RoomStateChangedPayload {
+                        master_volume: vol,
+                        muted,
+                        eq_bypass,
+                        upmix_mode: upmix,
+                    })
+                    .unwrap_or_else(|_| json!({})),
+                );
+            }
+
+            Ok(self.status().await)
         })
     }
 
@@ -1693,12 +1923,35 @@ impl ControlPlaneBackend for RoomBackend {
         Box::pin(async move {
             let (room_profile, has_active_session) = {
                 let g = self.inner.lock().await;
+                if g.active_sweep.is_some() {
+                    return Err(BackendError::new(
+                        StatusCode::CONFLICT,
+                        "calibration_busy",
+                        "Another calibration sweep is already active",
+                    ));
+                }
+                if g.active_session.is_some() && req.bypass_hw_delay {
+                    return Err(BackendError::new(
+                        StatusCode::CONFLICT,
+                        "session_active",
+                        "Stop active cinema playback before running lip-sync auto-calibration",
+                    ));
+                }
                 (g.room_profile.clone(), g.active_session.is_some())
             };
             self.ensure_outputs_connected_for_calibration().await?;
 
             let now_us = clock_boottime_us();
-            let first_us = req.start_avr_us.max(now_us + CALIBRATION_LEAD_US);
+            let requested_lead_in_ms = req
+                .lead_in_ms
+                .or(if req.bypass_hw_delay { Some(1_500) } else { None })
+                .unwrap_or(0)
+                .min(10_000);
+            let silence_lead_us = (requested_lead_in_ms as i64) * 1_000;
+            let timeline_base_us = now_us + CALIBRATION_LEAD_US;
+            let first_us = req
+                .start_avr_us
+                .max(timeline_base_us.saturating_add(silence_lead_us));
             let chirp =
                 generate_lipsync_chirp_signal(BUS_SAMPLE_RATE_HZ, &req.mode, req.gain_dbfs);
             let target_roles: Vec<String> = req
@@ -1716,14 +1969,31 @@ impl ControlPlaneBackend for RoomBackend {
 
             let mut scheduled_avr_us = Vec::with_capacity(req.repeat_count as usize);
             let mut signals = Vec::new();
+            let mut timeline_start_us = if silence_lead_us > 0 {
+                first_us.saturating_sub(silence_lead_us).max(timeline_base_us)
+            } else {
+                first_us
+            };
             let interval_us = (req.interval_ms as i64) * 1_000;
             for idx in 0..req.repeat_count {
                 let t_us = first_us + (idx as i64) * interval_us;
                 scheduled_avr_us.push(t_us);
                 for role in &target_roles {
+                    let hw_comp_us = if req.bypass_hw_delay {
+                        0
+                    } else {
+                        room_profile
+                            .speakers
+                            .iter()
+                            .find(|sp| sp.role.eq_ignore_ascii_case(role))
+                            .map(|sp| sp.fixed_hw_delay_us.clamp(0, 500_000))
+                            .unwrap_or(0)
+                    };
+                    let emit_at_us = t_us.saturating_sub(hw_comp_us);
+                    timeline_start_us = timeline_start_us.min(emit_at_us);
                     signals.push(TimedRoleSignal {
                         role: role.clone(),
-                        start_avr_us: t_us,
+                        start_avr_us: emit_at_us,
                         samples: chirp.clone(),
                     });
                 }
@@ -1732,7 +2002,7 @@ impl ControlPlaneBackend for RoomBackend {
             self.spawn_calibration_audio(
                 room_profile,
                 signals,
-                first_us,
+                timeline_start_us,
                 timeline_end_us,
                 !has_active_session,
                 !has_active_session,
@@ -2546,12 +2816,32 @@ impl MultiRoomAvrBackend {
 
     pub fn new_with_ma(
         storage: AvrStorage,
-        mut persisted: PersistedAvrState,
+        persisted: PersistedAvrState,
         keys: Arc<RwLock<PersistedSendspinKeys>>,
         ssrf_policy: SsrfPolicy,
         sendspin_port: u16,
         env_ws_targets: &[SendspinWsEndpointConfig],
         music_assistant: Option<MusicAssistantClientConfig>,
+    ) -> std::io::Result<Arc<Self>> {
+        Self::new_with_ma_state(
+            storage,
+            persisted,
+            keys,
+            ssrf_policy,
+            sendspin_port,
+            env_ws_targets,
+            RuntimeMusicAssistantState::from_env(music_assistant),
+        )
+    }
+
+    pub fn new_with_ma_state(
+        storage: AvrStorage,
+        mut persisted: PersistedAvrState,
+        keys: Arc<RwLock<PersistedSendspinKeys>>,
+        ssrf_policy: SsrfPolicy,
+        sendspin_port: u16,
+        env_ws_targets: &[SendspinWsEndpointConfig],
+        music_assistant: RuntimeMusicAssistantState,
     ) -> std::io::Result<Arc<Self>> {
         let keys_snapshot = keys
             .try_read()
@@ -2573,11 +2863,13 @@ impl MultiRoomAvrBackend {
             sendspin_port,
             storage,
             persisted_state: Mutex::new(persisted.clone()),
+            pending_room_saves: std::sync::Mutex::new(HashMap::new()),
+            save_notify: Arc::new(tokio::sync::Notify::new()),
             keys,
             ssrf_policy,
             claims: Arc::new(ResourceClaimRegistry::default()),
             noise_hub_map: Arc::new(std::sync::RwLock::new(HashMap::new())),
-            music_assistant,
+            music_assistant: Arc::new(RwLock::new(music_assistant)),
         });
 
         let mut room_map = HashMap::new();
@@ -2595,6 +2887,22 @@ impl MultiRoomAvrBackend {
             *m = noise_map;
         }
         let shared_noise_map = shared.noise_hub_map.clone();
+
+        // Spawn single coalescing flusher for debounced volume drags (500 ms window).
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let weak_shared = Arc::downgrade(&shared);
+            let notify = shared.save_notify.clone();
+            rt.spawn(async move {
+                loop {
+                    notify.notified().await;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let Some(s) = weak_shared.upgrade() else {
+                        break;
+                    };
+                    s.flush_pending_room_saves().await;
+                }
+            });
+        }
 
         Ok(Arc::new(Self {
             shared,
@@ -2682,6 +2990,7 @@ impl MultiRoomAvrBackend {
         for rb in rooms_snapshot {
             rb.shutdown_gracefully().await;
         }
+        self.shared.flush_pending_room_saves().await;
     }
 
     pub async fn default_ws_tx(&self) -> broadcast::Sender<WsEnvelope> {
@@ -2764,6 +3073,10 @@ impl ControlPlaneBackend for MultiRoomAvrBackend {
                 ws_endpoints: Vec::new(),
                 local_alsa_outputs: Vec::new(),
                 noise_client_ids: Vec::new(),
+                master_volume: default_room_master_volume(),
+                muted: false,
+                eq_bypass: false,
+                upmix_mode: default_room_upmix_mode(),
             };
             let keys_snapshot = self.shared.keys.read().await.clone();
             let rb = RoomBackend::from_record(record.clone(), self.shared.clone(), &keys_snapshot);
@@ -2774,6 +3087,7 @@ impl ControlPlaneBackend for MultiRoomAvrBackend {
             }
             {
                 let mut st = self.shared.persisted_state.lock().await;
+                let _ = self.shared.merge_pending_into_locked(&mut st);
                 st.rooms.push(record);
                 if let Err(e) = self.shared.storage.sync_legacy_mirror_and_save(&mut st) {
                     return Err(BackendError::new(
@@ -2804,6 +3118,7 @@ impl ControlPlaneBackend for MultiRoomAvrBackend {
                     *active = room_id.clone();
                 }
                 let mut st = self.shared.persisted_state.lock().await;
+                let _ = self.shared.merge_pending_into_locked(&mut st);
                 st.active_room_id = room_id.clone();
                 let _ = self.shared.storage.sync_legacy_mirror_and_save(&mut st);
             }
@@ -2849,6 +3164,7 @@ impl ControlPlaneBackend for MultiRoomAvrBackend {
             rb.shutdown_gracefully().await;
             {
                 let mut st = self.shared.persisted_state.lock().await;
+                let _ = self.shared.merge_pending_into_locked(&mut st);
                 st.rooms.retain(|r| r.room_id != room_id);
                 st.active_room_id = remaining_id.clone();
                 let _ = self.shared.storage.sync_legacy_mirror_and_save(&mut st);
@@ -2882,6 +3198,14 @@ impl ControlPlaneBackend for MultiRoomAvrBackend {
                 if let Some((rid, roles)) = assignments.get(&dev.device_id) {
                     dev.assigned_room_id = Some(rid.clone());
                     dev.assigned_roles = roles.clone();
+                }
+                if self
+                    .shared
+                    .claims
+                    .is_claimed_by_other(&format!("alsa:{}", dev.device_id), None)
+                    .is_some()
+                {
+                    dev.in_use = true;
                 }
             }
             Ok(LocalOutputsDiscoverResponse {
@@ -2942,6 +3266,7 @@ impl ControlPlaneBackend for MultiRoomAvrBackend {
     fn on_clients_changed(&self, clients: Vec<PairedClientRecord>) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             let mut st = self.shared.persisted_state.lock().await;
+            let _ = self.shared.merge_pending_into_locked(&mut st);
             st.clients = clients;
             let _ = self.shared.storage.sync_legacy_mirror_and_save(&mut st);
         })
@@ -3127,6 +3452,156 @@ impl ControlPlaneBackend for MultiRoomAvrBackend {
                 self.refresh_noise_hub_map().await;
             }
             res
+        })
+    }
+
+    fn update_room_controls(
+        &self,
+        req: RoomControlsUpdateRequest,
+    ) -> BoxFuture<'_, Result<AvrStatusResponse, BackendError>> {
+        Box::pin(async move { self.default_room().await.update_room_controls(req).await })
+    }
+
+    fn get_music_assistant_settings(
+        &self,
+    ) -> BoxFuture<'_, Result<MusicAssistantSettingsResponse, BackendError>> {
+        Box::pin(async move {
+            let guard = self.shared.music_assistant.read().await;
+            Ok(match guard.config {
+                Some(ref cfg) => MusicAssistantSettingsResponse {
+                    configured: true,
+                    base_url: cfg.base_url.clone(),
+                    has_token: cfg.token.as_ref().is_some_and(|t| !t.is_empty()),
+                    auto_resume: cfg.auto_resume,
+                    source: guard.source.as_str().to_string(),
+                },
+                None => MusicAssistantSettingsResponse {
+                    configured: false,
+                    base_url: String::new(),
+                    has_token: false,
+                    auto_resume: false,
+                    source: guard.source.as_str().to_string(),
+                },
+            })
+        })
+    }
+
+    fn put_music_assistant_settings(
+        &self,
+        req: MusicAssistantSettingsRequest,
+    ) -> BoxFuture<'_, Result<MusicAssistantSettingsResponse, BackendError>> {
+        Box::pin(async move {
+            let provided_token = req
+                .token
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string);
+            if provided_token.is_some() && req.clear_token {
+                return Err(BackendError::new(
+                    StatusCode::BAD_REQUEST,
+                    "conflicting_token_flags",
+                    "Cannot supply both a new token and clear_token=true",
+                ));
+            }
+
+            let trimmed_url = req.base_url.trim();
+            if trimmed_url.is_empty() {
+                let persisted = PersistedMusicAssistantConfig {
+                    base_url: None,
+                    token: None,
+                    auto_resume: req.auto_resume,
+                    disabled: true,
+                };
+                self.shared.storage.save_ma_config(&persisted).map_err(|e| {
+                    BackendError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        format!("Failed persisting Music Assistant settings: {e}"),
+                    )
+                })?;
+                *self.shared.music_assistant.write().await = RuntimeMusicAssistantState::none();
+                return Ok(MusicAssistantSettingsResponse {
+                    configured: false,
+                    base_url: String::new(),
+                    has_token: false,
+                    auto_resume: false,
+                    source: MaConfigSource::None.as_str().to_string(),
+                });
+            }
+
+            validate_stream_url_syntax(trimmed_url, &self.shared.ssrf_policy).map_err(|e| {
+                BackendError::new(StatusCode::BAD_REQUEST, "ssrf_blocked", e.message)
+            })?;
+            let new_origin = normalized_ma_origin(trimmed_url).map_err(|msg| {
+                BackendError::new(StatusCode::BAD_REQUEST, "ssrf_blocked", msg)
+            })?;
+
+            let mut guard = self.shared.music_assistant.write().await;
+            let existing_token = guard
+                .config
+                .as_ref()
+                .and_then(|c| c.token.clone())
+                .filter(|t| !t.is_empty());
+            let existing_origin = guard
+                .config
+                .as_ref()
+                .and_then(|c| normalized_ma_origin(&c.base_url).ok());
+            let origin_changed = existing_origin
+                .as_ref()
+                .is_some_and(|eo| eo != &new_origin);
+
+            if provided_token.is_none()
+                && !req.clear_token
+                && existing_token.is_some()
+                && origin_changed
+            {
+                return Err(BackendError::new(
+                    StatusCode::BAD_REQUEST,
+                    "token_required_on_origin_change",
+                    "Changing the Music Assistant origin requires supplying a new token or setting clear_token=true",
+                ));
+            }
+
+            let effective_token = if req.clear_token {
+                None
+            } else if let Some(tok) = provided_token {
+                Some(RedactedSecret::new(tok))
+            } else {
+                existing_token
+            };
+
+            let persisted = PersistedMusicAssistantConfig {
+                base_url: Some(trimmed_url.to_string()),
+                token: effective_token.as_ref().map(|t| t.expose().to_string()),
+                auto_resume: req.auto_resume,
+                disabled: false,
+            };
+            self.shared.storage.save_ma_config(&persisted).map_err(|e| {
+                BackendError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    format!("Failed persisting Music Assistant settings: {e}"),
+                )
+            })?;
+
+            let has_token = effective_token.is_some();
+            *guard = RuntimeMusicAssistantState {
+                config: Some(MusicAssistantClientConfig {
+                    base_url: trimmed_url.to_string(),
+                    token: effective_token,
+                    auto_resume: req.auto_resume,
+                }),
+                source: MaConfigSource::File,
+            };
+
+            Ok(MusicAssistantSettingsResponse {
+                configured: true,
+                base_url: trimmed_url.to_string(),
+                has_token,
+                auto_resume: req.auto_resume,
+                source: MaConfigSource::File.as_str().to_string(),
+            })
         })
     }
 }

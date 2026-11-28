@@ -1,0 +1,4 @@
+dependencies:
+  idf: ">=5.3.0"
+  espressif/libsodium: "^1.0.20"
+  joltwallet/littlefs: "^1.14.8"

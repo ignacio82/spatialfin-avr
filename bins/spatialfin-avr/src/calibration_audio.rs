@@ -151,8 +151,8 @@ pub fn generate_lipsync_chirp_signal(
 
 /// Resolves a requested speaker role against `room_profile.speakers`, optionally falling back to
 /// `MONO` or the first speaker for Center Snap cues in non-LCR rooms.
-pub fn resolve_target_role<'a>(
-    room_profile: &'a RoomProfileResponse,
+pub fn resolve_target_role(
+    room_profile: &RoomProfileResponse,
     requested_role: &str,
     allow_mono_fallback: bool,
 ) -> Option<String> {

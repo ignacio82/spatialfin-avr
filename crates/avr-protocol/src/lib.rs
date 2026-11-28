@@ -442,6 +442,10 @@ pub struct CalibrationLipSyncChirpPayload {
     pub repeat_count: u32,
     pub interval_ms: u32,
     pub gain_dbfs: f64,
+    #[serde(default)]
+    pub bypass_hw_delay: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_in_ms: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -558,6 +562,8 @@ pub struct TelemetrySessionPayload {
     pub fallback_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_oamd_objects: Option<u16>,
     pub drift_us: i64,
     pub resampler_ppm: f64,
     pub dsp_group_delay_us: i64,
@@ -710,6 +716,14 @@ pub struct LocalAudioOutputDevice {
     pub assigned_room_id: Option<String>,
     #[serde(default)]
     pub assigned_roles: Vec<String>,
+    #[serde(default)]
+    pub supported_formats: Vec<String>,
+    #[serde(default)]
+    pub supported_channel_counts: Vec<u32>,
+    #[serde(default)]
+    pub in_use: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -771,6 +785,12 @@ pub struct AvrStatusResponse {
     pub renderer_mode: Option<String>,
     #[serde(default)]
     pub active_decode_chain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_oamd_objects: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
     pub drift_us: i64,
     pub resampler_ppm: f64,
     pub dsp_group_delay_us: i64,
@@ -822,6 +842,63 @@ pub struct PairPinResponse {
     pub pin: String,
     pub qr_uri: String,
     pub expires_at_s: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr_svg_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_spki_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_sas: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsTicketResponse {
+    pub ticket: String,
+    pub expires_in_s: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedClientSummary {
+    pub client_id: String,
+    pub name: String,
+    pub created_s: u64,
+    pub is_current: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairedClientsResponse {
+    pub clients: Vec<PairedClientSummary>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoomControlsUpdateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_volume: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eq_bypass: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upmix_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MusicAssistantSettingsResponse {
+    pub configured: bool,
+    pub base_url: String,
+    pub has_token: bool,
+    pub auto_resume: bool,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MusicAssistantSettingsRequest {
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub clear_token: bool,
+    #[serde(default)]
+    pub auto_resume: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1021,7 +1098,7 @@ pub fn validate_calibration_lip_sync_chirp(
 }
 
 pub fn validate_calibration_bundle_delay(dsp_group_delay_us: i64) -> Result<(), ProtocolValidationError> {
-    if dsp_group_delay_us < 0 || dsp_group_delay_us > MAX_DSP_GROUP_DELAY_US {
+    if !(0..=MAX_DSP_GROUP_DELAY_US).contains(&dsp_group_delay_us) {
         return Err(ProtocolValidationError::new(
             "calibration_delay_exceeded",
             format!(
@@ -1119,7 +1196,7 @@ pub fn validate_speaker_probe_chime(
         }
     }
     if let Some(gain) = req.gain_dbfs {
-        if !gain.is_finite() || gain > MAX_CALIBRATION_GAIN_DBFS || gain < -60.0 {
+        if !gain.is_finite() || !(-60.0..=MAX_CALIBRATION_GAIN_DBFS).contains(&gain) {
             return Err(ProtocolValidationError::new(
                 "invalid_request",
                 format!("gain_dbfs ({}) exceeds safe limit <= -12.0 dBFS", gain),
@@ -1219,7 +1296,7 @@ pub fn validate_local_output_probe_chime(
         }
     }
     if let Some(gain) = req.gain_dbfs {
-        if !gain.is_finite() || gain > MAX_CALIBRATION_GAIN_DBFS || gain < -60.0 {
+        if !gain.is_finite() || !(-60.0..=MAX_CALIBRATION_GAIN_DBFS).contains(&gain) {
             return Err(ProtocolValidationError::new(
                 "invalid_request",
                 format!("gain_dbfs ({}) exceeds safe limit <= -12.0 dBFS", gain),

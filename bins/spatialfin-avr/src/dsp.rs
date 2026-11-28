@@ -571,11 +571,33 @@ impl UpmixMode {
     }
 }
 
+const CROSSOVER_RAMP_FRAMES: usize = 720; // 15 ms smooth fade on live crossover rebuild
+
+/// Computes per-logical-bus crossover frequencies (clamped to `40..=200 Hz`) from room speakers.
+pub fn compute_logical_crossovers(speakers: &[RoomSpeakerConfig]) -> [u16; LOGICAL_BUS_CHANNELS] {
+    let default_hz = speakers
+        .iter()
+        .find(|s| !s.role.to_ascii_uppercase().starts_with("LFE"))
+        .map(|s| s.crossover_hz.clamp(40, 200) as u16)
+        .unwrap_or(80);
+    let mut per_ch = [default_hz; LOGICAL_BUS_CHANNELS];
+    for sp in speakers {
+        if let Some(idx) = crate::spatial::role_to_logical_index(&sp.role) {
+            if idx != ROLE_LFE {
+                per_ch[idx] = sp.crossover_hz.clamp(40, 200) as u16;
+            }
+        }
+    }
+    per_ch
+}
+
 /// Core 48 kHz Theater Audio DSP Engine (`f32` bus / `f64` biquads, zero hot-path allocations).
 pub struct TheaterDspEngine {
     main_hp: Vec<Lr4Filter>,
     main_lp: Vec<Lr4Filter>,
     lfe_apf: BiquadF64,
+    crossover_hz_per_logical: [u16; LOGICAL_BUS_CHANNELS],
+    crossover_ramp_remaining: usize,
     channels: Vec<PhysicalChannelState>,
     has_lfe_output: bool,
     has_downmix_role: bool,
@@ -603,13 +625,14 @@ pub struct TheaterDspEngine {
 
 impl TheaterDspEngine {
     pub fn new(profile: &RoomProfileResponse, eq_profile: RoomEqProfile, max_safe_volume: f64) -> Self {
-        let crossover_hz = profile
-            .speakers
+        let crossover_hz_per_logical = compute_logical_crossovers(&profile.speakers);
+        let lfe_apf_hz = crossover_hz_per_logical
             .iter()
-            .find(|s| !s.role.to_ascii_uppercase().starts_with("LFE"))
-            .map(|s| s.crossover_hz as f64)
-            .unwrap_or(80.0)
-            .clamp(40.0, 200.0);
+            .enumerate()
+            .filter(|(idx, _)| *idx != ROLE_LFE)
+            .map(|(_, &hz)| hz)
+            .min()
+            .unwrap_or(80) as f64;
         let fs = BUS_SAMPLE_RATE_HZ as f64;
         let eq_delay = eq_profile
             .eq_group_delay_us
@@ -628,10 +651,20 @@ impl TheaterDspEngine {
         let out_count = channels.len();
         let has_lfe_output = channels.iter().any(|c| c.is_lfe());
         let (has_downmix_role, present_logical_mask) = compute_role_presence(&channels);
+        let main_hp = crossover_hz_per_logical
+            .iter()
+            .map(|&hz| Lr4Filter::highpass(hz as f64, fs))
+            .collect();
+        let main_lp = crossover_hz_per_logical
+            .iter()
+            .map(|&hz| Lr4Filter::lowpass(hz as f64, fs))
+            .collect();
         Self {
-            main_hp: vec![Lr4Filter::highpass(crossover_hz, fs); LOGICAL_BUS_CHANNELS],
-            main_lp: vec![Lr4Filter::lowpass(crossover_hz, fs); LOGICAL_BUS_CHANNELS],
-            lfe_apf: BiquadF64::allpass_2nd(crossover_hz, fs),
+            main_hp,
+            main_lp,
+            lfe_apf: BiquadF64::allpass_2nd(lfe_apf_hz, fs),
+            crossover_hz_per_logical,
+            crossover_ramp_remaining: 0,
             channels,
             has_lfe_output,
             has_downmix_role,
@@ -698,6 +731,47 @@ impl TheaterDspEngine {
         }
     }
 
+    pub fn channel_crossover_hz(&self, logical_idx: usize) -> u16 {
+        self.crossover_hz_per_logical
+            .get(logical_idx)
+            .copied()
+            .unwrap_or(80)
+    }
+
+    /// Rebuilds changed LR4 crossover filters from updated speaker configurations and arms a
+    /// 15 ms cosine gain ramp to prevent audible clicks during live playback.
+    pub fn update_crossovers(&mut self, speakers: &[RoomSpeakerConfig]) {
+        let next = compute_logical_crossovers(speakers);
+        self.update_crossovers_hz(&next);
+    }
+
+    /// Rebuilds changed LR4 crossover filters from a raw 12-channel Hz array.
+    pub fn update_crossovers_hz(&mut self, next: &[u16; LOGICAL_BUS_CHANNELS]) {
+        let fs = BUS_SAMPLE_RATE_HZ as f64;
+        let mut any_changed = false;
+        for (ch, &raw_hz) in next.iter().enumerate().take(LOGICAL_BUS_CHANNELS) {
+            let hz = raw_hz.clamp(40, 200);
+            if self.crossover_hz_per_logical[ch] != hz {
+                self.crossover_hz_per_logical[ch] = hz;
+                self.main_hp[ch] = Lr4Filter::highpass(hz as f64, fs);
+                self.main_lp[ch] = Lr4Filter::lowpass(hz as f64, fs);
+                any_changed = true;
+            }
+        }
+        if any_changed {
+            let lfe_apf_hz = self
+                .crossover_hz_per_logical
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| *idx != ROLE_LFE)
+                .map(|(_, &hz)| hz)
+                .min()
+                .unwrap_or(80) as f64;
+            self.lfe_apf = BiquadF64::allpass_2nd(lfe_apf_hz, fs);
+            self.crossover_ramp_remaining = CROSSOVER_RAMP_FRAMES;
+        }
+    }
+
     pub fn swap_eq_profile(&mut self, profile: &RoomProfileResponse, eq_profile: RoomEqProfile) {
         let eq_delay = eq_profile
             .eq_group_delay_us
@@ -716,6 +790,7 @@ impl TheaterDspEngine {
         let (has_downmix_role, present_logical_mask) = compute_role_presence(&self.channels);
         self.has_downmix_role = has_downmix_role;
         self.present_logical_mask = present_logical_mask;
+        self.update_crossovers(&profile.speakers);
         self.scratch_outputs = vec![vec![0.0; DSP_BLOCK_FRAMES]; self.channels.len()];
     }
 
@@ -898,6 +973,18 @@ impl TheaterDspEngine {
                     self.scratch_logical[ch][f] = hp;
                     bass_sum += lp;
                 }
+                if self.crossover_ramp_remaining > 0 {
+                    let done = CROSSOVER_RAMP_FRAMES.saturating_sub(self.crossover_ramp_remaining);
+                    let phase = done as f32 / CROSSOVER_RAMP_FRAMES as f32;
+                    let gain = 0.5 * (1.0 - (std::f32::consts::PI * phase).cos());
+                    for ch in 0..LOGICAL_BUS_CHANNELS {
+                        if ch != ROLE_LFE {
+                            self.scratch_logical[ch][f] *= gain;
+                        }
+                    }
+                    bass_sum *= gain;
+                    self.crossover_ramp_remaining -= 1;
+                }
                 let lfe_aligned = self.lfe_apf.process(self.scratch_logical[ROLE_LFE][f]);
                 self.scratch_logical[ROLE_LFE][f] = lfe_aligned + bass_sum;
             }
@@ -1047,8 +1134,7 @@ impl TheaterDspEngine {
         let p = self.present_logical_mask;
         let energy = |ch: usize, buf: &[Vec<f32>]| -> f32 {
             let mut sum = 0.0_f32;
-            for f in 0..frames {
-                let s = buf[ch][f];
+            for &s in buf[ch].iter().take(frames) {
                 sum += s * s;
             }
             sum

@@ -75,11 +75,17 @@ pub struct RendererStatus {
     pub active_decode_chain: String,
     pub fallback_active: bool,
     pub fallback_reason: Option<String>,
+    pub active_oamd_objects: Option<u16>,
 }
 
 pub trait SpatialRenderer: Send {
     fn render(&mut self, packet: &IngestPacket) -> Result<LogicalAudioBlock, String>;
     fn status(&self) -> RendererStatus;
+    /// Zero-allocation snapshot of `(renderer_mode, active_oamd_objects, fallback_active, fallback_reason)`
+    /// for publishing from the 10 ms real-time audio loop.
+    fn live_metrics(&self) -> (&'static str, Option<u16>, bool, Option<&'static str>) {
+        ("bed", None, false, None)
+    }
     fn reset(&mut self);
 }
 
@@ -188,6 +194,7 @@ impl SpatialRenderer for IdentityBedRenderer {
             ),
             fallback_active: false,
             fallback_reason: None,
+            active_oamd_objects: None,
         }
     }
 

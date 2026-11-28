@@ -12,6 +12,14 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_ROOM_ID: &str = "room-default";
 
+pub fn default_room_master_volume() -> f64 {
+    0.75
+}
+
+pub fn default_room_upmix_mode() -> String {
+    "native".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedRoomRecord {
     pub room_id: String,
@@ -22,6 +30,26 @@ pub struct PersistedRoomRecord {
     pub local_alsa_outputs: Vec<LocalAlsaOutputConfig>,
     #[serde(default)]
     pub noise_client_ids: Vec<String>,
+    #[serde(default = "default_room_master_volume")]
+    pub master_volume: f64,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub eq_bypass: bool,
+    #[serde(default = "default_room_upmix_mode")]
+    pub upmix_mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PersistedMusicAssistantConfig {
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub auto_resume: bool,
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,6 +139,10 @@ impl AvrStorage {
                 ws_endpoints: Vec::new(),
                 local_alsa_outputs: Vec::new(),
                 noise_client_ids: Vec::new(),
+                master_volume: default_room_master_volume(),
+                muted: false,
+                eq_bypass: false,
+                upmix_mode: default_room_upmix_mode(),
             }],
         };
         self.save_state(&state)?;
@@ -150,6 +182,10 @@ impl AvrStorage {
                 ws_endpoints: combined_ws,
                 local_alsa_outputs: Vec::new(),
                 noise_client_ids: noise_ids,
+                master_volume: default_room_master_volume(),
+                muted: false,
+                eq_bypass: false,
+                upmix_mode: default_room_upmix_mode(),
             });
             state.schema_version = state.schema_version.max(2);
             dirty = true;
@@ -204,7 +240,7 @@ impl AvrStorage {
         let dir = self.calibrations_dir().join("rooms").join(room_id).join("active");
         fs::create_dir_all(&dir)?;
         let bytes = serde_json::to_vec_pretty(profile)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            .map_err(std::io::Error::other)?;
         atomic_write_0600(&dir.join("eq_profile.json"), &bytes)?;
         if room_id == DEFAULT_ROOM_ID {
             let _ = self.save_active_eq_profile(profile);
@@ -238,7 +274,7 @@ impl AvrStorage {
         let dir = self.calibrations_dir().join("rooms").join(room_id).join("backup");
         fs::create_dir_all(&dir)?;
         let bytes = serde_json::to_vec_pretty(profile)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            .map_err(std::io::Error::other)?;
         atomic_write_0600(&dir.join("eq_profile.json"), &bytes)?;
         if room_id == DEFAULT_ROOM_ID {
             let _ = self.save_backup_eq_profile(profile);
@@ -279,7 +315,20 @@ impl AvrStorage {
     pub fn save_state(&self, state: &PersistedAvrState) -> std::io::Result<()> {
         let path = self.root.join("avr_state.json");
         let bytes = serde_json::to_vec_pretty(state)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            .map_err(std::io::Error::other)?;
+        atomic_write_0600(&path, &bytes)
+    }
+
+    pub fn load_ma_config(&self) -> Option<PersistedMusicAssistantConfig> {
+        let path = self.root.join("ma_config.json");
+        let raw = fs::read_to_string(&path).ok()?;
+        serde_json::from_str::<PersistedMusicAssistantConfig>(&raw).ok()
+    }
+
+    pub fn save_ma_config(&self, cfg: &PersistedMusicAssistantConfig) -> std::io::Result<()> {
+        let path = self.root.join("ma_config.json");
+        let bytes = serde_json::to_vec_pretty(cfg)
+            .map_err(std::io::Error::other)?;
         atomic_write_0600(&path, &bytes)
     }
 
@@ -294,7 +343,7 @@ impl AvrStorage {
         let builder = snow::Builder::new("Noise_KKpsk2_25519_ChaChaPoly_SHA256".parse().unwrap());
         let kp = builder
             .generate_keypair()
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("{e}")))?;
+            .map_err(|e| std::io::Error::other(format!("{e}")))?;
         let b64 = base64::engine::general_purpose::STANDARD;
         let keys = PersistedSendspinKeys {
             schema_version: 1,
@@ -310,7 +359,7 @@ impl AvrStorage {
     pub fn save_sendspin_keys(&self, keys: &PersistedSendspinKeys) -> std::io::Result<()> {
         let path = self.root.join("sendspin_keys.json");
         let bytes = serde_json::to_vec_pretty(keys)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            .map_err(std::io::Error::other)?;
         atomic_write_0600(&path, &bytes)
     }
 
@@ -327,7 +376,7 @@ impl AvrStorage {
         let builder = snow::Builder::new("Noise_KKpsk2_25519_ChaChaPoly_SHA256".parse().unwrap());
         let ep_kp = builder
             .generate_keypair()
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("{e}")))?;
+            .map_err(|e| std::io::Error::other(format!("{e}")))?;
         let b64 = base64::engine::general_purpose::STANDARD;
         let psk_b64 = b64.encode(psk);
         let client_pub_b64 = b64.encode(&ep_kp.public);
@@ -537,7 +586,7 @@ impl AvrStorage {
     pub fn save_active_eq_profile(&self, profile: &RoomEqProfile) -> std::io::Result<()> {
         let path = self.calibrations_dir().join("active/eq_profile.json");
         let bytes = serde_json::to_vec_pretty(profile)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            .map_err(std::io::Error::other)?;
         atomic_write_0600(&path, &bytes)
     }
 
@@ -552,7 +601,7 @@ impl AvrStorage {
     pub fn save_backup_eq_profile(&self, profile: &RoomEqProfile) -> std::io::Result<()> {
         let path = self.calibrations_dir().join("backup/eq_profile.json");
         let bytes = serde_json::to_vec_pretty(profile)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            .map_err(std::io::Error::other)?;
         atomic_write_0600(&path, &bytes)
     }
 

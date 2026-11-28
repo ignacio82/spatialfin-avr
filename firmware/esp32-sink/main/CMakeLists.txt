@@ -1,0 +1,22 @@
+idf_component_register(
+    SRCS
+        "app_main.c"
+        "config_store.c"
+        "noise_client.c"
+        "kalman_jitter.c"
+        "flac_decoder.c"
+        "i2s_output.c"
+    INCLUDE_DIRS "."
+    REQUIRES
+        driver
+        esp_driver_i2s
+        esp_driver_gpio
+        esp_wifi
+        esp_event
+        esp_netif
+        esp_timer
+        nvs_flash
+        json
+        lwip
+        mbedtls
+)

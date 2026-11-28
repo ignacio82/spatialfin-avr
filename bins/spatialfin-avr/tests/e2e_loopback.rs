@@ -158,6 +158,7 @@ async fn end_to_end_jellyfin_http_through_dsp_and_noise_kkpsk2_to_sink_and_strea
         },
         live_hub: live_hub.clone(),
         live_control: None,
+        live_renderer: None,
         shared_drift: None,
     });
 

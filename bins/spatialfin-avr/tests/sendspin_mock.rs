@@ -94,7 +94,8 @@ async fn ma_remote_api_handoff_pauses_matching_speaker_and_resumes_when_enabled(
     };
     use std::sync::{Arc, Mutex};
 
-    let commands_seen: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+    type CommandLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
+    let commands_seen: CommandLog = Arc::new(Mutex::new(Vec::new()));
     let seen_clone = commands_seen.clone();
 
     let app = Router::new().route(
@@ -179,4 +180,231 @@ async fn ma_remote_api_handoff_pauses_matching_speaker_and_resumes_when_enabled(
         .any(|(c, p)| c == "players/cmd/play" && p.as_deref() == Some("esp-big-bedroom-assistant")));
 
     task.abort();
+}
+
+#[tokio::test]
+async fn noise_wire_supports_json_pcm24_bin_pcm24_and_stateful_bin_flac_with_stream_clear_reset() {
+    use avr_protocol::sendspin_wire::{
+        write_client_id_intro, NoiseTcpTransport, NoiseWirePacket, SendspinNoiseKeys,
+        SendspinWireFrame, BINARY_CODEC_FLAC_FRAME, BINARY_CODEC_PCM24LE,
+    };
+    use avr_protocol::BUS_SAMPLE_RATE_HZ;
+    use spatialfin_avr::sendspin::{spawn_sendspin_tcp_server, SendspinLiveHub};
+    use spatialfin_avr::storage::AvrStorage;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::RwLock;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "spatialfin_noise_codecs_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let storage = AvrStorage::open(tmp_dir.clone()).unwrap();
+    let psk_json = storage
+        .generate_endpoint_psk("peer-json", vec!["FL".into(), "FR".into()], "wired_front_multich", 5_000)
+        .unwrap();
+    let psk_bin = storage
+        .generate_endpoint_psk("peer-bin", vec!["SL".into(), "SR".into()], "wifi_stereo", 5_000)
+        .unwrap();
+    let psk_flac = storage
+        .generate_endpoint_psk(
+            "peer-flac",
+            vec![
+                "FL".into(),
+                "FR".into(),
+                "FC".into(),
+                "LFE1".into(),
+                "SL".into(),
+                "SR".into(),
+                "TFL".into(),
+                "TFR".into(),
+            ],
+            "wifi_tdm_8ch",
+            5_000,
+        )
+        .unwrap();
+    let persisted_keys = Arc::new(RwLock::new(storage.load_or_init_sendspin_keys().unwrap()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hub = SendspinLiveHub::new();
+    let server_task = spawn_sendspin_tcp_server(
+        listener,
+        persisted_keys,
+        hub.clone(),
+        Arc::new(|_, _, _| {}),
+    );
+
+    async fn connect_peer(
+        addr: std::net::SocketAddr,
+        cfg: &avr_protocol::sendspin_wire::SinkPskFileConfig,
+        channels: u32,
+        codec: &str,
+    ) -> NoiseTcpTransport {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let _ = stream.set_nodelay(true);
+        write_client_id_intro(&mut stream, &cfg.client_id)
+            .await
+            .unwrap();
+        let keys = SendspinNoiseKeys::from_base64(
+            &cfg.client_noise_priv_b64,
+            &cfg.server_noise_pub_b64,
+            &cfg.psk_b64,
+        )
+        .unwrap();
+        let mut t = NoiseTcpTransport::handshake_initiator(stream, &keys)
+            .await
+            .unwrap();
+        t.send_frame(&SendspinWireFrame::Hello {
+            client_id: cfg.client_id.clone(),
+            channels,
+            sample_rate_hz: BUS_SAMPLE_RATE_HZ,
+            codec: codec.to_string(),
+        })
+        .await
+        .unwrap();
+        t
+    }
+
+    let mut t_json = connect_peer(addr, &psk_json, 2, "pcm24").await;
+    let mut t_bin = connect_peer(addr, &psk_bin, 2, "bin_pcm24").await;
+    let mut t_flac = connect_peer(addr, &psk_flac, 8, "bin_flac").await;
+
+    // Wait briefly for all three Hellos to be processed by server tasks.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(hub.connected_peer_count(), 3);
+
+    // Build 480-frame smooth 440 Hz 24-bit sine blocks (2-ch and 8-ch).
+    let build_sine_s24le = |channels: usize, phase_offset: usize| -> Vec<u8> {
+        let mut buf = Vec::with_capacity(480 * channels * 3);
+        for f in 0..480 {
+            let s = (2.0 * std::f64::consts::PI * 440.0 * (f + phase_offset) as f64
+                / BUS_SAMPLE_RATE_HZ as f64)
+                .sin();
+            let v = (s * 4_000_000.0).round() as i32;
+            for _ in 0..channels {
+                buf.push((v & 0xFF) as u8);
+                buf.push(((v >> 8) & 0xFF) as u8);
+                buf.push(((v >> 16) & 0xFF) as u8);
+            }
+        }
+        buf
+    };
+
+    let pcm2 = build_sine_s24le(2, 0);
+    let pcm8 = build_sine_s24le(8, 0);
+    let mut packets = HashMap::new();
+    packets.insert("peer-json".to_string(), (2_u32, pcm2.clone()));
+    packets.insert("peer-bin".to_string(), (2_u32, pcm2.clone()));
+    packets.insert("peer-flac".to_string(), (8_u32, pcm8.clone()));
+    hub.send_audio_chunks(10_000, 110_000, packets);
+
+    // 1. Legacy JSON pcm24 peer receives JSON AudioChunk.
+    match t_json.recv_packet().await.unwrap() {
+        NoiseWirePacket::Json(SendspinWireFrame::AudioChunk {
+            pts_us,
+            play_at_avr_us,
+            channels,
+            pcm_s24le,
+            ..
+        }) => {
+            assert_eq!(pts_us, 10_000);
+            assert_eq!(play_at_avr_us, 110_000);
+            assert_eq!(channels, 2);
+            assert_eq!(pcm_s24le, pcm2);
+        }
+        other => panic!("Expected legacy JSON AudioChunk, got {other:?}"),
+    }
+
+    // 2. Binary PCM24 peer receives compact 0x02 packet directly.
+    match t_bin.recv_packet().await.unwrap() {
+        NoiseWirePacket::BinaryAudio {
+            pts_us,
+            play_at_avr_us,
+            channels,
+            codec_tag,
+            payload,
+        } => {
+            assert_eq!(pts_us, 10_000);
+            assert_eq!(play_at_avr_us, 110_000);
+            assert_eq!(channels, 2);
+            assert_eq!(codec_tag, BINARY_CODEC_PCM24LE);
+            assert_eq!(payload, pcm2);
+        }
+        other => panic!("Expected binary PCM24 packet, got {other:?}"),
+    }
+
+    // 3. Binary FLAC peer receives 0x03 fLaC+STREAMINFO header once, then 0x02 FLAC frame.
+    match t_flac.recv_packet().await.unwrap() {
+        NoiseWirePacket::FlacStreamInfo { header } => {
+            assert!(header.starts_with(b"fLaC"), "FLAC header must start with fLaC");
+            assert_eq!(header.len(), 42, "fLaC + STREAMINFO block must be 42 bytes");
+        }
+        other => panic!("Expected FLAC STREAMINFO packet first, got {other:?}"),
+    }
+    match t_flac.recv_packet().await.unwrap() {
+        NoiseWirePacket::BinaryAudio {
+            pts_us,
+            play_at_avr_us,
+            channels,
+            codec_tag,
+            payload,
+        } => {
+            assert_eq!(pts_us, 10_000);
+            assert_eq!(play_at_avr_us, 110_000);
+            assert_eq!(channels, 8);
+            assert_eq!(codec_tag, BINARY_CODEC_FLAC_FRAME);
+            assert_eq!(&payload[0..2], &[0xFF, 0xF8], "FLAC fixed-block frame sync");
+            assert!(
+                payload.len() < pcm8.len(),
+                "8-ch FLAC frame ({} B) must compress below raw 24-bit PCM ({} B)",
+                payload.len(),
+                pcm8.len()
+            );
+        }
+        other => panic!("Expected binary FLAC frame packet, got {other:?}"),
+    }
+
+    // Second block on bin_flac must NOT re-emit STREAMINFO.
+    let mut packets2 = HashMap::new();
+    packets2.insert("peer-flac".to_string(), (8_u32, build_sine_s24le(8, 480)));
+    hub.send_audio_chunks(20_000, 120_000, packets2);
+    match t_flac.recv_packet().await.unwrap() {
+        NoiseWirePacket::BinaryAudio {
+            pts_us,
+            codec_tag,
+            ..
+        } => {
+            assert_eq!(pts_us, 20_000);
+            assert_eq!(codec_tag, BINARY_CODEC_FLAC_FRAME);
+        }
+        other => panic!("Expected second FLAC frame without redundant STREAMINFO, got {other:?}"),
+    }
+
+    // StreamClear must reset stateful FLAC encoder so next block re-emits STREAMINFO.
+    hub.broadcast_stream_clear();
+    match t_flac.recv_packet().await.unwrap() {
+        NoiseWirePacket::Json(SendspinWireFrame::StreamClear { seq }) => assert!(seq >= 1),
+        other => panic!("Expected StreamClear JSON frame, got {other:?}"),
+    }
+
+    let mut packets3 = HashMap::new();
+    packets3.insert("peer-flac".to_string(), (8_u32, build_sine_s24le(8, 960)));
+    hub.send_audio_chunks(30_000, 130_000, packets3);
+    assert!(matches!(
+        t_flac.recv_packet().await.unwrap(),
+        NoiseWirePacket::FlacStreamInfo { .. }
+    ));
+    assert!(matches!(
+        t_flac.recv_packet().await.unwrap(),
+        NoiseWirePacket::BinaryAudio {
+            pts_us: 30_000,
+            codec_tag: BINARY_CODEC_FLAC_FRAME,
+            ..
+        }
+    ));
+
+    server_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

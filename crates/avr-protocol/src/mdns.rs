@@ -15,6 +15,7 @@ impl MdnsAdvertiser {
     /// When `advertised_host` is a concrete LAN IP (e.g. `192.168.1.90`), pins the mDNS
     /// A/AAAA record to that exact IP instead of flooding Docker bridge/veth addresses.
     /// Logs a non-fatal warning if UDP `5353` cannot be bound (e.g., restricted container).
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         server_id: &str,
         room_name: &str,

@@ -191,7 +191,7 @@ pub fn resample_interleaved_to_48k(
             planar[ch].push(interleaved[f * channels + ch]);
         }
     }
-    let chunk_size = frames.min(1024).max(64);
+    let chunk_size = frames.clamp(64, 1024);
     let mut resampler = FftFixedInOut::<f32>::new(
         source_rate_hz as usize,
         BUS_SAMPLE_RATE_HZ as usize,
@@ -205,10 +205,10 @@ pub fn resample_interleaved_to_48k(
     let mut pos = 0;
     while pos < frames {
         let mut slice_buf: Vec<Vec<f32>> = Vec::with_capacity(channels);
-        for ch in 0..channels {
+        for ch_samples in planar.iter().take(channels) {
             let mut v = Vec::with_capacity(in_needed);
             let avail = (frames - pos).min(in_needed);
-            v.extend_from_slice(&planar[ch][pos..pos + avail]);
+            v.extend_from_slice(&ch_samples[pos..pos + avail]);
             if avail < in_needed {
                 v.resize(in_needed, 0.0);
             }
@@ -217,8 +217,8 @@ pub fn resample_interleaved_to_48k(
         let processed = resampler
             .process(&slice_buf, None)
             .map_err(|e| format!("rubato process failed: {e}"))?;
-        for ch in 0..channels {
-            out_planar[ch].extend_from_slice(&processed[ch]);
+        for (dst, src) in out_planar.iter_mut().zip(processed.iter()).take(channels) {
+            dst.extend_from_slice(src);
         }
         pos += in_needed;
     }
@@ -228,8 +228,8 @@ pub fn resample_interleaved_to_48k(
     let out_frames = out_planar[0].len().min(expected_out_frames);
     let mut out_interleaved = Vec::with_capacity(out_frames * channels);
     for f in 0..out_frames {
-        for ch in 0..channels {
-            out_interleaved.push(out_planar[ch][f]);
+        for ch_out in out_planar.iter().take(channels) {
+            out_interleaved.push(ch_out[f]);
         }
     }
     Ok(out_interleaved)
@@ -330,8 +330,8 @@ impl StreamingResampler48k {
             let out_frames = processed[0].len();
             out_interleaved.reserve(out_frames * self.channels);
             for f in 0..out_frames {
-                for ch in 0..self.channels {
-                    out_interleaved.push(processed[ch][f]);
+                for ch_out in processed.iter().take(self.channels) {
+                    out_interleaved.push(ch_out[f]);
                 }
             }
         }
@@ -360,8 +360,8 @@ impl StreamingResampler48k {
         let out_frames = processed[0].len().min(expected_out);
         let mut out_interleaved = Vec::with_capacity(out_frames * self.channels);
         for f in 0..out_frames {
-            for ch in 0..self.channels {
-                out_interleaved.push(processed[ch][f]);
+            for ch_out in processed.iter().take(self.channels) {
+                out_interleaved.push(ch_out[f]);
             }
         }
         Ok(out_interleaved)

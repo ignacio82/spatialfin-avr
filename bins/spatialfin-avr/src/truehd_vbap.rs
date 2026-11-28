@@ -343,16 +343,43 @@ impl TrueHdAtmosRenderer {
         let frames = mono_samples.len();
         let mut block = LogicalAudioBlock::silence(pts_us, BUS_SAMPLE_RATE_HZ, frames);
 
-        for f in 0..frames {
+        for (f, &sample) in mono_samples.iter().enumerate().take(frames) {
             let alpha = (f + 1) as f32 / frames.max(1) as f32;
-            let sample = mono_samples[f];
-            for ch in 0..LOGICAL_BUS_CHANNELS {
-                let g = self.prev_object_gains[ch] * (1.0 - alpha) + target_gains[ch] * alpha;
+            for (ch, &target_g) in target_gains.iter().enumerate().take(LOGICAL_BUS_CHANNELS) {
+                let g = self.prev_object_gains[ch] * (1.0 - alpha) + target_g * alpha;
                 block.channels[ch][f] = sample * g;
             }
         }
         self.prev_object_gains = target_gains;
         block
+    }
+
+    /// Counts currently active dynamic (non-bed, non-silent) OAMD objects in the latest payload.
+    pub fn active_object_count(&self) -> u16 {
+        let Some(ref oamd) = self.latest_oamd else {
+            return 0;
+        };
+        let Some(ref obj_el) = oamd.object_element else {
+            return 0;
+        };
+        let num_bed = oamd
+            .program_assignment
+            .bed_assignment
+            .first()
+            .map(|b| b.to_index_vec().len())
+            .unwrap_or(0);
+        let mut active = 0u16;
+        for obj_blocks in obj_el.object_data.iter().skip(num_bed).take(16) {
+            if let Some(info_block) = obj_blocks.first() {
+                if !info_block.b_object_not_active
+                    && !info_block.b_object_in_bed_or_isf
+                    && info_block.object_basic_info.object_gain != GAIN_MINUS_INFINITY
+                {
+                    active = active.saturating_add(1);
+                }
+            }
+        }
+        active
     }
 
     /// Renders a decoded TrueHD access unit plus an explicit OAMD payload (bed + dynamic objects)
@@ -378,8 +405,8 @@ impl TrueHdAtmosRenderer {
         // 1. Direct bed channel injection (L, R, C, LFE, surrounds, tops)
         for (ch_i, &speaker_label_idx) in bed_indices.iter().take(num_bed).enumerate() {
             if let Some(logical_idx) = oamd_speaker_label_to_logical(speaker_label_idx) {
-                for s in 0..frames {
-                    block.channels[logical_idx][s] += pcm_channels[s][ch_i] as f32 / 8_388_608.0;
+                for (s, frame_pcm) in pcm_channels.iter().enumerate().take(frames) {
+                    block.channels[logical_idx][s] += frame_pcm[ch_i] as f32 / 8_388_608.0;
                 }
             }
         }
@@ -387,8 +414,8 @@ impl TrueHdAtmosRenderer {
         // 2. Dynamic object rendering via 3D VBAP with smooth per-object gain ramps
         if let Some(ref obj_el) = oamd.object_element {
             let max_objs = obj_el.object_data.len().min(channel_count).min(16);
-            for obj_idx in num_bed..max_objs {
-                let Some(info_block) = obj_el.object_data[obj_idx].first() else {
+            for (obj_idx, obj_blocks) in obj_el.object_data.iter().enumerate().take(max_objs).skip(num_bed) {
+                let Some(info_block) = obj_blocks.first() else {
                     continue;
                 };
                 if info_block.b_object_not_active
@@ -405,11 +432,11 @@ impl TrueHdAtmosRenderer {
                 let target_gains = self.panner.compute_gains(dir);
                 let prev = self.prev_per_object_gains[obj_idx];
 
-                for s in 0..frames {
+                for (s, frame_pcm) in pcm_channels.iter().enumerate().take(frames) {
                     let alpha = (s + 1) as f32 / frames.max(1) as f32;
-                    let sample = (pcm_channels[s][obj_idx] as f32 / 8_388_608.0) * linear_gain;
-                    for out_ch in 0..LOGICAL_BUS_CHANNELS {
-                        let g = prev[out_ch] * (1.0 - alpha) + target_gains[out_ch] * alpha;
+                    let sample = (frame_pcm[obj_idx] as f32 / 8_388_608.0) * linear_gain;
+                    for (out_ch, (&prev_g, &target_g)) in prev.iter().zip(target_gains.iter()).enumerate().take(LOGICAL_BUS_CHANNELS) {
+                        let g = prev_g * (1.0 - alpha) + target_g * alpha;
                         block.channels[out_ch][s] += sample * g;
                     }
                 }
@@ -572,6 +599,7 @@ impl SpatialRenderer for TrueHdAtmosRenderer {
                 ),
                 fallback_active: true,
                 fallback_reason: self.fallback_reason.clone(),
+                active_oamd_objects: None,
             }
         } else {
             RendererStatus {
@@ -583,7 +611,22 @@ impl SpatialRenderer for TrueHdAtmosRenderer {
                 ),
                 fallback_active: false,
                 fallback_reason: None,
+                active_oamd_objects: Some(self.active_object_count()),
             }
+        }
+    }
+
+    fn live_metrics(&self) -> (&'static str, Option<u16>, bool, Option<&'static str>) {
+        if self.fallback_bed.is_some() {
+            let reason = match self.fallback_reason.as_deref() {
+                Some("oamd_parse_error") => Some("oamd_parse_error"),
+                Some("truehd_decode_error") => Some("truehd_decode_error"),
+                Some(_) => Some("decoder_fallback"),
+                None => None,
+            };
+            ("bed", None, true, reason)
+        } else {
+            ("truehd_vbap", Some(self.active_object_count()), false, None)
         }
     }
 

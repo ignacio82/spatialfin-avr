@@ -12,4 +12,5 @@ pub mod sendspin;
 pub mod sendspin_ws;
 pub mod spatial;
 pub mod storage;
+pub mod tls;
 pub mod truehd_vbap;

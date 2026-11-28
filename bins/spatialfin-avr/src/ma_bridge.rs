@@ -13,6 +13,66 @@ pub struct MusicAssistantClientConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaConfigSource {
+    File,
+    Env,
+    None,
+}
+
+impl MaConfigSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Env => "env",
+            Self::None => "none",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeMusicAssistantState {
+    pub config: Option<MusicAssistantClientConfig>,
+    pub source: MaConfigSource,
+}
+
+impl RuntimeMusicAssistantState {
+    pub fn none() -> Self {
+        Self {
+            config: None,
+            source: MaConfigSource::None,
+        }
+    }
+
+    pub fn from_env(cfg: Option<MusicAssistantClientConfig>) -> Self {
+        match cfg {
+            Some(c) => Self {
+                config: Some(c),
+                source: MaConfigSource::Env,
+            },
+            None => Self::none(),
+        }
+    }
+}
+
+/// Normalizes `(scheme, host, port)` for origin-comparison before carrying a stored Music
+/// Assistant Bearer token across a `PUT /api/v1/settings/music-assistant` update.
+pub fn normalized_ma_origin(raw_url: &str) -> Result<(String, String, u16), String> {
+    let parsed = url::Url::parse(raw_url.trim()).map_err(|e| format!("Invalid URL: {e}"))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err("Music Assistant URL must use http or https".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Music Assistant URL missing host".to_string())?
+        .to_ascii_lowercase();
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "Music Assistant URL missing port".to_string())?;
+    Ok((scheme, host, port))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaZoneState {
     Idle,
     PlayingMa,

@@ -1,13 +1,21 @@
 use avr_protocol::auth::AuthManager;
-use avr_protocol::http::{build_router, ControlPlaneState};
+use avr_protocol::http::{build_router, validate_cors_origins, ControlPlaneState};
 use avr_protocol::mdns::MdnsAdvertiser;
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use spatialfin_avr::config::AvrConfig;
+use spatialfin_avr::local_alsa::discover_local_alsa_outputs;
+use spatialfin_avr::ma_bridge::{
+    MaConfigSource, MusicAssistantClientConfig, RuntimeMusicAssistantState,
+};
 use spatialfin_avr::multi_room::MultiRoomAvrBackend;
 use spatialfin_avr::sendspin::spawn_sendspin_tcp_server_routed;
 use spatialfin_avr::sendspin_ws::{SendspinWsEndpointConfig, DEFAULT_WS_FIXED_HW_DELAY_US};
 use spatialfin_avr::storage::AvrStorage;
+use spatialfin_avr::tls::{
+    install_crypto_provider, local_cert_path, prepare_tls, spawn_pem_reload_task, TlsMode,
+};
+use avr_protocol::RedactedSecret;
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
@@ -63,8 +71,30 @@ enum Commands {
     Healthcheck,
 }
 
+fn build_local_cli_client(cfg: &AvrConfig) -> Result<(reqwest::Client, String), Box<dyn std::error::Error>> {
+    install_crypto_provider();
+    let http_disabled = cfg.use_tls && (cfg.disable_http || cfg.tls_port.is_none() || cfg.tls_port == Some(cfg.port));
+    if http_disabled {
+        let port = cfg.tls_port.unwrap_or(cfg.port);
+        let cert_path = local_cert_path(cfg);
+        let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(3));
+        if let Ok(pem_bytes) = std::fs::read(&cert_path) {
+            if let Ok(cert) = reqwest::Certificate::from_pem(&pem_bytes) {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        Ok((builder.build()?, format!("https://127.0.0.1:{}", port)))
+    } else {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()?;
+        Ok((client, format!("http://127.0.0.1:{}", cfg.port)))
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    install_crypto_provider();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -78,13 +108,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match cli.command.unwrap_or(Commands::Serve) {
         Commands::Healthcheck => {
-            let url = format!("http://127.0.0.1:{}/health", cfg.port);
-            let resp = reqwest::Client::builder()
-                .timeout(Duration::from_secs(3))
-                .build()?
-                .get(&url)
-                .send()
-                .await?;
+            let (client, base_url) = build_local_cli_client(&cfg)?;
+            let url = format!("{}/health", base_url);
+            let resp = client.get(&url).send().await?;
             if resp.status().is_success() {
                 std::process::exit(0);
             }
@@ -134,8 +160,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         Commands::PairPin { token } => {
-            let url = format!("http://127.0.0.1:{}/api/v1/pair/pin", cfg.port);
-            let mut req = reqwest::Client::new().post(&url);
+            let (client, base_url) = build_local_cli_client(&cfg)?;
+            let url = format!("{}/api/v1/pair/pin", base_url);
+            let mut req = client.post(&url);
             if let Some(tok) = token {
                 req = req.header("Authorization", format!("Bearer {}", tok));
             } else if let Ok(admin_secret) =
@@ -186,14 +213,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let initial_room_name = persisted.room_profile.room_name.clone();
     let initial_layout = persisted.room_profile.layout.clone();
 
-    let backend = MultiRoomAvrBackend::new_with_ma(
+    let ma_state = match storage.load_ma_config() {
+        Some(file_cfg) => {
+            let trimmed_url = file_cfg
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("");
+            if file_cfg.disabled || trimmed_url.is_empty() {
+                RuntimeMusicAssistantState::none()
+            } else {
+                RuntimeMusicAssistantState {
+                    config: Some(MusicAssistantClientConfig {
+                        base_url: trimmed_url.to_string(),
+                        token: file_cfg
+                            .token
+                            .filter(|t| !t.trim().is_empty())
+                            .map(RedactedSecret::new),
+                        auto_resume: file_cfg.auto_resume,
+                    }),
+                    source: MaConfigSource::File,
+                }
+            }
+        }
+        None => RuntimeMusicAssistantState::from_env(cfg.music_assistant.clone()),
+    };
+
+    // Warm the local ALSA capability cache at startup before any room claims an exclusive HDMI handle.
+    let _ = discover_local_alsa_outputs().await;
+
+    let backend = MultiRoomAvrBackend::new_with_ma_state(
         storage,
         persisted,
         keys.clone(),
         cfg.ssrf_policy(),
         cfg.sendspin_port,
         &cfg.sendspin_ws_targets,
-        cfg.music_assistant.clone(),
+        ma_state,
     )?;
 
     // Bind live Sendspin 1.0 Noise KKpsk2 downstream TCP server (:8937) routed to owning rooms
@@ -234,11 +290,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    let cors_origins = validate_cors_origins(&cfg.cors_origins)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+
+    let prepared_tls = if cfg.use_tls {
+        Some(
+            prepare_tls(&cfg)
+                .await
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
+        )
+    } else if cfg.tls_cert.is_some() || cfg.tls_key.is_some() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "SPATIALFIN_AVR_TLS_CERT/KEY set while SPATIALFIN_AVR_USE_TLS=false",
+        )
+        .into());
+    } else {
+        None
+    };
+
+    let effective_tls_port = cfg.tls_port.unwrap_or(cfg.port);
+    let advertised_port = if cfg.use_tls {
+        effective_tls_port
+    } else {
+        cfg.port
+    };
+    let tls_spki_sha256 = prepared_tls
+        .as_ref()
+        .and_then(|t| t.self_signed_spki().map(String::from));
+    let pem_reload_task = prepared_tls.as_ref().and_then(|t| match &t.mode {
+        TlsMode::UserPem {
+            cert_path,
+            key_path,
+        } => Some(spawn_pem_reload_task(
+            t.rustls_config.clone(),
+            cert_path.clone(),
+            key_path.clone(),
+        )),
+        TlsMode::SelfSigned { .. } => None,
+    });
+
     let mut mdns = MdnsAdvertiser::start(
         &server_id,
         &initial_room_name,
         &initial_layout,
-        cfg.port,
+        advertised_port,
         cfg.static_token.is_some(),
         env!("CARGO_PKG_VERSION"),
         Some(cfg.advertised_host.as_str()).filter(|s| !s.trim().is_empty()),
@@ -255,8 +351,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = Arc::new(ControlPlaneState {
         started_at: Instant::now(),
         advertised_host: cfg.advertised_host.clone(),
-        advertised_port: cfg.port,
+        advertised_port,
         use_tls: cfg.use_tls,
+        tls_spki_sha256,
+        cors_origins,
         temp_dir: cfg.data_dir.join("tmp"),
         local_admin_secret: Some(admin_secret),
         ssrf_policy: cfg.ssrf_policy(),
@@ -267,32 +365,115 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let app = build_router(state);
-    let bind_addr = SocketAddr::from(([0, 0, 0, 0], cfg.port));
-    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
-    info!(
-        "spatialfin-avr listening on {} (server_id={}, sendspin_port={}, alsa_native={})",
-        bind_addr,
-        server_id,
-        cfg.sendspin_port,
-        cfg!(feature = "alsa-native")
-    );
 
-    let shutdown_backend = backend.clone();
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        warn!("Shutdown signal received — releasing all active rooms and flushing outputs");
-        shutdown_backend.shutdown_all().await;
-    })
-    .await?;
+    if let Some(tls) = prepared_tls {
+        let tls_addr = SocketAddr::from(([0, 0, 0, 0], effective_tls_port));
+        let run_dual_http = !cfg.disable_http && cfg.tls_port.is_some() && effective_tls_port != cfg.port;
+        let tls_handle = axum_server::Handle::new();
+        let tls_handle_shutdown = tls_handle.clone();
+        let (http_shutdown_tx, http_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
+        let shutdown_backend = backend.clone();
+        let shutdown_watcher = tokio::spawn(async move {
+            wait_for_shutdown_signal().await;
+            warn!("Shutdown signal received — flushing persisted state and releasing all active rooms");
+            shutdown_backend.shutdown_all().await;
+            tls_handle_shutdown.graceful_shutdown(Some(Duration::from_secs(5)));
+            let _ = http_shutdown_tx.send(());
+        });
+
+        let http_task = if run_dual_http {
+            let http_addr = SocketAddr::from(([0, 0, 0, 0], cfg.port));
+            let listener = tokio::net::TcpListener::bind(http_addr).await?;
+            let http_app = app.clone();
+            info!(
+                "spatialfin-avr dual-mode HTTP listening on {} alongside HTTPS on {}",
+                http_addr, tls_addr
+            );
+            Some(tokio::spawn(async move {
+                let _ = axum::serve(
+                    listener,
+                    http_app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    let _ = http_shutdown_rx.await;
+                })
+                .await;
+            }))
+        } else {
+            None
+        };
+
+        info!(
+            "spatialfin-avr HTTPS listening on {} (server_id={}, sendspin_port={}, alsa_native={}, sas={:?})",
+            tls_addr,
+            server_id,
+            cfg.sendspin_port,
+            cfg!(feature = "alsa-native"),
+            tls.self_signed_sas()
+        );
+        axum_server::bind_rustls(tls_addr, tls.rustls_config)
+            .handle(tls_handle)
+            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+            .await?;
+
+        shutdown_watcher.abort();
+        if let Some(ht) = http_task {
+            let _ = ht.await;
+        }
+    } else {
+        let bind_addr = SocketAddr::from(([0, 0, 0, 0], cfg.port));
+        let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+        info!(
+            "spatialfin-avr listening on {} (server_id={}, sendspin_port={}, alsa_native={})",
+            bind_addr,
+            server_id,
+            cfg.sendspin_port,
+            cfg!(feature = "alsa-native")
+        );
+
+        let shutdown_backend = backend.clone();
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            wait_for_shutdown_signal().await;
+            warn!("Shutdown signal received — flushing persisted state and releasing all active rooms");
+            shutdown_backend.shutdown_all().await;
+        })
+        .await?;
+    }
+
+    if let Some(t) = pem_reload_task {
+        t.abort();
+    }
     watchdog_task.abort();
     if let Some(t) = sendspin_task {
         t.abort();
     }
     mdns.shutdown();
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

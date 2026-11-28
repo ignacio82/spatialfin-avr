@@ -15,6 +15,11 @@ pub struct AvrConfig {
     pub allow_loopback_jellyfin: bool,
     pub advertised_host: String,
     pub use_tls: bool,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    pub tls_port: Option<u16>,
+    pub disable_http: bool,
+    pub cors_origins: String,
     pub sendspin_ws_targets: Vec<SendspinWsEndpointConfig>,
     pub music_assistant: Option<MusicAssistantClientConfig>,
 }
@@ -93,6 +98,23 @@ impl AvrConfig {
         let use_tls = std::env::var("SPATIALFIN_AVR_USE_TLS")
             .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
             .unwrap_or(false);
+        let tls_cert = std::env::var("SPATIALFIN_AVR_TLS_CERT")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let tls_key = std::env::var("SPATIALFIN_AVR_TLS_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let tls_port = std::env::var("SPATIALFIN_AVR_TLS_PORT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok());
+        let disable_http = std::env::var("SPATIALFIN_AVR_DISABLE_HTTP")
+            .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+            .unwrap_or(false);
+        let cors_origins = std::env::var("SPATIALFIN_AVR_CORS_ORIGINS").unwrap_or_default();
         let sendspin_ws_targets = std::env::var("SPATIALFIN_AVR_SENDSPIN_WS_TARGETS")
             .map(|v| parse_sendspin_ws_targets_env(&v))
             .unwrap_or_default();
@@ -125,6 +147,11 @@ impl AvrConfig {
             allow_loopback_jellyfin,
             advertised_host,
             use_tls,
+            tls_cert,
+            tls_key,
+            tls_port,
+            disable_http,
+            cors_origins,
             sendspin_ws_targets,
             music_assistant,
         }

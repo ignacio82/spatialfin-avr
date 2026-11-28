@@ -16,7 +16,18 @@ jobs:
           cd schemas/theater-audio/v1
           sha256sum -c SHA256SUMS
 
-      - name: Install ALSA dev headers for spatialfin-sink
+      - name: Validate embedded Web UI JavaScript syntax
+        run: |
+          node -e '
+            const fs = require("fs"), vm = require("vm");
+            const html = fs.readFileSync("crates/avr-protocol/src/web_ui.html", "utf8");
+            const blocks = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)];
+            if (blocks.length === 0) throw new Error("Missing <script> block in web_ui.html");
+            blocks.forEach((m, i) => new vm.Script(m[1], { filename: `web_ui.html#script-${i}` }));
+            console.log(`web_ui.html JS syntax OK (${blocks.length} block(s))`);
+          '
+
+      - name: Install ALSA dev headers for spatialfin-avr and spatialfin-sink
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
@@ -33,6 +44,9 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
+      - name: Run native ALSA multi-room tests (hardware-free)
+        run: cargo test -p spatialfin-avr --features alsa-native --test multi_room
+
   docker-build:
     runs-on: ubuntu-latest
     steps:
@@ -44,15 +58,25 @@ jobs:
       - name: Build multi-stage spatialfin-avr Docker image
         run: docker build -f docker/Dockerfile -t spatialfin-avr:ci .
 
-      - name: Smoke test container UID 1000 and healthcheck
+      - name: Smoke test container UID 1000, healthcheck, and host-side Web UI CSP
         run: |
           docker run --rm --entrypoint /bin/sh spatialfin-avr:ci -c '
             test "$(id -u)" = "1000"
             test "$(stat -c "%u:%g" /data)" = "1000:1000"
-            spatialfin-avr serve >/tmp/avr.log 2>&1 &
-            pid=$!
-            sleep 2
-            spatialfin-avr healthcheck
-            kill -INT "$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
           '
+          cleanup() {
+            docker rm -f avr-smoke >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker run -d --name avr-smoke -e SPATIALFIN_AVR_PORT=1986 -p 127.0.0.1:1986:1986 spatialfin-avr:ci
+          for _ in $(seq 1 20); do
+            if docker exec avr-smoke spatialfin-avr healthcheck >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec avr-smoke spatialfin-avr healthcheck
+          headers=$(curl -sfI http://127.0.0.1:1986/)
+          echo "$headers"
+          echo "$headers" | grep -qi "^HTTP/.* 200"
+          echo "$headers" | grep -qi "^content-security-policy:"

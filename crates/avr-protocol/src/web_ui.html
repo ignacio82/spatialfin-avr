@@ -269,6 +269,168 @@
       color: var(--success);
     }
 
+    .banner.warn {
+      background: var(--warn-bg);
+      color: var(--warn);
+    }
+
+    .visually-hidden {
+      position: absolute !important;
+      clip-path: inset(50%) !important;
+      overflow: hidden !important;
+      inline-size: 1px !important;
+      block-size: 1px !important;
+      margin: -1px !important;
+      padding: 0 !important;
+      border: 0 !important;
+      white-space: nowrap !important;
+    }
+
+    input[type="range"],
+    input[type="checkbox"],
+    input[type="radio"] {
+      accent-color: var(--primary);
+    }
+
+    /* Live Telemetry & Room Controls */
+    .telemetry-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .control-strip {
+      display: grid;
+      grid-template-columns: minmax(180px, 1.4fr) auto auto minmax(170px, 1fr);
+      gap: 10px;
+      align-items: center;
+      padding: 12px 14px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+    }
+
+    @media (max-width: 760px) {
+      .control-strip {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .volume-control {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-inline-size: 0;
+    }
+
+    .volume-control input[type="range"] {
+      flex: 1 1 auto;
+      min-inline-size: 90px;
+    }
+
+    .volume-readout {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      min-inline-size: 40px;
+      text-align: end;
+    }
+
+    .btn[aria-pressed="true"] {
+      background: var(--primary-container);
+      color: var(--on-primary-container);
+      border-color: var(--primary);
+    }
+
+    /* Pairing QR Code */
+    .qr-wrap {
+      display: flex;
+      justify-content: center;
+      padding: 12px;
+      border-radius: var(--radius-md);
+      background: #ffffff;
+      border: 1px solid var(--border);
+      margin-inline: auto;
+    }
+
+    .qr-wrap[hidden] {
+      display: none;
+    }
+
+    .qr-img {
+      inline-size: 210px;
+      block-size: 210px;
+      display: block;
+    }
+
+    /* 2D Top-Down SVG Floorplan */
+    .floorplan-shell {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+      display: flex;
+      justify-content: center;
+      padding: 8px;
+    }
+
+    .floorplan-svg {
+      inline-size: 100%;
+      max-inline-size: 560px;
+      block-size: auto;
+      display: block;
+      touch-action: none;
+      -webkit-user-select: none;
+      user-select: none;
+    }
+
+    .fp-node {
+      cursor: grab;
+      touch-action: none;
+      -webkit-user-select: none;
+      user-select: none;
+    }
+
+    .fp-node.dragging {
+      cursor: grabbing;
+    }
+
+    .fp-node:focus-visible circle {
+      stroke: var(--warn);
+      stroke-width: 3;
+    }
+
+    .fp-inspector {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+      gap: 10px;
+      padding: 12px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      align-items: end;
+    }
+
+    .warn-banner-inline {
+      padding: 8px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--warn-bg);
+      color: var(--warn);
+      font-size: 12px;
+      font-weight: 500;
+    }
+
+    .warn-banner-inline[hidden] {
+      display: none;
+    }
+
+    .caps-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-block-start: 4px;
+    }
+
     /* Auth Gate */
     .auth-wrap {
       display: grid;
@@ -778,6 +940,32 @@
             </div>
           </div>
 
+          <div class="telemetry-bar" id="live-telemetry-bar" aria-live="polite">
+            <span id="telemetry-state-pill" class="pill"><span class="dot"></span>Idle</span>
+            <span id="telemetry-codec-pill" class="pill">No active stream</span>
+            <span id="telemetry-drift-pill" class="pill">Drift 0.0 ms</span>
+            <span id="telemetry-fallback-pill" class="pill warn" hidden></span>
+          </div>
+
+          <div class="control-strip" id="room-controls-strip" aria-label="Live room controls">
+            <div class="volume-control">
+              <label for="ctrl-volume" style="font-size: 12px; font-weight: 600; color: var(--text-muted);">Volume</label>
+              <input id="ctrl-volume" type="range" min="0" max="100" step="1" value="75" aria-label="Master volume percentage">
+              <output id="ctrl-volume-val" class="volume-readout" for="ctrl-volume">75%</output>
+            </div>
+            <button id="ctrl-mute" type="button" class="btn btn-sm" aria-pressed="false">Mute</button>
+            <button id="ctrl-eq-bypass" type="button" class="btn btn-sm" aria-pressed="false">EQ Bypass</button>
+            <div class="field" style="gap: 2px;">
+              <label for="ctrl-upmix">Upmix Mode</label>
+              <select id="ctrl-upmix" class="input" style="min-block-size: 32px; padding: 4px 10px;">
+                <option value="native">Native</option>
+                <option value="all_channel_stereo">All-Channel Stereo</option>
+                <option value="dts_height_upmix">DTS Height Upmix</option>
+                <option value="neural_height">Neural Height</option>
+              </select>
+            </div>
+          </div>
+
           <div class="form-row" style="justify-content: space-between;">
             <fieldset style="flex: 1 1 260px;">
               <legend>Test Chime / Noise Gain</legend>
@@ -790,6 +978,53 @@
             </fieldset>
             <div id="connected-endpoints-summary" class="muted" style="flex: 1 1 240px;"></div>
           </div>
+        </section>
+
+        <!-- Interactive 2D Top-Down Room Floorplan -->
+        <section class="card" aria-labelledby="floorplan-heading">
+          <div class="card-header">
+            <div>
+              <h2 id="floorplan-heading">Room Floorplan (2D Top-Down)</h2>
+              <p class="muted">Drag speaker nodes around the MLP (0, 0) or nudge with arrow keys. +X is right, -Z is toward the screen.</p>
+            </div>
+            <div class="item-actions">
+              <div class="chip-group" role="group" aria-label="Floorplan speaker layer">
+                <button type="button" class="btn btn-sm" data-fp-layer="all" aria-pressed="true">All</button>
+                <button type="button" class="btn btn-sm" data-fp-layer="floor" aria-pressed="false">Floor</button>
+                <button type="button" class="btn btn-sm" data-fp-layer="height" aria-pressed="false">Height</button>
+              </div>
+              <button id="btn-fp-reset" type="button" class="btn btn-sm" disabled>Reset</button>
+              <button id="btn-fp-save" type="button" class="btn btn-primary btn-sm" disabled>Save Floorplan</button>
+            </div>
+          </div>
+          <div id="fp-conflict-banner" class="warn-banner-inline" hidden>
+            Room profile was modified elsewhere (412 Precondition Failed).
+            <button id="btn-fp-reload" type="button" class="btn btn-sm" style="margin-inline-start: 8px;">Reload Latest Profile</button>
+          </div>
+          <div id="floorplan-wrap" class="floorplan-shell"></div>
+          <div id="fp-inspector" class="fp-inspector" hidden>
+            <div class="field" style="grid-column: 1 / -1;">
+              <strong id="fp-selected-label">Select a speaker node to inspect coordinates &amp; delay</strong>
+              <span id="fp-selected-delay" class="muted"></span>
+            </div>
+            <div class="field">
+              <label for="fp-input-x">X (m, +Right)</label>
+              <input id="fp-input-x" class="input" type="number" step="0.05">
+            </div>
+            <div class="field">
+              <label for="fp-input-y">Y Height (m, +Up)</label>
+              <input id="fp-input-y" class="input" type="number" step="0.05">
+            </div>
+            <div class="field">
+              <label for="fp-input-z">Z (m, -Front)</label>
+              <input id="fp-input-z" class="input" type="number" step="0.05">
+            </div>
+            <div class="field">
+              <label for="fp-input-xover">Crossover (Hz)</label>
+              <input id="fp-input-xover" class="input" type="number" min="40" max="200" step="5">
+            </div>
+          </div>
+          <div id="fp-live-announcer" class="visually-hidden" aria-live="polite"></div>
         </section>
 
         <!-- Paired Speakers & Outputs in Active Room -->
@@ -946,6 +1181,72 @@
             </div>
           </div>
         </section>
+
+        <!-- Card 4: Server Settings (Paired Clients & Music Assistant) -->
+        <section class="card" aria-labelledby="settings-heading">
+          <div class="card-header">
+            <div>
+              <h2 id="settings-heading">4. Server Settings</h2>
+              <p class="muted">Manage paired SpatialFin clients and configure Music Assistant cinema handoff without restarting the server.</p>
+            </div>
+          </div>
+
+          <div class="tab-bar" role="tablist" aria-label="Server settings sections">
+            <button type="button" class="tab-btn" role="tab" id="tab-clients" aria-controls="panel-clients" aria-selected="true">Paired Clients</button>
+            <button type="button" class="tab-btn" role="tab" id="tab-ma" aria-controls="panel-ma" aria-selected="false">Music Assistant</button>
+          </div>
+
+          <!-- Settings Tab 1: Paired Clients -->
+          <div id="panel-clients" class="tab-panel" role="tabpanel" aria-labelledby="tab-clients">
+            <div class="item-list">
+              <div class="card-header">
+                <span class="muted">Revoking a device invalidates its Bearer token immediately.</span>
+                <button id="btn-refresh-clients" type="button" class="btn btn-sm">Refresh Clients</button>
+              </div>
+              <div id="paired-clients-list" class="item-list"></div>
+            </div>
+          </div>
+
+          <!-- Settings Tab 2: Music Assistant -->
+          <div id="panel-ma" class="tab-panel" role="tabpanel" aria-labelledby="tab-ma" hidden>
+            <form id="form-ma-settings" style="display: flex; flex-direction: column; gap: 12px;">
+              <div class="item-top">
+                <div class="item-title">
+                  <span>Music Assistant Handoff</span>
+                  <span id="ma-source-pill" class="pill">Source: none</span>
+                  <span id="ma-status-pill" class="pill">Not Configured</span>
+                </div>
+              </div>
+              <div id="ma-http-warning" class="warn-banner-inline" hidden>
+                Warning: You are connected over plaintext LAN HTTP. Saving a Music Assistant Bearer token will send it unencrypted over this local network.
+              </div>
+              <div class="form-row">
+                <div class="field" style="flex: 2 1 240px;">
+                  <label for="ma-base-url">Music Assistant URL (leave blank to disable)</label>
+                  <input id="ma-base-url" class="input" type="url" placeholder="http://192.168.1.50:8095" autocapitalize="none" autocorrect="off" spellcheck="false">
+                </div>
+                <div class="field" style="flex: 1 1 200px;">
+                  <label for="ma-token">Bearer Token (write-only)</label>
+                  <input id="ma-token" class="input" type="password" autocomplete="new-password" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="Optional API token">
+                </div>
+              </div>
+              <p id="ma-token-hint" class="muted"></p>
+              <div class="chip-group">
+                <label class="chip-option">
+                  <input id="ma-auto-resume" type="checkbox">
+                  Auto-resume Music Assistant after cinema playback stops
+                </label>
+                <label class="chip-option">
+                  <input id="ma-clear-token" type="checkbox">
+                  Clear saved token
+                </label>
+              </div>
+              <div class="dialog-actions">
+                <button type="submit" class="btn btn-primary">Save Music Assistant Settings</button>
+              </div>
+            </form>
+          </div>
+        </section>
       </main>
     </div>
   </div>
@@ -1018,11 +1319,26 @@
     </form>
   </dialog>
 
-  <!-- Native Modal: Pair SpatialFin Device (Live PIN) -->
+  <!-- Native Modal: Revoke Paired Client Confirmation -->
+  <dialog id="dialog-revoke-client" aria-labelledby="dialog-revoke-title">
+    <form method="dialog" class="dialog-body">
+      <h1 id="dialog-revoke-title">Revoke Paired Client?</h1>
+      <p id="dialog-revoke-desc" class="muted"></p>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="btn" autofocus>Cancel</button>
+        <button type="submit" value="revoke" class="btn btn-danger">Revoke Access</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Native Modal: Pair SpatialFin Device (Live QR + PIN) -->
   <dialog id="dialog-pair-pin" aria-labelledby="dialog-pair-title">
     <form method="dialog" class="dialog-body">
       <h1 id="dialog-pair-title">Pair a SpatialFin App</h1>
-      <p class="muted">Open SpatialFin on your phone, Galaxy XR, or TV → Cast → Pair Theater Audio and enter this single-use 6-digit PIN:</p>
+      <p class="muted">Scan this QR code from SpatialFin (Galaxy XR / Phone) or enter the single-use 6-digit PIN:</p>
+      <div id="live-pair-qr-wrap" class="qr-wrap" hidden>
+        <img id="live-pair-qr" class="qr-img" alt="SpatialFin pairing QR code">
+      </div>
       <div id="live-pair-pin" class="pin-display">------</div>
       <p id="live-pair-expiry" class="muted" style="text-align: center;"></p>
       <div class="field">
@@ -1040,7 +1356,9 @@
     (() => {
       const STORAGE_TOKEN_KEY = 'spatialfin_avr_web_token';
       const STORAGE_CLIENT_ID_KEY = 'spatialfin_avr_web_client_id';
-      const AVAILABLE_ROLES = ['FL', 'FR', 'FC', 'LFE1', 'SL', 'SR', 'BL', 'BR', 'TFL', 'TFR', 'MONO', 'STEREO_L', 'STEREO_R'];
+      const AVAILABLE_ROLES = ['FL', 'FR', 'FC', 'LFE1', 'SL', 'SR', 'BL', 'BR', 'TFL', 'TFR', 'TBL', 'TBR', 'MONO', 'STEREO_L', 'STEREO_R'];
+      const HEIGHT_ROLES = new Set(['TFL', 'TFR', 'TBL', 'TBR', 'TRL', 'TRR']);
+      const SVG_NS = 'http://www.w3.org/2000/svg';
       const LOCAL_LAYOUT_PRESETS = [
         { label: '2.0 Stereo', roles: ['FL', 'FR'] },
         { label: '3.1 LCR+Sub', roles: ['FL', 'FR', 'FC', 'LFE1'] },
@@ -1059,12 +1377,22 @@
         roomProfileEtag: null,
         roomStatus: null,
         pairedSpeakers: [],
+        pairedClients: [],
+        maSettings: null,
         discoveredWs: [],
         localOutputsSupported: true,
         localOutputs: [],
         stagedCalibrationId: null,
         lastPskJson: '',
         editingSpeaker: null,
+        pendingRevokeClient: null,
+        floorplanDraft: [],
+        floorplanDirty: false,
+        floorplanLayer: 'all',
+        selectedFloorplanIndex: -1,
+        volumeDragging: false,
+        volumeDebounceTimer: null,
+        pairCountdownTimer: null,
       };
 
       const $ = (id) => document.getElementById(id);
@@ -1110,7 +1438,10 @@
             showBanner('Session expired or revoked — please pair or sign in again.', 'error');
           }
           const msg = (data && data.message) ? `${data.message} (${data.error_code || res.status})` : `HTTP ${res.status}`;
-          throw new Error(msg);
+          const err = new Error(msg);
+          err.status = res.status;
+          err.code = (data && data.error_code) || '';
+          throw err;
         }
         return { data, etag: res.headers.get('ETag') };
       }
@@ -1160,6 +1491,7 @@
           if (state.selectedRoomId) {
             await refreshSelectedRoom();
           }
+          await Promise.all([refreshClients(), refreshMaSettings()]);
         } catch (err) {
           showBanner(err.message, 'error');
         }
@@ -1177,7 +1509,94 @@
         state.roomProfileEtag = profRes.etag;
         state.roomStatus = statusRes.data;
         state.pairedSpeakers = (spkRes.data && spkRes.data.paired) || [];
+        syncFloorplanDraftFromProfile();
+        $('fp-conflict-banner').hidden = true;
         renderSelectedRoom();
+      }
+
+      async function pollSelectedRoomStatus() {
+        if (!state.token || !state.selectedRoomId || document.visibilityState !== 'visible') return;
+        try {
+          const { data } = await api('/api/v1/status', { roomId: state.selectedRoomId });
+          state.roomStatus = data;
+          renderRoomTelemetryAndControls();
+        } catch (_) {}
+      }
+
+      function renderRoomTelemetryAndControls() {
+        const st = state.roomStatus;
+        if (!st) return;
+        const roomState = (st.state || 'idle').toLowerCase();
+        const isActive = roomState !== 'idle';
+
+        const statePill = $('telemetry-state-pill');
+        statePill.textContent = '';
+        const dot = document.createElement('span');
+        dot.className = 'dot';
+        statePill.className = `pill ${isActive ? 'ok' : ''}`;
+        statePill.append(dot, document.createTextNode(st.state || 'idle'));
+
+        const codecPill = $('telemetry-codec-pill');
+        if (st.codec_active) {
+          const modeLabel = st.renderer_mode || 'bed';
+          const objSuffix = (modeLabel === 'truehd_vbap' && st.active_oamd_objects !== null && st.active_oamd_objects !== undefined)
+            ? ` · ${st.active_oamd_objects} obj`
+            : '';
+          codecPill.className = `pill ${modeLabel === 'truehd_vbap' ? 'primary' : ''}`;
+          codecPill.textContent = `${st.codec_active.toUpperCase()} · ${modeLabel}${objSuffix}`;
+        } else {
+          codecPill.className = 'pill';
+          codecPill.textContent = 'No active stream';
+        }
+
+        const driftMs = ((st.drift_us || 0) / 1000).toFixed(1);
+        const dspMs = ((st.dsp_group_delay_us || 0) / 1000).toFixed(1);
+        $('telemetry-drift-pill').textContent = `Drift ${driftMs} ms · DSP ${dspMs} ms`;
+
+        const fbPill = $('telemetry-fallback-pill');
+        if (st.fallback_active) {
+          fbPill.textContent = `Bed Fallback${st.fallback_reason ? ' (' + st.fallback_reason + ')' : ''}`;
+          fbPill.hidden = false;
+        } else {
+          fbPill.hidden = true;
+        }
+
+        if (!state.volumeDragging) {
+          const volPct = Math.round(Math.max(0, Math.min(1, Number(st.master_volume ?? 0.75))) * 100);
+          $('ctrl-volume').value = String(volPct);
+          $('ctrl-volume-val').textContent = `${volPct}%`;
+        }
+        const muteBtn = $('ctrl-mute');
+        muteBtn.setAttribute('aria-pressed', st.muted ? 'true' : 'false');
+        muteBtn.textContent = st.muted ? 'Muted' : 'Mute';
+
+        const eqBtn = $('ctrl-eq-bypass');
+        eqBtn.setAttribute('aria-pressed', st.eq_bypass ? 'true' : 'false');
+        eqBtn.textContent = st.eq_bypass ? 'EQ Bypassed' : 'EQ Active';
+
+        if (st.upmix_mode) {
+          $('ctrl-upmix').value = st.upmix_mode;
+        }
+
+        const eps = st.connected_endpoints || [];
+        $('connected-endpoints-summary').textContent = eps.length
+          ? 'Endpoints: ' + eps.map((e) => `${e.name} (${e.channel_count}ch, ${e.online ? 'online' : 'offline'})`).join(', ')
+          : 'No active endpoints connected yet.';
+      }
+
+      async function sendRoomControls(patch) {
+        if (!state.selectedRoomId) return;
+        try {
+          const { data } = await api('/api/v1/room/controls', {
+            method: 'POST',
+            roomId: state.selectedRoomId,
+            json: patch,
+          });
+          state.roomStatus = data;
+          renderRoomTelemetryAndControls();
+        } catch (err) {
+          showBanner(err.message, 'error');
+        }
       }
 
       function renderRoomsSidebar() {
@@ -1233,12 +1652,299 @@
         $('btn-make-default').disabled = !!room.is_default;
         $('btn-delete-room').disabled = state.rooms.length <= 1 || isPlaying;
 
-        const eps = (state.roomStatus && state.roomStatus.connected_endpoints) || [];
-        $('connected-endpoints-summary').textContent = eps.length
-          ? 'Endpoints: ' + eps.map((e) => `${e.name} (${e.channel_count}ch, ${e.online ? 'online' : 'offline'})`).join(', ')
-          : 'No active endpoints connected yet.';
-
+        renderRoomTelemetryAndControls();
+        renderFloorplan();
         renderPairedSpeakers();
+      }
+
+      function isHeightSpeaker(sp) {
+        const role = String(sp.role || '').toUpperCase();
+        const y = Number((sp.coord_m && sp.coord_m[1]) || 0);
+        return HEIGHT_ROLES.has(role) || y > 0.7;
+      }
+
+      function syncFloorplanDraftFromProfile() {
+        const speakers = (state.roomProfile && state.roomProfile.speakers) || [];
+        state.floorplanDraft = speakers.map((sp) => ({
+          ...sp,
+          coord_m: [
+            Number((sp.coord_m && sp.coord_m[0]) ?? 0),
+            Number((sp.coord_m && sp.coord_m[1]) ?? 0),
+            Number((sp.coord_m && sp.coord_m[2]) ?? -2.5),
+          ],
+          crossover_hz: Number(sp.crossover_hz || 80),
+        }));
+        state.floorplanDirty = false;
+        if (state.selectedFloorplanIndex >= state.floorplanDraft.length) {
+          state.selectedFloorplanIndex = state.floorplanDraft.length ? 0 : -1;
+        } else if (state.selectedFloorplanIndex < 0 && state.floorplanDraft.length) {
+          state.selectedFloorplanIndex = 0;
+        }
+        updateFloorplanActionButtons();
+      }
+
+      function updateFloorplanActionButtons() {
+        $('btn-fp-save').disabled = !state.floorplanDirty || !state.roomProfile;
+        $('btn-fp-reset').disabled = !state.floorplanDirty || !state.roomProfile;
+      }
+
+      function computeFloorplanGeometry(speakers) {
+        const dists = speakers.map((sp) => {
+          const [x, y, z] = sp.coord_m || [0, 0, 0];
+          return Math.hypot(x, y, z);
+        });
+        const maxDist = dists.length ? Math.max(...dists) : 0;
+        return dists.map((d) => ({
+          distanceM: d,
+          geomDelayUs: Math.max(0, Math.round(((maxDist - d) / 343.0) * 1_000_000)),
+        }));
+      }
+
+      function svgEl(tag, attrs = {}) {
+        const el = document.createElementNS(SVG_NS, tag);
+        for (const [k, v] of Object.entries(attrs)) {
+          el.setAttribute(k, String(v));
+        }
+        return el;
+      }
+
+      function renderFloorplan() {
+        const wrap = $('floorplan-wrap');
+        wrap.textContent = '';
+        const speakers = state.floorplanDraft || [];
+        if (!speakers.length) {
+          const p = document.createElement('p');
+          p.className = 'muted';
+          p.style.padding = '18px';
+          p.textContent = 'Assign at least one speaker to edit its 2D room position.';
+          wrap.append(p);
+          $('fp-inspector').hidden = true;
+          return;
+        }
+
+        const maxCoord = speakers.reduce((acc, sp) => {
+          const [x, , z] = sp.coord_m || [0, 0, 0];
+          return Math.max(acc, Math.abs(x), Math.abs(z));
+        }, 3.4);
+        const extent = Math.ceil(Math.max(4.0, maxCoord + 0.6) * 2) / 2;
+        const size = 440;
+        const pad = 34;
+        const inner = size - pad * 2;
+        const toPxX = (x) => pad + ((x + extent) / (2 * extent)) * inner;
+        const toPxY = (z) => pad + ((z + extent) / (2 * extent)) * inner;
+        const fromPxX = (px) => ((px - pad) / inner) * (2 * extent) - extent;
+        const fromPxY = (py) => ((py - pad) / inner) * (2 * extent) - extent;
+
+        const svg = svgEl('svg', {
+          viewBox: `0 0 ${size} ${size}`,
+          class: 'floorplan-svg',
+          role: 'application',
+          'aria-label': 'Interactive 2D top-down room floorplan',
+        });
+
+        // Grid lines at 1 m intervals
+        const gridStep = extent <= 6 ? 1 : 2;
+        for (let m = -Math.floor(extent); m <= Math.floor(extent); m += gridStep) {
+          const gx = toPxX(m);
+          const gy = toPxY(m);
+          const stroke = m === 0 ? 'rgba(164,201,254,0.35)' : 'rgba(169,177,190,0.16)';
+          svg.append(svgEl('line', { x1: gx, y1: pad, x2: gx, y2: size - pad, stroke, 'stroke-width': m === 0 ? 1.2 : 1 }));
+          svg.append(svgEl('line', { x1: pad, y1: gy, x2: size - pad, y2: gy, stroke, 'stroke-width': m === 0 ? 1.2 : 1 }));
+        }
+
+        // Room boundary box
+        svg.append(svgEl('rect', {
+          x: pad,
+          y: pad,
+          width: inner,
+          height: inner,
+          rx: 10,
+          fill: 'none',
+          stroke: 'rgba(169,177,190,0.35)',
+          'stroke-width': 1.2,
+        }));
+
+        // Screen bar along -Z (top)
+        svg.append(svgEl('rect', {
+          x: size / 2 - 74,
+          y: pad - 6,
+          width: 148,
+          height: 8,
+          rx: 4,
+          fill: 'var(--primary)',
+          opacity: '0.85',
+        }));
+        const screenLbl = svgEl('text', {
+          x: size / 2,
+          y: pad - 12,
+          'text-anchor': 'middle',
+          fill: 'var(--text-muted)',
+          'font-size': 11,
+          'font-weight': 600,
+        });
+        screenLbl.textContent = `SCREEN (-Z · ±${extent.toFixed(1)} m)`;
+        svg.append(screenLbl);
+
+        // MLP marker at (0, 0)
+        const mlpX = toPxX(0);
+        const mlpY = toPxY(0);
+        const mlpGroup = svgEl('g', {});
+        mlpGroup.append(svgEl('rect', {
+          x: mlpX - 18,
+          y: mlpY - 10,
+          width: 36,
+          height: 20,
+          rx: 6,
+          fill: 'var(--surface-3)',
+          stroke: 'var(--text-muted)',
+          'stroke-width': 1.2,
+        }));
+        const mlpLbl = svgEl('text', {
+          x: mlpX,
+          y: mlpY + 4,
+          'text-anchor': 'middle',
+          fill: 'var(--text)',
+          'font-size': 10,
+          'font-weight': 700,
+        });
+        mlpLbl.textContent = 'MLP';
+        mlpGroup.append(mlpLbl);
+        svg.append(mlpGroup);
+
+        // Distance lines & speaker nodes
+        speakers.forEach((sp, idx) => {
+          const isH = isHeightSpeaker(sp);
+          if (state.floorplanLayer === 'floor' && isH) return;
+          if (state.floorplanLayer === 'height' && !isH) return;
+
+          const [x, y, z] = sp.coord_m || [0, 0, 0];
+          const cx = toPxX(x);
+          const cy = toPxY(z);
+          const isSel = idx === state.selectedFloorplanIndex;
+
+          svg.append(svgEl('line', {
+            x1: mlpX,
+            y1: mlpY,
+            x2: cx,
+            y2: cy,
+            stroke: isSel ? 'var(--primary)' : 'rgba(169,177,190,0.22)',
+            'stroke-dasharray': isH ? '4 3' : '',
+            'stroke-width': isSel ? 1.6 : 1,
+          }));
+
+          const node = svgEl('g', {
+            class: `fp-node${isSel ? ' selected' : ''}`,
+            tabindex: '0',
+            role: 'button',
+            'aria-label': `${sp.role} speaker at X ${x.toFixed(2)} m, Z ${z.toFixed(2)} m, height ${y.toFixed(2)} m. Drag or use arrow keys to move.`,
+          });
+          const fill = isH ? 'var(--warn-bg)' : 'var(--primary-container)';
+          const stroke = isSel ? 'var(--primary)' : (isH ? 'var(--warn)' : 'var(--border)');
+          const circle = svgEl('circle', {
+            cx,
+            cy,
+            r: isSel ? 19 : 16,
+            fill,
+            stroke,
+            'stroke-width': isSel ? 2.5 : 1.5,
+          });
+          const lbl = svgEl('text', {
+            x: cx,
+            y: cy + 4,
+            'text-anchor': 'middle',
+            fill: isH ? 'var(--warn)' : 'var(--on-primary-container)',
+            'font-size': 10,
+            'font-weight': 700,
+            'pointer-events': 'none',
+          });
+          lbl.textContent = sp.role;
+          node.append(circle, lbl);
+
+          const commitPosition = (nextX, nextZ, announceDir) => {
+            const clampedX = Math.round(Math.max(-12, Math.min(12, nextX)) * 20) / 20;
+            const clampedZ = Math.round(Math.max(-12, Math.min(12, nextZ)) * 20) / 20;
+            state.floorplanDraft[idx].coord_m[0] = clampedX;
+            state.floorplanDraft[idx].coord_m[2] = clampedZ;
+            state.floorplanDirty = true;
+            state.selectedFloorplanIndex = idx;
+            updateFloorplanActionButtons();
+            if (announceDir) {
+              $('fp-live-announcer').textContent = `${sp.role} moved ${announceDir} to X ${clampedX.toFixed(2)} m, Z ${clampedZ.toFixed(2)} m`;
+            }
+          };
+
+          node.addEventListener('pointerdown', (ev) => {
+            if (ev.button !== 0) return;
+            ev.preventDefault();
+            state.selectedFloorplanIndex = idx;
+            node.classList.add('dragging');
+            try { node.setPointerCapture(ev.pointerId); } catch (_) {}
+            updateFloorplanInspector();
+          });
+
+          node.addEventListener('pointermove', (ev) => {
+            if (!node.classList.contains('dragging')) return;
+            const rect = svg.getBoundingClientRect();
+            const svgX = ((ev.clientX - rect.left) / rect.width) * size;
+            const svgY = ((ev.clientY - rect.top) / rect.height) * size;
+            const nx = fromPxX(Math.max(pad, Math.min(size - pad, svgX)));
+            const nz = fromPxY(Math.max(pad, Math.min(size - pad, svgY)));
+            commitPosition(nx, nz, null);
+            const px = toPxX(state.floorplanDraft[idx].coord_m[0]);
+            const py = toPxY(state.floorplanDraft[idx].coord_m[2]);
+            circle.setAttribute('cx', String(px));
+            circle.setAttribute('cy', String(py));
+            lbl.setAttribute('x', String(px));
+            lbl.setAttribute('y', String(py + 4));
+            updateFloorplanInspector();
+          });
+
+          const endDrag = () => {
+            if (!node.classList.contains('dragging')) return;
+            node.classList.remove('dragging');
+            renderFloorplan();
+          };
+          node.addEventListener('pointerup', endDrag);
+          node.addEventListener('lostpointercapture', endDrag);
+
+          node.addEventListener('keydown', (ev) => {
+            const step = ev.shiftKey ? 0.5 : 0.1;
+            const cur = state.floorplanDraft[idx].coord_m;
+            if (ev.key === 'ArrowLeft') { ev.preventDefault(); commitPosition(cur[0] - step, cur[2], 'left'); renderFloorplan(); }
+            else if (ev.key === 'ArrowRight') { ev.preventDefault(); commitPosition(cur[0] + step, cur[2], 'right'); renderFloorplan(); }
+            else if (ev.key === 'ArrowUp') { ev.preventDefault(); commitPosition(cur[0], cur[2] - step, 'forward'); renderFloorplan(); }
+            else if (ev.key === 'ArrowDown') { ev.preventDefault(); commitPosition(cur[0], cur[2] + step, 'back'); renderFloorplan(); }
+          });
+
+          node.addEventListener('focus', () => {
+            state.selectedFloorplanIndex = idx;
+            updateFloorplanInspector();
+          });
+
+          svg.append(node);
+        });
+
+        wrap.append(svg);
+        updateFloorplanInspector();
+      }
+
+      function updateFloorplanInspector() {
+        const speakers = state.floorplanDraft || [];
+        const idx = state.selectedFloorplanIndex;
+        if (idx < 0 || idx >= speakers.length) {
+          $('fp-inspector').hidden = true;
+          return;
+        }
+        const sp = speakers[idx];
+        const geom = computeFloorplanGeometry(speakers)[idx];
+        $('fp-inspector').hidden = false;
+        $('fp-selected-label').textContent = `${sp.role} · ${sp.client_id} (${isHeightSpeaker(sp) ? 'Height' : 'Floor'})`;
+        $('fp-selected-delay').textContent =
+          `Distance from MLP: ${geom.distanceM.toFixed(2)} m · Auto geometric delay: ${(geom.geomDelayUs / 1000).toFixed(2)} ms · HW delay: ${(Number(sp.fixed_hw_delay_us || 0) / 1000).toFixed(1)} ms`;
+        $('fp-input-x').value = Number(sp.coord_m[0]).toFixed(2);
+        $('fp-input-y').value = Number(sp.coord_m[1]).toFixed(2);
+        $('fp-input-z').value = Number(sp.coord_m[2]).toFixed(2);
+        $('fp-input-xover').value = String(Number(sp.crossover_hz || 80));
       }
 
       function renderPairedSpeakers() {
@@ -1495,6 +2201,12 @@
           const nameSpan = document.createElement('span');
           nameSpan.textContent = dev.name;
           title.append(kindPill, nameSpan);
+          if (dev.in_use) {
+            const busyPill = document.createElement('span');
+            busyPill.className = 'pill warn';
+            busyPill.textContent = 'In Use (cached caps)';
+            title.append(busyPill);
+          }
 
           const sub = document.createElement('div');
           sub.className = 'item-sub';
@@ -1503,6 +2215,24 @@
             : null;
           sub.textContent = `${dev.device_id} · ${dev.min_channels}–${dev.max_channels}ch${assignedRoom ? ' · Assigned to ' + assignedRoom.room_name : ''}`;
           info.append(title, sub);
+
+          const capsRow = document.createElement('div');
+          capsRow.className = 'caps-row';
+          if (Array.isArray(dev.supported_formats) && dev.supported_formats.length) {
+            const fmtPill = document.createElement('span');
+            fmtPill.className = 'pill';
+            fmtPill.textContent = `PCM: ${dev.supported_formats.join(', ')}`;
+            capsRow.append(fmtPill);
+          }
+          if (Array.isArray(dev.supported_channel_counts) && dev.supported_channel_counts.length) {
+            const chPill = document.createElement('span');
+            chPill.className = 'pill';
+            chPill.textContent = `Channels: ${dev.supported_channel_counts.join('/')} ch`;
+            capsRow.append(chPill);
+          }
+          if (capsRow.childElementCount > 0) {
+            info.append(capsRow);
+          }
 
           const probeBtn = document.createElement('button');
           probeBtn.type = 'button';
@@ -1595,9 +2325,107 @@
           });
 
           bottom.append(delayField, assignBtn);
-          card.append(top, presetSet, bottom);
+          if (dev.capability_warning) {
+            const warnBox = document.createElement('div');
+            warnBox.className = 'warn-banner-inline';
+            warnBox.textContent = dev.capability_warning;
+            card.append(top, warnBox, presetSet, bottom);
+          } else {
+            card.append(top, presetSet, bottom);
+          }
           container.append(card);
         });
+      }
+
+      async function refreshClients() {
+        try {
+          const { data } = await api('/api/v1/clients');
+          state.pairedClients = (data && data.clients) || [];
+          renderPairedClients();
+        } catch (_) {}
+      }
+
+      function renderPairedClients() {
+        const container = $('paired-clients-list');
+        container.textContent = '';
+        if (!state.pairedClients.length) {
+          const p = document.createElement('p');
+          p.className = 'muted';
+          p.textContent = 'No dynamically paired clients found.';
+          container.append(p);
+          return;
+        }
+        state.pairedClients.forEach((client) => {
+          const card = document.createElement('div');
+          card.className = 'item-card';
+          const top = document.createElement('div');
+          top.className = 'item-top';
+
+          const info = document.createElement('div');
+          const title = document.createElement('div');
+          title.className = 'item-title';
+          const nameSpan = document.createElement('span');
+          nameSpan.textContent = client.name || client.client_id;
+          title.append(nameSpan);
+          if (client.is_current) {
+            const curPill = document.createElement('span');
+            curPill.className = 'pill ok';
+            curPill.textContent = 'Current Browser';
+            title.append(curPill);
+          }
+          const sub = document.createElement('div');
+          sub.className = 'item-sub';
+          const created = client.created_s ? new Date(client.created_s * 1000).toLocaleString() : 'unknown';
+          sub.textContent = `ID: ${client.client_id} · Paired: ${created}`;
+          info.append(title, sub);
+
+          const revokeBtn = document.createElement('button');
+          revokeBtn.type = 'button';
+          revokeBtn.className = 'btn btn-sm btn-danger';
+          revokeBtn.textContent = 'Revoke';
+          revokeBtn.disabled = !!client.is_current;
+          revokeBtn.title = client.is_current ? 'Use Sign Out to revoke this browser session' : 'Revoke client Bearer token';
+          revokeBtn.addEventListener('click', () => {
+            state.pendingRevokeClient = client;
+            $('dialog-revoke-desc').textContent = `Revoke "${client.name || client.client_id}" (${client.client_id})? This device will immediately lose access until re-paired.`;
+            $('dialog-revoke-client').showModal();
+          });
+
+          top.append(info, revokeBtn);
+          card.append(top);
+          container.append(card);
+        });
+      }
+
+      function isPlaintextLanHttp() {
+        const host = location.hostname;
+        return location.protocol === 'http:' && host !== 'localhost' && host !== '127.0.0.1' && host !== '::1';
+      }
+
+      async function refreshMaSettings() {
+        try {
+          const { data } = await api('/api/v1/settings/music-assistant');
+          state.maSettings = data;
+          renderMaSettings();
+        } catch (_) {}
+      }
+
+      function renderMaSettings() {
+        const cfg = state.maSettings;
+        $('ma-http-warning').hidden = !isPlaintextLanHttp();
+        if (!cfg) return;
+        $('ma-source-pill').textContent = `Source: ${cfg.source || 'none'}`;
+        const statusPill = $('ma-status-pill');
+        statusPill.className = `pill ${cfg.configured ? 'ok' : ''}`;
+        statusPill.textContent = cfg.configured ? 'Configured' : 'Disabled';
+        $('ma-base-url').value = cfg.base_url || '';
+        $('ma-token').value = '';
+        $('ma-clear-token').checked = false;
+        $('ma-clear-token').disabled = !cfg.has_token;
+        $('ma-auto-resume').checked = !!cfg.auto_resume;
+        $('ma-token-hint').textContent = cfg.has_token
+          ? 'A Bearer token is saved on this server — leave the token field blank to keep it (or enter a new token if changing host/port).'
+          : 'No Bearer token saved. Enter one if your Music Assistant server requires authentication.';
       }
 
       async function scanLocalAlsa(quiet = false) {
@@ -1643,15 +2471,15 @@
         });
       }
 
-      // Wire Tabs
-      const tabs = [
+      // Wire Output Source Tabs & Server Settings Tabs
+      const outputTabs = [
         ['tab-ws', 'panel-ws'],
         ['tab-alsa', 'panel-alsa'],
         ['tab-noise', 'panel-noise'],
       ];
-      tabs.forEach(([tabId, panelId]) => {
+      outputTabs.forEach(([tabId, panelId]) => {
         $(tabId).addEventListener('click', () => {
-          tabs.forEach(([t, p]) => {
+          outputTabs.forEach(([t, p]) => {
             const active = t === tabId;
             $(t).setAttribute('aria-selected', active ? 'true' : 'false');
             $(p).hidden = !active;
@@ -1660,6 +2488,189 @@
             scanLocalAlsa(true);
           }
         });
+      });
+
+      const settingsTabs = [
+        ['tab-clients', 'panel-clients'],
+        ['tab-ma', 'panel-ma'],
+      ];
+      settingsTabs.forEach(([tabId, panelId]) => {
+        $(tabId).addEventListener('click', () => {
+          settingsTabs.forEach(([t, p]) => {
+            const active = t === tabId;
+            $(t).setAttribute('aria-selected', active ? 'true' : 'false');
+            $(p).hidden = !active;
+          });
+          if (tabId === 'tab-clients') refreshClients();
+          if (tabId === 'tab-ma') refreshMaSettings();
+        });
+      });
+
+      // Live Room Controls
+      $('ctrl-volume').addEventListener('pointerdown', () => { state.volumeDragging = true; });
+      $('ctrl-volume').addEventListener('pointerup', () => { state.volumeDragging = false; });
+      $('ctrl-volume').addEventListener('pointercancel', () => { state.volumeDragging = false; });
+      $('ctrl-volume').addEventListener('input', (e) => {
+        const pct = Number(e.target.value);
+        $('ctrl-volume-val').textContent = `${pct}%`;
+        clearTimeout(state.volumeDebounceTimer);
+        state.volumeDebounceTimer = setTimeout(() => {
+          state.volumeDragging = false;
+          sendRoomControls({ master_volume: pct / 100 });
+        }, 120);
+      });
+      $('ctrl-volume').addEventListener('change', (e) => {
+        state.volumeDragging = false;
+        clearTimeout(state.volumeDebounceTimer);
+        sendRoomControls({ master_volume: Number(e.target.value) / 100 });
+      });
+
+      $('ctrl-mute').addEventListener('click', () => {
+        const nextMuted = !(state.roomStatus && state.roomStatus.muted);
+        sendRoomControls({ muted: nextMuted });
+      });
+
+      $('ctrl-eq-bypass').addEventListener('click', () => {
+        const nextBypass = !(state.roomStatus && state.roomStatus.eq_bypass);
+        sendRoomControls({ eq_bypass: nextBypass });
+      });
+
+      $('ctrl-upmix').addEventListener('change', (e) => {
+        sendRoomControls({ upmix_mode: e.target.value });
+      });
+
+      // Interactive Floorplan Controls
+      document.querySelectorAll('[data-fp-layer]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.floorplanLayer = btn.getAttribute('data-fp-layer') || 'all';
+          document.querySelectorAll('[data-fp-layer]').forEach((b) => {
+            b.setAttribute('aria-pressed', b === btn ? 'true' : 'false');
+          });
+          renderFloorplan();
+        });
+      });
+
+      function onInspectorCoordEdit() {
+        const idx = state.selectedFloorplanIndex;
+        if (idx < 0 || idx >= state.floorplanDraft.length) return;
+        const x = parseFloat($('fp-input-x').value);
+        const y = parseFloat($('fp-input-y').value);
+        const z = parseFloat($('fp-input-z').value);
+        const xover = parseInt($('fp-input-xover').value, 10);
+        if (Number.isFinite(x)) state.floorplanDraft[idx].coord_m[0] = Math.max(-12, Math.min(12, x));
+        if (Number.isFinite(y)) state.floorplanDraft[idx].coord_m[1] = Math.max(-4, Math.min(6, y));
+        if (Number.isFinite(z)) state.floorplanDraft[idx].coord_m[2] = Math.max(-12, Math.min(12, z));
+        if (Number.isFinite(xover)) state.floorplanDraft[idx].crossover_hz = Math.max(40, Math.min(200, xover));
+        state.floorplanDirty = true;
+        updateFloorplanActionButtons();
+        renderFloorplan();
+      }
+      for (const id of ['fp-input-x', 'fp-input-y', 'fp-input-z', 'fp-input-xover']) {
+        $(id).addEventListener('change', onInspectorCoordEdit);
+      }
+
+      $('btn-fp-reset').addEventListener('click', () => {
+        syncFloorplanDraftFromProfile();
+        $('fp-conflict-banner').hidden = true;
+        renderFloorplan();
+      });
+
+      $('btn-fp-reload').addEventListener('click', async () => {
+        $('fp-conflict-banner').hidden = true;
+        await refreshSelectedRoom();
+        showBanner('Reloaded latest room profile.', 'info');
+      });
+
+      $('btn-fp-save').addEventListener('click', async () => {
+        if (!state.roomProfile || !state.floorplanDraft.length) return;
+        const geom = computeFloorplanGeometry(state.floorplanDraft);
+        const updated = structuredClone(state.roomProfile);
+        updated.speakers = state.floorplanDraft.map((sp, i) => ({
+          ...sp,
+          room_geom_delay_us: geom[i].geomDelayUs,
+        }));
+        const headers = state.roomProfileEtag ? { 'If-Match': state.roomProfileEtag } : {};
+        try {
+          const { data, etag } = await api('/api/v1/room/profile', {
+            method: 'PUT',
+            roomId: state.selectedRoomId,
+            headers,
+            json: updated,
+          });
+          state.roomProfile = data;
+          state.roomProfileEtag = etag;
+          syncFloorplanDraftFromProfile();
+          $('fp-conflict-banner').hidden = true;
+          renderSelectedRoom();
+          showBanner('Saved floorplan coordinates, delays, and crossovers.', 'success');
+        } catch (err) {
+          if (err.status === 412 || err.status === 409 || err.code === 'version_conflict') {
+            $('fp-conflict-banner').hidden = false;
+            showBanner('Room profile changed on another client — reload before saving.', 'error');
+          } else {
+            showBanner(err.message, 'error');
+          }
+        }
+      });
+
+      // Server Settings: Clients & Music Assistant
+      $('btn-refresh-clients').addEventListener('click', () => refreshClients());
+
+      $('dialog-revoke-client').addEventListener('close', async () => {
+        const dialog = $('dialog-revoke-client');
+        const action = dialog.returnValue;
+        dialog.returnValue = '';
+        const target = state.pendingRevokeClient;
+        state.pendingRevokeClient = null;
+        if (action !== 'revoke' || !target) return;
+        try {
+          await api(`/api/v1/clients/${encodeURIComponent(target.client_id)}`, { method: 'DELETE' });
+          showBanner(`Revoked client "${target.name || target.client_id}".`, 'success');
+          await refreshClients();
+        } catch (err) {
+          showBanner(err.message, 'error');
+        }
+      });
+
+      $('ma-token').addEventListener('input', () => {
+        if ($('ma-token').value.trim()) {
+          $('ma-clear-token').checked = false;
+        }
+      });
+      $('ma-clear-token').addEventListener('change', () => {
+        if ($('ma-clear-token').checked) {
+          $('ma-token').value = '';
+        }
+      });
+
+      $('form-ma-settings').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const baseUrl = $('ma-base-url').value.trim();
+        const token = $('ma-token').value.trim();
+        const clearToken = $('ma-clear-token').checked;
+        const autoResume = $('ma-auto-resume').checked;
+        const payload = {
+          base_url: baseUrl,
+          clear_token: clearToken,
+          auto_resume: autoResume,
+        };
+        if (token) {
+          payload.token = token;
+        }
+        try {
+          const { data } = await api('/api/v1/settings/music-assistant', {
+            method: 'PUT',
+            json: payload,
+          });
+          state.maSettings = data;
+          renderMaSettings();
+          showBanner(
+            data.configured ? 'Saved Music Assistant settings (applied live).' : 'Disabled Music Assistant handoff.',
+            'success'
+          );
+        } catch (err) {
+          showBanner(err.message, 'error');
+        }
       });
 
       // Wire Auth Forms
@@ -1708,7 +2719,7 @@
       $('btn-signout').addEventListener('click', async () => {
         if (state.clientId && state.token) {
           try {
-            await api(`/api/v1/clients/${encodeURIComponent(state.clientId)}`, { method: 'DELETE' });
+            await api(`/api/v1/clients/${encodeURIComponent(state.clientId)}?force=true`, { method: 'DELETE' });
           } catch (_) {}
         }
         clearSession(true);
@@ -1721,14 +2732,41 @@
         refreshAll(true);
       });
 
-      // Pair Another Device Modal
+      // Pair Another Device Modal (with base64 SVG QR + live countdown)
+      function stopPairCountdown() {
+        if (state.pairCountdownTimer) {
+          clearInterval(state.pairCountdownTimer);
+          state.pairCountdownTimer = null;
+        }
+      }
+
+      $('dialog-pair-pin').addEventListener('close', stopPairCountdown);
+
       $('btn-pair-device').addEventListener('click', async () => {
         try {
-          const { data } = await api('/api/v1/pair/pin', { method: 'POST' });
+          const { data } = await api('/api/v1/pair/pin?include_qr_svg=true', { method: 'POST' });
           $('live-pair-pin').textContent = data.pin || '------';
           $('live-pair-uri').value = data.qr_uri || '';
-          const secs = Math.max(0, Math.round((data.expires_at_s || 0) - Date.now() / 1000));
-          $('live-pair-expiry').textContent = `Valid for ~${secs} seconds (single use).`;
+          const qrWrap = $('live-pair-qr-wrap');
+          const qrImg = $('live-pair-qr');
+          if (data.qr_svg_b64) {
+            qrImg.src = `data:image/svg+xml;base64,${data.qr_svg_b64}`;
+            qrWrap.hidden = false;
+          } else {
+            qrImg.removeAttribute('src');
+            qrWrap.hidden = true;
+          }
+          const expiresAtS = Number(data.expires_at_s || 0);
+          const updateCountdown = () => {
+            const secs = Math.max(0, Math.round(expiresAtS - Date.now() / 1000));
+            $('live-pair-expiry').textContent = secs > 0
+              ? `Valid for ${secs}s (single use).`
+              : 'PIN expired — close and click Pair SpatialFin Device to generate a new one.';
+            if (secs <= 0) stopPairCountdown();
+          };
+          stopPairCountdown();
+          updateCountdown();
+          state.pairCountdownTimer = setInterval(updateCountdown, 1000);
           $('dialog-pair-pin').showModal();
         } catch (e) {
           showBanner(e.message, 'error');
@@ -2056,6 +3094,12 @@
       renderLocalAlsa();
       checkHealth();
       setInterval(checkHealth, 15000);
+      setInterval(pollSelectedRoomStatus, 2000);
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          pollSelectedRoomStatus();
+        }
+      });
 
       if (state.token) {
         enterWorkspace();

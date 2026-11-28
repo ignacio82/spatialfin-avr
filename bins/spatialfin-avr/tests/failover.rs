@@ -91,12 +91,7 @@ fn truehd_real_bitstream_and_oamd_vbap_object_rendering_works_end_to_end() {
     // 2. Parse real OAMD payload from `oamd` crate via `truehd::structs::oamd` and render with synthetic 16-ch PCM
     let payload = truehd::structs::oamd::ObjectAudioMetadataPayload::read(oamd::EXAMPLE_DATA).unwrap();
     assert!(payload.object_count > 0);
-    let mut pcm = vec![[0_i32; 16]; 40];
-    for s in 0..40 {
-        for ch in 0..16 {
-            pcm[s][ch] = 2_000_000;
-        }
-    }
+    let pcm = vec![[2_000_000_i32; 16]; 40];
     let obj_block = renderer.render_oamd_payload_with_pcm(
         10_000,
         48_000,

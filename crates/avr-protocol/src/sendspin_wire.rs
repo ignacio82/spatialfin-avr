@@ -9,6 +9,23 @@ pub const SENDSPIN_NOISE_PATTERN: &str = "Noise_KKpsk2_25519_ChaChaPoly_SHA256";
 const MAX_NOISE_PLAINTEXT_CHUNK: usize = 56 * 1024;
 const MAX_WIRE_FRAME_BYTES: usize = 2 * 1024 * 1024;
 
+/// Compact inner-plaintext packet prefix tags (backward-compatible with legacy `0x7B` JSON).
+pub const WIRE_TAG_JSON: u8 = 0x01;
+pub const WIRE_TAG_BINARY_AUDIO: u8 = 0x02;
+pub const WIRE_TAG_FLAC_STREAMINFO: u8 = 0x03;
+
+/// Binary audio payload codec tags inside `WIRE_TAG_BINARY_AUDIO` packets.
+pub const BINARY_CODEC_PCM24LE: u8 = 0;
+pub const BINARY_CODEC_FLAC_FRAME: u8 = 1;
+
+/// Fixed binary audio packet header size:
+/// `[tag: u8][pts_us: i64_le][play_at_avr_us: i64_le][channels: u8][codec_tag: u8]`.
+pub const BINARY_AUDIO_HEADER_LEN: usize = 19;
+
+fn default_codec_pcm24() -> String {
+    "pcm24".to_string()
+}
+
 #[derive(Debug, Clone)]
 pub struct SendspinNoiseKeys {
     pub local_priv: Vec<u8>,
@@ -62,6 +79,8 @@ pub enum SendspinWireFrame {
         client_id: String,
         channels: u32,
         sample_rate_hz: u32,
+        #[serde(default = "default_codec_pcm24")]
+        codec: String,
     },
     ClockPing {
         client_local_us: i64,
@@ -87,6 +106,89 @@ pub enum SendspinWireFrame {
         underruns: u32,
         buffered_frames: u32,
     },
+}
+
+/// Decoded inner-plaintext packet over the Noise `KKpsk2` `:8937` transport.
+#[derive(Debug, Clone)]
+pub enum NoiseWirePacket {
+    /// Legacy `0x7B` or `0x01`-prefixed JSON [SendspinWireFrame].
+    Json(SendspinWireFrame),
+    /// Compact `0x02`-prefixed binary audio chunk (`pcm24le` or raw `flac_frame`).
+    BinaryAudio {
+        pts_us: i64,
+        play_at_avr_us: i64,
+        channels: u8,
+        codec_tag: u8,
+        payload: Vec<u8>,
+    },
+    /// Compact `0x03`-prefixed FLAC `fLaC` + `STREAMINFO` header emitted on init / `StreamClear`.
+    FlacStreamInfo { header: Vec<u8> },
+}
+
+pub fn encode_binary_audio_packet(
+    pts_us: i64,
+    play_at_avr_us: i64,
+    channels: u8,
+    codec_tag: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(BINARY_AUDIO_HEADER_LEN + payload.len());
+    out.push(WIRE_TAG_BINARY_AUDIO);
+    out.extend_from_slice(&pts_us.to_le_bytes());
+    out.extend_from_slice(&play_at_avr_us.to_le_bytes());
+    out.push(channels);
+    out.push(codec_tag);
+    out.extend_from_slice(payload);
+    out
+}
+
+pub fn encode_flac_streaminfo_packet(header: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + header.len());
+    out.push(WIRE_TAG_FLAC_STREAMINFO);
+    out.extend_from_slice(header);
+    out
+}
+
+pub fn decode_wire_packet(raw: &[u8]) -> Result<NoiseWirePacket, String> {
+    let Some(&tag) = raw.first() else {
+        return Err("Empty Noise wire packet".to_string());
+    };
+    match tag {
+        WIRE_TAG_BINARY_AUDIO => {
+            if raw.len() < BINARY_AUDIO_HEADER_LEN {
+                return Err(format!(
+                    "Truncated binary audio packet ({} < {})",
+                    raw.len(),
+                    BINARY_AUDIO_HEADER_LEN
+                ));
+            }
+            let pts_us = i64::from_le_bytes(raw[1..9].try_into().unwrap());
+            let play_at_avr_us = i64::from_le_bytes(raw[9..17].try_into().unwrap());
+            let channels = raw[17];
+            let codec_tag = raw[18];
+            Ok(NoiseWirePacket::BinaryAudio {
+                pts_us,
+                play_at_avr_us,
+                channels,
+                codec_tag,
+                payload: raw[BINARY_AUDIO_HEADER_LEN..].to_vec(),
+            })
+        }
+        WIRE_TAG_FLAC_STREAMINFO => Ok(NoiseWirePacket::FlacStreamInfo {
+            header: raw[1..].to_vec(),
+        }),
+        WIRE_TAG_JSON => {
+            let frame = serde_json::from_slice(&raw[1..])
+                .map_err(|e| format!("Tagged JSON frame decode failed: {e}"))?;
+            Ok(NoiseWirePacket::Json(frame))
+        }
+        b'{' => {
+            let frame = serde_json::from_slice(raw)
+                .map_err(|e| format!("Frame decode failed: {e}"))?;
+            Ok(NoiseWirePacket::Json(frame))
+        }
+        other => Err(format!("Unknown Noise wire packet tag 0x{other:02x}")),
+    }
 }
 
 /// Authenticated Noise `KKpsk2` encrypted TCP stream framing for Sendspin 1.0 audio & clock sync.
@@ -166,9 +268,8 @@ impl NoiseTcpTransport {
         Ok(Self { stream, noise })
     }
 
-    /// Sends one encrypted [SendspinWireFrame] (automatically chunking payloads > 56 KiB).
-    pub async fn send_frame(&mut self, frame: &SendspinWireFrame) -> Result<(), String> {
-        let encoded = serde_json::to_vec(frame).map_err(|e| format!("Frame encode failed: {e}"))?;
+    /// Encrypts and sends one plaintext payload (automatically chunking payloads > 56 KiB).
+    pub async fn send_plaintext(&mut self, encoded: &[u8]) -> Result<(), String> {
         if encoded.len() > MAX_WIRE_FRAME_BYTES {
             return Err("Encoded frame exceeds MAX_WIRE_FRAME_BYTES".to_string());
         }
@@ -189,8 +290,8 @@ impl NoiseTcpTransport {
         Ok(())
     }
 
-    /// Receives and decrypts one [SendspinWireFrame].
-    pub async fn recv_frame(&mut self) -> Result<SendspinWireFrame, String> {
+    /// Receives and decrypts one raw plaintext payload.
+    pub async fn recv_plaintext(&mut self) -> Result<Vec<u8>, String> {
         let mut hdr = [0u8; 4];
         self.stream
             .read_exact(&mut hdr)
@@ -214,7 +315,65 @@ impl NoiseTcpTransport {
                 return Err("Decrypted frame exceeds MAX_WIRE_FRAME_BYTES".to_string());
             }
         }
-        serde_json::from_slice(&assembled).map_err(|e| format!("Frame decode failed: {e}"))
+        Ok(assembled)
+    }
+
+    /// Sends one encrypted JSON [SendspinWireFrame] (automatically chunking payloads > 56 KiB).
+    pub async fn send_frame(&mut self, frame: &SendspinWireFrame) -> Result<(), String> {
+        let encoded = serde_json::to_vec(frame).map_err(|e| format!("Frame encode failed: {e}"))?;
+        self.send_plaintext(&encoded).await
+    }
+
+    /// Sends one compact `0x02`-prefixed binary audio chunk (raw `pcm24le` or `flac_frame`).
+    pub async fn send_binary_audio(
+        &mut self,
+        pts_us: i64,
+        play_at_avr_us: i64,
+        channels: u8,
+        codec_tag: u8,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        let pkt = encode_binary_audio_packet(pts_us, play_at_avr_us, channels, codec_tag, payload);
+        self.send_plaintext(&pkt).await
+    }
+
+    /// Sends one compact `0x03`-prefixed FLAC `fLaC` + `STREAMINFO` header.
+    pub async fn send_flac_streaminfo(&mut self, header: &[u8]) -> Result<(), String> {
+        let pkt = encode_flac_streaminfo_packet(header);
+        self.send_plaintext(&pkt).await
+    }
+
+    /// Receives and decodes one [NoiseWirePacket] (JSON control, binary audio, or FLAC header).
+    pub async fn recv_packet(&mut self) -> Result<NoiseWirePacket, String> {
+        let assembled = self.recv_plaintext().await?;
+        decode_wire_packet(&assembled)
+    }
+
+    /// Receives and decrypts one [SendspinWireFrame]. Binary PCM24 packets are transparently
+    /// mapped to [SendspinWireFrame::AudioChunk].
+    pub async fn recv_frame(&mut self) -> Result<SendspinWireFrame, String> {
+        match self.recv_packet().await? {
+            NoiseWirePacket::Json(frame) => Ok(frame),
+            NoiseWirePacket::BinaryAudio {
+                pts_us,
+                play_at_avr_us,
+                channels,
+                codec_tag: BINARY_CODEC_PCM24LE,
+                payload,
+            } => Ok(SendspinWireFrame::AudioChunk {
+                pts_us,
+                play_at_avr_us,
+                channels: channels as u32,
+                sample_rate_hz: crate::BUS_SAMPLE_RATE_HZ,
+                pcm_s24le: payload,
+            }),
+            NoiseWirePacket::BinaryAudio { codec_tag, .. } => Err(format!(
+                "Received non-PCM binary audio packet (codec_tag={codec_tag}) on JSON frame reader"
+            )),
+            NoiseWirePacket::FlacStreamInfo { .. } => {
+                Err("Received FLAC STREAMINFO packet on JSON frame reader".to_string())
+            }
+        }
     }
 }
 

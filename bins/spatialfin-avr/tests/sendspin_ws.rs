@@ -116,7 +116,7 @@ async fn sendspin_ws_handshakes_syncs_clock_streams_binary_0x04_clears_and_ends_
 
     let connected = mgr
         .connect_all(
-            &[ep.clone()],
+            std::slice::from_ref(&ep),
             "avr-test-id",
             "Living Room Theater",
             &ssrf,
@@ -188,7 +188,23 @@ async fn live_sendspin_ws_handshake_probe() {
         .await;
     assert_eq!(connected, vec!["live-probe-speaker"]);
 
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Stream 100 ms of quiet test audio then flush via stream/clear to verify live playback + clear.
+    for b in 0..10_u64 {
+        let mut mono_s24 = Vec::with_capacity(480 * 3);
+        for f in 0..480 {
+            let s = (2.0 * std::f64::consts::PI * 440.0 * (f as f64) / 48_000.0).sin();
+            let v = (s * 400_000.0).round() as i32;
+            mono_s24.push((v & 0xFF) as u8);
+            mono_s24.push(((v >> 8) & 0xFF) as u8);
+            mono_s24.push(((v >> 16) & 0xFF) as u8);
+        }
+        let mut map = std::collections::HashMap::new();
+        map.insert("live-probe-speaker".to_string(), (1_u32, mono_s24));
+        hub.send_audio_chunks((b as i64) * 10_000, avr_protocol::clock_boottime_us() + 120_000, map);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    hub.broadcast_stream_clear();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     mgr.disconnect_all().await;
 }
 

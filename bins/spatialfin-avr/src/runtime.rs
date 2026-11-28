@@ -1,24 +1,184 @@
 use crate::dsp::{
-    DriftMicroResampler, RoomEqProfile, TheaterDspEngine, UpmixMode, VideoDriftController,
-    DSP_BLOCK_FRAMES,
+    compute_logical_crossovers, DriftMicroResampler, RoomEqProfile, TheaterDspEngine, UpmixMode,
+    VideoDriftController, DSP_BLOCK_FRAMES,
 };
 use crate::ingest::{open_audio_source_stream_blocking, IngestPacket, RangeReaderConfig, DEFAULT_RANGE_SKIP_THRESHOLD_BYTES};
 use crate::sendspin::SendspinLiveHub;
-use crate::spatial::{IdentityBedRenderer, LogicalAudioBlock, SpatialRenderer};
+use crate::spatial::{
+    IdentityBedRenderer, LogicalAudioBlock, RendererStatus, SpatialRenderer, LOGICAL_BUS_CHANNELS,
+};
 use crate::truehd_vbap::TrueHdAtmosRenderer;
 use avr_protocol::ssrf::SsrfPolicy;
 use avr_protocol::{
-    clock_boottime_us, RedactedSecret, RoomProfileResponse, BUS_SAMPLE_RATE_HZ,
+    clock_boottime_us, RedactedSecret, RoomProfileResponse, RoomSpeakerConfig, BUS_SAMPLE_RATE_HZ,
     DEFAULT_SENDSPIN_BUFFER_US,
 };
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tracing::{info, warn};
 
 const FADE_IN_FRAMES: usize = 1_440; // 30 ms at 48 kHz
+const OAMD_NONE_SENTINEL: u16 = u16::MAX;
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveRendererModeCode {
+    Idle = 0,
+    Bed = 1,
+    TrueHdVbap = 2,
+}
+
+impl LiveRendererModeCode {
+    fn from_mode_str(mode: &str) -> Self {
+        match mode {
+            "truehd_vbap" => Self::TrueHdVbap,
+            "bed" => Self::Bed,
+            _ => Self::Idle,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Bed,
+            2 => Self::TrueHdVbap,
+            _ => Self::Idle,
+        }
+    }
+
+    pub fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::Idle => None,
+            Self::Bed => Some("bed"),
+            Self::TrueHdVbap => Some("truehd_vbap"),
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveFallbackReasonCode {
+    None = 0,
+    OamdParseError = 1,
+    TrueHdDecodeError = 2,
+    Other = 3,
+}
+
+impl LiveFallbackReasonCode {
+    fn from_opt_str(reason: Option<&str>) -> Self {
+        match reason {
+            None => Self::None,
+            Some("oamd_parse_error") => Self::OamdParseError,
+            Some("truehd_decode_error") => Self::TrueHdDecodeError,
+            Some(_) => Self::Other,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::OamdParseError,
+            2 => Self::TrueHdDecodeError,
+            3 => Self::Other,
+            _ => Self::None,
+        }
+    }
+
+    pub fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::OamdParseError => Some("oamd_parse_error"),
+            Self::TrueHdDecodeError => Some("truehd_decode_error"),
+            Self::Other => Some("decoder_fallback"),
+        }
+    }
+}
+
+/// Lock-free, zero-allocation live renderer telemetry shared between `spatialfin-dsp-rt`
+/// and Tokio HTTP/WS readers.
+pub struct LiveRendererSnapshot {
+    mode: AtomicU8,
+    fallback_active: AtomicBool,
+    fallback_reason: AtomicU8,
+    active_oamd_objects: AtomicU16,
+    decoded_oamd_payloads: AtomicU64,
+}
+
+impl Default for LiveRendererSnapshot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveRendererSnapshot {
+    pub fn new() -> Self {
+        Self {
+            mode: AtomicU8::new(LiveRendererModeCode::Idle as u8),
+            fallback_active: AtomicBool::new(false),
+            fallback_reason: AtomicU8::new(LiveFallbackReasonCode::None as u8),
+            active_oamd_objects: AtomicU16::new(OAMD_NONE_SENTINEL),
+            decoded_oamd_payloads: AtomicU64::new(0),
+        }
+    }
+
+    pub fn update_from_status(&self, status: &RendererStatus) {
+        self.update_metrics(
+            &status.renderer_mode,
+            status.active_oamd_objects,
+            status.fallback_active,
+            status.fallback_reason.as_deref(),
+        );
+    }
+
+    /// Zero-allocation atomic update suitable for the 10 ms real-time audio loop.
+    pub fn update_metrics(
+        &self,
+        renderer_mode: &str,
+        active_oamd_objects: Option<u16>,
+        fallback_active: bool,
+        fallback_reason: Option<&str>,
+    ) {
+        let mode = LiveRendererModeCode::from_mode_str(renderer_mode) as u8;
+        let reason = LiveFallbackReasonCode::from_opt_str(fallback_reason) as u8;
+        let objs = active_oamd_objects.unwrap_or(OAMD_NONE_SENTINEL);
+        self.fallback_reason.store(reason, Ordering::Relaxed);
+        self.active_oamd_objects.store(objs, Ordering::Relaxed);
+        self.fallback_active
+            .store(fallback_active, Ordering::Relaxed);
+        self.mode.store(mode, Ordering::Release);
+    }
+
+    pub fn set_decoded_oamd_payloads(&self, count: u64) {
+        self.decoded_oamd_payloads.store(count, Ordering::Relaxed);
+    }
+
+    pub fn reset(&self) {
+        self.fallback_active.store(false, Ordering::Relaxed);
+        self.fallback_reason
+            .store(LiveFallbackReasonCode::None as u8, Ordering::Relaxed);
+        self.active_oamd_objects
+            .store(OAMD_NONE_SENTINEL, Ordering::Relaxed);
+        self.decoded_oamd_payloads.store(0, Ordering::Relaxed);
+        self.mode
+            .store(LiveRendererModeCode::Idle as u8, Ordering::Release);
+    }
+
+    /// Reads `(renderer_mode, active_oamd_objects, fallback_active, fallback_reason)`.
+    pub fn read(&self) -> (Option<&'static str>, Option<u16>, bool, Option<&'static str>) {
+        let mode = LiveRendererModeCode::from_u8(self.mode.load(Ordering::Acquire)).as_str();
+        let fallback_active = self.fallback_active.load(Ordering::Relaxed);
+        let fallback_reason =
+            LiveFallbackReasonCode::from_u8(self.fallback_reason.load(Ordering::Relaxed)).as_str();
+        let raw_objs = self.active_oamd_objects.load(Ordering::Relaxed);
+        let active_oamd_objects = if raw_objs == OAMD_NONE_SENTINEL {
+            None
+        } else {
+            Some(raw_objs)
+        };
+        (mode, active_oamd_objects, fallback_active, fallback_reason)
+    }
+}
 
 /// Lock-free runtime parameters shared between `RoomBackend` RPCs and `spatialfin-dsp-rt`.
 pub struct LiveRuntimeControl {
@@ -27,16 +187,30 @@ pub struct LiveRuntimeControl {
     eq_bypass: AtomicBool,
     upmix_mode: AtomicU8,
     target_ppm_bits: AtomicU64,
+    crossover_version: AtomicU64,
+    crossover_hz: [AtomicU16; LOGICAL_BUS_CHANNELS],
 }
 
 impl LiveRuntimeControl {
     pub fn new(master_volume: f64, muted: bool, eq_bypass: bool) -> Self {
+        Self::new_with_mode(master_volume, muted, eq_bypass, UpmixMode::Native, &[80; LOGICAL_BUS_CHANNELS])
+    }
+
+    pub fn new_with_mode(
+        master_volume: f64,
+        muted: bool,
+        eq_bypass: bool,
+        upmix_mode: UpmixMode,
+        crossovers: &[u16; LOGICAL_BUS_CHANNELS],
+    ) -> Self {
         Self {
             master_volume_bits: AtomicU64::new(master_volume.to_bits()),
             muted: AtomicBool::new(muted),
             eq_bypass: AtomicBool::new(eq_bypass),
-            upmix_mode: AtomicU8::new(UpmixMode::Native as u8),
+            upmix_mode: AtomicU8::new(upmix_mode as u8),
             target_ppm_bits: AtomicU64::new(0.0_f64.to_bits()),
+            crossover_version: AtomicU64::new(0),
+            crossover_hz: std::array::from_fn(|i| AtomicU16::new(crossovers[i].clamp(40, 200))),
         }
     }
 
@@ -56,6 +230,22 @@ impl LiveRuntimeControl {
 
     pub fn set_target_ppm(&self, ppm: f64) {
         self.target_ppm_bits.store(ppm.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn set_crossovers_from_speakers(&self, speakers: &[RoomSpeakerConfig]) {
+        let hz = compute_logical_crossovers(speakers);
+        for (slot, &val) in self.crossover_hz.iter().zip(hz.iter()) {
+            slot.store(val, Ordering::Relaxed);
+        }
+        self.crossover_version.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn crossover_version(&self) -> u64 {
+        self.crossover_version.load(Ordering::Acquire)
+    }
+
+    pub fn crossover_hz_snapshot(&self) -> [u16; LOGICAL_BUS_CHANNELS] {
+        std::array::from_fn(|i| self.crossover_hz[i].load(Ordering::Relaxed))
     }
 
     pub fn snapshot(&self) -> (f64, bool, bool, UpmixMode, f64) {
@@ -116,6 +306,7 @@ pub struct PipelineLaunchParams {
     pub ssrf_policy: SsrfPolicy,
     pub live_hub: SendspinLiveHub,
     pub live_control: Option<Arc<LiveRuntimeControl>>,
+    pub live_renderer: Option<Arc<LiveRendererSnapshot>>,
     pub shared_drift: Option<Arc<Mutex<VideoDriftController>>>,
 }
 
@@ -202,6 +393,12 @@ fn run_pipeline_loop(params: PipelineLaunchParams, stop: Arc<AtomicBool>, launch
     dsp.set_volume(init_vol, init_muted);
     dsp.set_eq_bypass(init_eq_bypass);
     dsp.set_upmix_mode(init_upmix);
+    let mut seen_crossover_version = live_control.crossover_version();
+    dsp.update_crossovers_hz(&live_control.crossover_hz_snapshot());
+
+    if let Some(ref snap) = params.live_renderer {
+        snap.update_from_status(&renderer.status());
+    }
 
     let mut resampler = DriftMicroResampler::new();
     let mut eof_reached = false;
@@ -249,9 +446,13 @@ fn run_pipeline_loop(params: PipelineLaunchParams, stop: Arc<AtomicBool>, launch
                                 }
                             }
                             if renderer.status().fallback_active {
+                                let st = renderer.status();
+                                if let Some(ref snap) = params.live_renderer {
+                                    snap.update_from_status(&st);
+                                }
                                 warn!(
                                     "TrueHD Atmos renderer failed over to FFmpeg PCM bed: {:?}",
-                                    renderer.status().fallback_reason
+                                    st.fallback_reason
                                 );
                                 break;
                             }
@@ -303,6 +504,18 @@ fn run_pipeline_loop(params: PipelineLaunchParams, stop: Arc<AtomicBool>, launch
         dsp.set_volume(vol, muted);
         dsp.set_eq_bypass(eq_bypass);
         dsp.set_upmix_mode(upmix_mode);
+        let cur_xover_ver = live_control.crossover_version();
+        if cur_xover_ver != seen_crossover_version {
+            seen_crossover_version = cur_xover_ver;
+            dsp.update_crossovers_hz(&live_control.crossover_hz_snapshot());
+        }
+
+        if block_idx % 100 == 0 {
+            if let Some(ref snap) = params.live_renderer {
+                let (mode, objs, fb, reason) = renderer.live_metrics();
+                snap.update_metrics(mode, objs, fb, reason);
+            }
+        }
 
         let processed = dsp.process_block(&block);
         let play_at_avr_us = params.t_dac_0_avr_us + block_idx * 10_000;

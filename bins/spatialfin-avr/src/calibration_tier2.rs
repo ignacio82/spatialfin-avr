@@ -187,7 +187,7 @@ pub fn find_chirp_onset_subsample(
 
     // Cross-correlation: IFFT(A * conj(B))
     for (ca, cb) in spec_a.iter_mut().zip(spec_b.iter()) {
-        *ca = *ca * cb.conj();
+        *ca *= cb.conj();
     }
     let mut corr = c2r.make_output_vec();
     c2r.process(&mut spec_a, &mut corr).ok()?;
@@ -195,8 +195,8 @@ pub fn find_chirp_onset_subsample(
     let valid_lags = slice.len().saturating_sub(template.len()).max(1);
     let mut best_idx = 0usize;
     let mut best_val = 0.0_f64;
-    for i in 0..valid_lags {
-        let v = (corr[i] as f64).abs();
+    for (i, &c) in corr.iter().enumerate().take(valid_lags) {
+        let v = (c as f64).abs();
         if v > best_val {
             best_val = v;
             best_idx = i;
@@ -372,8 +372,7 @@ pub fn synthesize_bounded_peq(
             .min((spec.len() - 1) as f64) as usize;
         let mut mag_sq = 0.0_f64;
         let mut count = 0usize;
-        for k in lo..=hi {
-            let c = spec[k];
+        for &c in spec.iter().take(hi + 1).skip(lo) {
             mag_sq += (c.re as f64).powi(2) + (c.im as f64).powi(2);
             count += 1;
         }

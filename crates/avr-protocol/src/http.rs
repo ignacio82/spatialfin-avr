@@ -1,4 +1,4 @@
-use crate::auth::{AuthError, AuthManager, PairedClientRecord};
+use crate::auth::{compute_tls_sas, render_qr_svg_base64, AuthError, AuthManager, PairedClientRecord};
 use crate::ssrf::SsrfPolicy;
 use crate::{
     validate_calibration_center_snap, validate_calibration_chime,
@@ -11,23 +11,28 @@ use crate::{
     CalibrationSweepStartRequest, CalibrationSweepStartResponse, CalibrationSweepUploadMetadata,
     CalibrationSweepUploadResponse, ClientRevokeResponse, CreateRoomRequest, DeleteRoomResponse,
     HealthResponse, HelloOkPayload, HttpErrorResponse, LocalOutputPairRequest,
-    LocalOutputProbeChimeRequest, LocalOutputsDiscoverResponse, NoiseEndpointProvisionRequest,
-    NoiseEndpointProvisionResponse, PairClaimRequest, PairClaimResponse, PairPinResponse,
+    LocalOutputProbeChimeRequest, LocalOutputsDiscoverResponse, MusicAssistantSettingsRequest,
+    MusicAssistantSettingsResponse, NoiseEndpointProvisionRequest, NoiseEndpointProvisionResponse,
+    PairClaimRequest, PairClaimResponse, PairPinResponse, PairedClientsResponse,
     PlaybackLoadOkPayload, PlaybackLoadRequest, PlaybackPauseOkPayload, PlaybackPauseRequest,
     PlaybackReadyOkPayload, PlaybackReadyRequest, PlaybackStallRequest,
-    PlaybackVideoTimingPayload, RoomProfileResponse, RoomSetEqBypassOkPayload,
-    RoomSetEqBypassRequest, RoomSetUpmixModeOkPayload, RoomSetUpmixModeRequest,
-    RoomSetVolumeOkPayload, RoomSetVolumeRequest, RoomSummary, RoomsListResponse,
-    SessionHeartbeatPayload, SessionStartOkPayload, SessionStartRequest, SessionStopOkPayload,
-    SessionStopRequest, SpeakerPairRequest, SpeakerPairResponse, SpeakerProbeChimeRequest,
-    SpeakerUnpairResponse, SpeakersDiscoverResponse, SpeakersListResponse, UpdateRoomRequest,
-    WsEnvelope, MAX_MULTIPART_UPLOAD_BYTES, PROTOCOL_VERSION,
+    PlaybackVideoTimingPayload, RoomControlsUpdateRequest, RoomProfileResponse,
+    RoomSetEqBypassOkPayload, RoomSetEqBypassRequest, RoomSetUpmixModeOkPayload,
+    RoomSetUpmixModeRequest, RoomSetVolumeOkPayload, RoomSetVolumeRequest, RoomSummary,
+    RoomsListResponse, SessionHeartbeatPayload, SessionStartOkPayload, SessionStartRequest,
+    SessionStopOkPayload, SessionStopRequest, SpeakerPairRequest, SpeakerPairResponse,
+    SpeakerProbeChimeRequest, SpeakerUnpairResponse, SpeakersDiscoverResponse,
+    SpeakersListResponse, UpdateRoomRequest, WsEnvelope, WsTicketResponse,
+    MAX_MULTIPART_UPLOAD_BYTES, PROTOCOL_VERSION,
 };
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
+use std::time::Duration;
+use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer, ExposeHeaders};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -367,6 +372,55 @@ pub trait ControlPlaneBackend: Send + Sync {
             ))
         })
     }
+
+    // Phase A: Live non-session room controls & runtime Music Assistant settings
+    fn update_room_controls(
+        &self,
+        _req: RoomControlsUpdateRequest,
+    ) -> BoxFuture<'_, Result<AvrStatusResponse, BackendError>> {
+        Box::pin(async {
+            Err(BackendError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_implemented",
+                "POST /api/v1/room/controls not implemented",
+            ))
+        })
+    }
+    fn get_music_assistant_settings(
+        &self,
+    ) -> BoxFuture<'_, Result<MusicAssistantSettingsResponse, BackendError>> {
+        Box::pin(async {
+            Err(BackendError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_implemented",
+                "GET /api/v1/settings/music-assistant not implemented",
+            ))
+        })
+    }
+    fn put_music_assistant_settings(
+        &self,
+        _req: MusicAssistantSettingsRequest,
+    ) -> BoxFuture<'_, Result<MusicAssistantSettingsResponse, BackendError>> {
+        Box::pin(async {
+            Err(BackendError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_implemented",
+                "PUT /api/v1/settings/music-assistant not implemented",
+            ))
+        })
+    }
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct PairPinQuery {
+    #[serde(default)]
+    pub include_qr_svg: bool,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct RevokeClientQuery {
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -405,6 +459,8 @@ pub struct ControlPlaneState {
     pub advertised_host: String,
     pub advertised_port: u16,
     pub use_tls: bool,
+    pub tls_spki_sha256: Option<String>,
+    pub cors_origins: Vec<String>,
     pub temp_dir: PathBuf,
     pub local_admin_secret: Option<String>,
     pub ssrf_policy: SsrfPolicy,
@@ -414,19 +470,73 @@ pub struct ControlPlaneState {
     pub ws_observer_count: std::sync::atomic::AtomicUsize,
 }
 
+/// Parses and validates a comma-separated `SPATIALFIN_AVR_CORS_ORIGINS` allowlist.
+/// Fails closed on wildcards (`*`), malformed origins, or non-http(s) schemes.
+pub fn validate_cors_origins(raw: &str) -> Result<Vec<String>, String> {
+    let mut normalized = Vec::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "*" || trimmed.contains('*') {
+            return Err("Wildcard '*' is not allowed in SPATIALFIN_AVR_CORS_ORIGINS".to_string());
+        }
+        let parsed = url::Url::parse(trimmed)
+            .map_err(|e| format!("Invalid CORS origin '{}': {}", trimmed, e))?;
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            return Err(format!(
+                "CORS origin '{}' must use http or https scheme",
+                trimmed
+            ));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(format!("CORS origin '{}' must not contain credentials", trimmed));
+        }
+        if parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || (!parsed.path().is_empty() && parsed.path() != "/")
+        {
+            return Err(format!(
+                "CORS origin '{}' must be an exact origin without path/query/fragment",
+                trimmed
+            ));
+        }
+        let Some(host) = parsed.host_str() else {
+            return Err(format!("CORS origin '{}' is missing a host", trimmed));
+        };
+        let origin = match parsed.port() {
+            Some(port) => format!("{}://{}:{}", parsed.scheme(), host, port),
+            None => format!("{}://{}", parsed.scheme(), host),
+        };
+        if !normalized.contains(&origin) {
+            normalized.push(origin);
+        }
+    }
+    Ok(normalized)
+}
+
 const WEB_UI_HTML: &str = include_str!("web_ui.html");
 
 pub fn build_router(state: Arc<ControlPlaneState>) -> Router {
-    Router::new()
+    let cors_origins = state.cors_origins.clone();
+    let router = Router::new()
         .route("/", get(web_ui_handler))
         .route("/ui", get(web_ui_handler))
         .route("/health", get(health_handler))
         .route("/api/v1/info", get(info_handler))
         .route("/api/v1/pair/pin", post(pair_pin_handler))
         .route("/api/v1/pair/claim", post(pair_claim_handler))
+        .route("/api/v1/ws/ticket", post(ws_ticket_handler))
+        .route("/api/v1/clients", get(list_clients_handler))
         .route("/api/v1/clients/{client_id}", delete(revoke_client_handler))
         .route("/api/v1/status", get(status_handler))
+        .route("/api/v1/room/controls", post(room_controls_handler))
         .route("/api/v1/room/profile", get(get_room_profile_handler).put(put_room_profile_handler))
+        .route(
+            "/api/v1/settings/music-assistant",
+            get(get_music_assistant_settings_handler).put(put_music_assistant_settings_handler),
+        )
         .route("/api/v1/calibration/chime", post(calibration_chime_handler))
         .route("/api/v1/calibration/center-snap", post(calibration_center_snap_handler))
         .route("/api/v1/calibration/sweeps", post(calibration_sweep_start_handler))
@@ -464,7 +574,79 @@ pub fn build_router(state: Arc<ControlPlaneState>) -> Router {
             post(provision_noise_endpoint_handler),
         )
         .route("/ws/v1/control", get(crate::ws::ws_upgrade_handler))
-        .with_state(state)
+        .with_state(state);
+
+    if cors_origins.is_empty() {
+        return router;
+    }
+
+    let origin_header_values: Vec<HeaderValue> = cors_origins
+        .iter()
+        .filter_map(|o| HeaderValue::from_str(o).ok())
+        .collect();
+    let cors_layer = CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origin_header_values))
+        .allow_methods(AllowMethods::list([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ]))
+        .allow_headers(AllowHeaders::list([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::IF_MATCH,
+            HeaderName::from_static("x-avr-room-id"),
+            HeaderName::from_static("x-avr-local-admin"),
+        ]))
+        .expose_headers(ExposeHeaders::list([header::ETAG]))
+        .max_age(Duration::from_secs(600));
+
+    let allowed_arc = Arc::new(cors_origins);
+    router
+        .layer(cors_layer)
+        .layer(middleware::from_fn_with_state(
+            allowed_arc,
+            pna_preflight_middleware,
+        ))
+}
+
+async fn pna_preflight_middleware(
+    State(allowed_origins): State<Arc<Vec<String>>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let req_origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .map(String::from);
+    let wants_pna = req
+        .headers()
+        .get("access-control-request-private-network")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+    let is_options = req.method() == Method::OPTIONS;
+
+    let mut resp = next.run(req).await;
+    if is_options && wants_pna {
+        if let Some(origin) = req_origin {
+            if allowed_origins.iter().any(|o| o.eq_ignore_ascii_case(&origin)) {
+                resp.headers_mut().insert(
+                    HeaderName::from_static("access-control-allow-private-network"),
+                    HeaderValue::from_static("true"),
+                );
+                resp.headers_mut().append(
+                    header::VARY,
+                    HeaderValue::from_static("Access-Control-Request-Private-Network"),
+                );
+            }
+        }
+    }
+    resp
 }
 
 pub async fn authorize_headers(
@@ -533,6 +715,7 @@ async fn pair_pin_handler(
     State(state): State<Arc<ControlPlaneState>>,
     extensions: axum::http::Extensions,
     headers: HeaderMap,
+    Query(query): Query<PairPinQuery>,
 ) -> Response {
     let peer_is_loopback = extensions
         .get::<ConnectInfo<SocketAddr>>()
@@ -551,13 +734,34 @@ async fn pair_pin_handler(
         }
     }
     let mut auth = state.auth.lock().await;
-    match auth.arm_pin(&state.advertised_host, state.advertised_port, state.use_tls) {
-        Ok((pin, qr_uri, expires_at_s)) => Json(PairPinResponse {
-            pin,
-            qr_uri,
-            expires_at_s,
-        })
-        .into_response(),
+    let spki = if state.use_tls {
+        state.tls_spki_sha256.clone()
+    } else {
+        None
+    };
+    match auth.arm_pin_with_tls(
+        &state.advertised_host,
+        state.advertised_port,
+        state.use_tls,
+        spki.as_deref(),
+    ) {
+        Ok((pin, qr_uri, expires_at_s)) => {
+            let qr_svg_b64 = if query.include_qr_svg {
+                render_qr_svg_base64(&qr_uri)
+            } else {
+                None
+            };
+            let tls_sas = spki.as_deref().and_then(compute_tls_sas);
+            Json(PairPinResponse {
+                pin,
+                qr_uri,
+                expires_at_s,
+                qr_svg_b64,
+                tls_spki_sha256: spki,
+                tls_sas,
+            })
+            .into_response()
+        }
         Err(AuthError::PairingDisabled) => BackendError::new(
             StatusCode::FORBIDDEN,
             "pairing_disabled",
@@ -571,6 +775,23 @@ async fn pair_pin_handler(
         )
         .into_http_response(),
     }
+}
+
+async fn ws_ticket_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+) -> Response {
+    let client_id = match authorize_headers(&state, &headers).await {
+        Ok(cid) => cid,
+        Err(resp) => return resp,
+    };
+    let mut auth = state.auth.lock().await;
+    let (ticket, expires_in_s) = auth.issue_ws_ticket(&client_id);
+    Json(WsTicketResponse {
+        ticket,
+        expires_in_s,
+    })
+    .into_response()
 }
 
 async fn pair_claim_handler(
@@ -638,13 +859,44 @@ async fn pair_claim_handler(
     .into_response()
 }
 
+async fn list_clients_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+) -> Response {
+    let caller_id = match authorize_headers(&state, &headers).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let auth = state.auth.lock().await;
+    let clients = auth.paired_client_summaries(Some(&caller_id));
+    Json(PairedClientsResponse { clients }).into_response()
+}
+
 async fn revoke_client_handler(
     State(state): State<Arc<ControlPlaneState>>,
     headers: HeaderMap,
     Path(client_id): Path<String>,
+    Query(query): Query<RevokeClientQuery>,
 ) -> Response {
-    if let Err(resp) = authorize_headers(&state, &headers).await {
-        return resp;
+    let caller_id = match authorize_headers(&state, &headers).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if client_id == "static-admin" {
+        return BackendError::new(
+            StatusCode::FORBIDDEN,
+            "cannot_revoke_static_admin",
+            "Cannot revoke the static SPATIALFIN_AVR_TOKEN administrator",
+        )
+        .into_http_response();
+    }
+    if caller_id == client_id && !query.force {
+        return BackendError::new(
+            StatusCode::CONFLICT,
+            "cannot_revoke_self",
+            "Pass ?force=true to revoke the currently authenticated client",
+        )
+        .into_http_response();
     }
     let (revoked, snapshot) = {
         let mut auth = state.auth.lock().await;
@@ -655,6 +907,52 @@ async fn revoke_client_handler(
         state.backend.on_clients_changed(snapshot).await;
     }
     Json(ClientRevokeResponse { revoked }).into_response()
+}
+
+async fn room_controls_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Query(query): Query<RoomQuery>,
+    Json(req): Json<RoomControlsUpdateRequest>,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    let backend = match resolve_backend_for_room(&state, extract_room_id(&headers, &query)).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    match backend.update_room_controls(req).await {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => err.into_http_response(),
+    }
+}
+
+async fn get_music_assistant_settings_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    match state.backend.get_music_assistant_settings().await {
+        Ok(ok) => Json(ok).into_response(),
+        Err(err) => err.into_http_response(),
+    }
+}
+
+async fn put_music_assistant_settings_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Json(req): Json<MusicAssistantSettingsRequest>,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    match state.backend.put_music_assistant_settings(req).await {
+        Ok(ok) => Json(ok).into_response(),
+        Err(err) => err.into_http_response(),
+    }
 }
 
 async fn status_handler(

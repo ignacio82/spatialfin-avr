@@ -6,11 +6,12 @@ use avr_protocol::{
     CalibrationChimeRequest, CalibrationLipSyncChirpPayload, CalibrationRevertResponse,
     CalibrationSweepStartRequest, CalibrationSweepUploadResponse, ClockPingOkPayload,
     ClockPingRequest, DecoderFallbackPayload, HelloOkPayload, HelloRequest, HttpErrorResponse,
-    MaStateChangedPayload, PairClaimRequest, PairClaimResponse, PlaybackLoadRequest,
-    PlaybackPauseRequest, PlaybackReadyOkPayload, PlaybackReadyRequest,
+    MaStateChangedPayload, PairClaimRequest, PairClaimResponse, PairPinResponse,
+    PlaybackLoadRequest, PlaybackPauseRequest, PlaybackReadyOkPayload, PlaybackReadyRequest,
     PlaybackResyncRequiredPayload, PlaybackStallRequest, PlaybackVideoTimingPayload,
-    RoomProfileResponse, RoomProfileUpdatedPayload, RoomSetEqBypassRequest,
-    RoomSetUpmixModeRequest, RoomSetVolumeRequest, RoomStateChangedPayload, RpcErrorPayload,
+    RoomControlsUpdateRequest, RoomProfileResponse, RoomProfileUpdatedPayload,
+    RoomSetEqBypassRequest, RoomSetUpmixModeRequest, RoomSetVolumeRequest,
+    RoomStateChangedPayload, RpcErrorPayload,
     SessionHeartbeatPayload, SessionReleasedPayload, SessionStartOkPayload, SessionStartRequest,
     SessionStopRequest, SpeakerDegradedPayload, SpeakerRestoredPayload, TelemetrySessionPayload,
     WsEnvelope,
@@ -218,6 +219,14 @@ fn all_spec0_manifest_fixtures_roundtrip_and_validate() {
                 let _: PairClaimResponse = serde_json::from_value(payload_val).unwrap();
                 None
             }
+            "pair_pin_ok" => {
+                let _: PairPinResponse = serde_json::from_value(payload_val).unwrap();
+                None
+            }
+            "room_controls_req" => {
+                let _: RoomControlsUpdateRequest = serde_json::from_value(payload_val).unwrap();
+                None
+            }
             "rpc_error" => {
                 let _: RpcErrorPayload = serde_json::from_value(payload_val).unwrap();
                 None
@@ -262,4 +271,73 @@ fn canonical_19_audio_codec_tokens_match_hello_ok_fixture() {
         .collect();
     assert_eq!(actual.len(), 19);
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn phase_a_additive_dtos_qr_svg_and_paired_client_summaries() {
+    use avr_protocol::auth::{render_qr_svg_base64, AuthManager};
+    use avr_protocol::{LocalAudioOutputDevice, PairPinResponse};
+    use base64::Engine;
+
+    let svg_b64 = render_qr_svg_base64("spatialfin-avr://pair?host=192.168.1.90&port=1986&pin=123456")
+        .expect("QR SVG base64 should render");
+    let svg_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&svg_b64)
+        .expect("QR SVG should be valid base64");
+    let svg_text = String::from_utf8(svg_bytes).expect("QR SVG should be UTF-8");
+    assert!(svg_text.contains("<svg"), "Decoded QR should contain <svg");
+
+    let mut auth = AuthManager::new("avr-test".to_string(), None, vec![]).unwrap();
+    let peer_ip: std::net::IpAddr = "192.168.1.42".parse().unwrap();
+    let (pin1, _, _) = auth.arm_pin("192.168.1.90", 1986, false).unwrap();
+    let _tok1 = auth
+        .claim_pin(peer_ip, &pin1, "client-a", "Galaxy XR")
+        .expect("claim client-a");
+    let (pin2, _, _) = auth.arm_pin("192.168.1.90", 1986, false).unwrap();
+    let _tok2 = auth
+        .claim_pin(peer_ip, &pin2, "client-b", "Desktop Browser")
+        .expect("claim client-b");
+
+    assert_eq!(auth.paired_clients().len(), 2);
+    let summaries = auth.paired_client_summaries(Some("client-b"));
+    assert_eq!(summaries.len(), 2);
+    let b = summaries.iter().find(|c| c.client_id == "client-b").unwrap();
+    let a = summaries.iter().find(|c| c.client_id == "client-a").unwrap();
+    assert!(b.is_current);
+    assert!(!a.is_current);
+
+    let pin_resp: PairPinResponse = serde_json::from_value(serde_json::json!({
+        "pin": "654321",
+        "qr_uri": "spatialfin-avr://pair?pin=654321",
+        "expires_at_s": 12345
+    }))
+    .unwrap();
+    assert!(pin_resp.qr_svg_b64.is_none());
+
+    let dev: LocalAudioOutputDevice = serde_json::from_value(serde_json::json!({
+        "device_id": "plughw:0,3",
+        "name": "HDMI 0",
+        "card_index": 0,
+        "device_index": 3,
+        "kind": "hdmi",
+        "min_channels": 2,
+        "max_channels": 8
+    }))
+    .unwrap();
+    assert!(dev.supported_formats.is_empty());
+    assert!(dev.supported_channel_counts.is_empty());
+    assert!(!dev.in_use);
+    assert!(dev.capability_warning.is_none());
+
+    let chirp: CalibrationLipSyncChirpPayload = serde_json::from_value(serde_json::json!({
+        "roles": ["FL"],
+        "mode": "midband",
+        "start_avr_us": 1000000,
+        "repeat_count": 5,
+        "interval_ms": 500,
+        "gain_dbfs": -18.0
+    }))
+    .unwrap();
+    assert!(!chirp.bypass_hw_delay);
+    assert!(chirp.lead_in_ms.is_none());
 }

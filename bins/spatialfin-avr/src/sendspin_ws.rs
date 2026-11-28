@@ -205,6 +205,7 @@ pub async fn discover_lan_sendspin_speakers(
 /// Temporarily connects to a single (possibly unpaired) Sendspin WS speaker, plays a short
 /// identification chime or pink noise burst, and disconnects cleanly so the user can physically
 /// identify which speaker in the room corresponds to a discovered LAN entry before pairing.
+#[allow(clippy::too_many_arguments)]
 pub async fn probe_ws_speaker_chime(
     raw_ws_url: &str,
     client_id_hint: Option<&str>,

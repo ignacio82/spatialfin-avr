@@ -14,7 +14,7 @@ use crate::{
 };
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -23,15 +23,147 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
+const WS_SUBPROTOCOL_V1: &str = "spatialfin-avr.v1";
+
+fn validate_ws_origin(state: &ControlPlaneState, headers: &HeaderMap) -> Result<(), Box<Response>> {
+    let Some(origin_raw) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        // Non-browser native clients (Android / Rust) omit Origin.
+        return Ok(());
+    };
+    let origin = origin_raw.trim();
+    if origin.is_empty() {
+        return Err(Box::new(
+            BackendError::new(
+                StatusCode::FORBIDDEN,
+                "origin_not_allowed",
+                "Empty WebSocket Origin header rejected",
+            )
+            .into_http_response(),
+        ));
+    }
+    let parsed = match url::Url::parse(origin) {
+        Ok(u) if u.scheme() == "http" || u.scheme() == "https" => u,
+        _ => {
+            return Err(Box::new(
+                BackendError::new(
+                    StatusCode::FORBIDDEN,
+                    "origin_not_allowed",
+                    "Malformed WebSocket Origin header",
+                )
+                .into_http_response(),
+            ));
+        }
+    };
+    let Some(origin_host) = parsed.host_str() else {
+        return Err(Box::new(
+            BackendError::new(
+                StatusCode::FORBIDDEN,
+                "origin_not_allowed",
+                "WebSocket Origin missing host",
+            )
+            .into_http_response(),
+        ));
+    };
+    let normalized_origin = match parsed.port() {
+        Some(p) => format!("{}://{}:{}", parsed.scheme(), origin_host, p),
+        None => format!("{}://{}", parsed.scheme(), origin_host),
+    };
+
+    // 1. Allow explicit CORS origin allowlist entries.
+    if state
+        .cors_origins
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(&normalized_origin))
+    {
+        return Ok(());
+    }
+
+    // 2. Allow same-origin connections matching the HTTP Host header (e.g. embedded Web UI).
+    if let Some(host_hdr) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        let origin_host_port = match parsed.port() {
+            Some(p) => format!("{}:{}", origin_host, p),
+            None => origin_host.to_string(),
+        };
+        if host_hdr.trim().eq_ignore_ascii_case(&origin_host_port) {
+            return Ok(());
+        }
+    }
+
+    // 3. Allow same-origin matching configured advertised host/port.
+    let expected_scheme = if state.use_tls { "https" } else { "http" };
+    let advertised_origin = format!(
+        "{}://{}:{}",
+        expected_scheme, state.advertised_host, state.advertised_port
+    );
+    if normalized_origin.eq_ignore_ascii_case(&advertised_origin) {
+        return Ok(());
+    }
+
+    Err(Box::new(
+        BackendError::new(
+            StatusCode::FORBIDDEN,
+            "origin_not_allowed",
+            format!("WebSocket Origin '{}' is not permitted", normalized_origin),
+        )
+        .into_http_response(),
+    ))
+}
+
+fn extract_ws_protocol_ticket(headers: &HeaderMap) -> (Option<String>, bool) {
+    let mut ticket = None;
+    let mut offered_v1 = false;
+    for value in headers.get_all(header::SEC_WEBSOCKET_PROTOCOL) {
+        if let Ok(raw) = value.to_str() {
+            for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if token == WS_SUBPROTOCOL_V1 {
+                    offered_v1 = true;
+                } else if let Some(t) = token.strip_prefix("ticket.") {
+                    if !t.is_empty() {
+                        ticket = Some(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+    (ticket, offered_v1)
+}
+
 pub async fn ws_upgrade_handler(
     State(state): State<Arc<ControlPlaneState>>,
     headers: HeaderMap,
     Query(query): Query<RoomQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let client_id = match authorize_headers(&state, &headers).await {
-        Ok(cid) => cid,
-        Err(resp) => return resp,
+    if let Err(resp) = validate_ws_origin(&state, &headers) {
+        return *resp;
+    }
+
+    let (ws_ticket, offered_v1) = extract_ws_protocol_ticket(&headers);
+    let client_id = if headers.contains_key(header::AUTHORIZATION) {
+        match authorize_headers(&state, &headers).await {
+            Ok(cid) => cid,
+            Err(resp) => return resp,
+        }
+    } else if let Some(ticket) = ws_ticket {
+        let mut auth = state.auth.lock().await;
+        match auth.consume_ws_ticket(&ticket) {
+            Some(cid) => cid,
+            None => {
+                return BackendError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "auth_invalid",
+                    "Missing, expired, or already-used WebSocket ticket",
+                )
+                .into_http_response();
+            }
+        }
+    } else {
+        return BackendError::new(
+            StatusCode::UNAUTHORIZED,
+            "auth_invalid",
+            "Missing Bearer token or WebSocket ticket",
+        )
+        .into_http_response();
     };
 
     let room_id = extract_room_id(&headers, &query);
@@ -55,6 +187,12 @@ pub async fn ws_upgrade_handler(
         )
         .into_http_response();
     }
+
+    let ws = if offered_v1 {
+        ws.protocols([WS_SUBPROTOCOL_V1])
+    } else {
+        ws
+    };
 
     ws.max_message_size(MAX_WS_FRAME_BYTES)
         .max_frame_size(MAX_WS_FRAME_BYTES)

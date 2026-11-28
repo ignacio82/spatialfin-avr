@@ -139,6 +139,8 @@ async fn multi_room_migration_crud_outputs_and_http_room_header_routing() {
         advertised_host: "127.0.0.1".to_string(),
         advertised_port: 1986,
         use_tls: false,
+        tls_spki_sha256: None,
+        cors_origins: Vec::new(),
         temp_dir: tmp_dir.join("tmp"),
         local_admin_secret: None,
         ssrf_policy: ssrf,
@@ -326,4 +328,509 @@ async fn multi_room_migration_crud_outputs_and_http_room_header_routing() {
     assert!(backend.delete_room(bedroom_id).await.is_err());
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn phase_a_room_persistence_shutdown_flush_and_crossover_propagation() {
+    use avr_protocol::{RoomControlsUpdateRequest, RoomSetVolumeRequest};
+    use spatialfin_avr::dsp::{RoomEqProfile, TheaterDspEngine};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "spatialfin_phase_a_persist_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let storage = AvrStorage::open(tmp_dir.clone()).unwrap();
+    let persisted = storage.load_or_init_state("Big Bedroom").unwrap();
+    let keys = Arc::new(RwLock::new(storage.load_or_init_sendspin_keys().unwrap()));
+    let ssrf = SsrfPolicy {
+        self_listen_port: 1986,
+        allow_loopback_jellyfin: true,
+        allowed_origins: vec![],
+    };
+
+    let backend = MultiRoomAvrBackend::new(
+        storage,
+        persisted,
+        keys.clone(),
+        ssrf.clone(),
+        8937,
+        &[],
+    )
+    .unwrap();
+
+    let rooms = backend.list_rooms().await.unwrap();
+    let rid = rooms.rooms[0].room_id.clone();
+    let rb = backend.get_room(Some(&rid)).await.unwrap();
+
+    // Update discrete controls + profile crossover_hz
+    let status = rb
+        .update_room_controls(RoomControlsUpdateRequest {
+            master_volume: Some(0.55),
+            muted: Some(true),
+            eq_bypass: Some(true),
+            upmix_mode: Some("all_channel_stereo".to_string()),
+        })
+        .await
+        .unwrap();
+    assert!((status.master_volume - 0.55).abs() < 1e-6);
+    assert!(status.muted);
+    assert!(status.eq_bypass);
+    assert_eq!(status.upmix_mode, "all_channel_stereo");
+
+    let (mut prof, etag) = rb.get_room_profile().await;
+    for sp in &mut prof.speakers {
+        sp.crossover_hz = 110;
+    }
+    let (updated_prof, _) = rb.put_room_profile(Some(etag), prof).await.unwrap();
+    assert!(updated_prof.speakers.iter().all(|s| s.crossover_hz == 110));
+
+    // Also verify TheaterDspEngine crossover rebuild produces finite output and stores 110 Hz
+    let mut dsp = TheaterDspEngine::new(&updated_prof, RoomEqProfile::default(), 1.0);
+    assert_eq!(dsp.channel_crossover_hz(0), 110);
+    dsp.update_crossovers_hz(&[95; 12]);
+    assert_eq!(dsp.channel_crossover_hz(0), 95);
+    let block = spatialfin_avr::spatial::LogicalAudioBlock {
+        pts_us: 0,
+        sample_rate_hz: 48_000,
+        frames: 480,
+        channels: vec![vec![0.1_f32; 480]; 12],
+    };
+    let out = dsp.process_block(&block);
+    assert!(!out.speaker_samples.is_empty());
+    assert!(out
+        .speaker_samples
+        .iter()
+        .all(|(_, _, _, samples)| samples.len() == 480 && samples.iter().all(|s| s.is_finite())));
+
+    // Rapid volume-only change (debounced 500ms) flushed immediately by shutdown_all()
+    let _ = rb
+        .set_volume(RoomSetVolumeRequest {
+            volume: 0.42,
+            muted: true,
+        })
+        .await
+        .unwrap();
+    backend.shutdown_all().await;
+    drop(backend);
+
+    // Simulated restart: reload avr_state.json from disk
+    let storage2 = AvrStorage::open(tmp_dir.clone()).unwrap();
+    let persisted2 = storage2.load_or_init_state("Fallback Name").unwrap();
+    let keys2 = Arc::new(RwLock::new(storage2.load_or_init_sendspin_keys().unwrap()));
+    let backend2 = MultiRoomAvrBackend::new(storage2, persisted2, keys2, ssrf, 8937, &[]).unwrap();
+    let rb2 = backend2.get_room(Some(&rid)).await.unwrap();
+    let hydrated = rb2.status().await;
+    assert!((hydrated.master_volume - 0.42).abs() < 1e-6);
+    assert!(hydrated.muted);
+    assert!(hydrated.eq_bypass);
+    assert_eq!(hydrated.upmix_mode, "all_channel_stereo");
+    let (prof2, _) = rb2.get_room_profile().await;
+    assert!(prof2.speakers.iter().all(|s| s.crossover_hz == 110));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn phase_a_http_clients_qr_controls_and_ma_settings_guards() {
+    use avr_protocol::{
+        AvrStatusResponse, MusicAssistantSettingsResponse, PairClaimResponse, PairPinResponse,
+        PairedClientsResponse,
+    };
+    use base64::Engine;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "spatialfin_phase_a_http_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let storage = AvrStorage::open(tmp_dir.clone()).unwrap();
+    let persisted = storage.load_or_init_state("Living Room").unwrap();
+    let keys = Arc::new(RwLock::new(storage.load_or_init_sendspin_keys().unwrap()));
+    let ssrf = SsrfPolicy {
+        self_listen_port: 1986,
+        allow_loopback_jellyfin: true,
+        allowed_origins: vec![],
+    };
+
+    let backend = MultiRoomAvrBackend::new(
+        storage,
+        persisted.clone(),
+        keys,
+        ssrf.clone(),
+        8937,
+        &[],
+    )
+    .unwrap();
+    let auth = AuthManager::new(persisted.server_id.clone(), None, vec![]).unwrap();
+    let ws_tx = backend.default_ws_tx().await;
+    let mut ws_rx = ws_tx.subscribe();
+    let state = Arc::new(ControlPlaneState {
+        started_at: Instant::now(),
+        advertised_host: "192.168.1.90".to_string(),
+        advertised_port: 1986,
+        use_tls: false,
+        tls_spki_sha256: None,
+        cors_origins: Vec::new(),
+        temp_dir: tmp_dir.join("tmp"),
+        local_admin_secret: Some("local-admin-secret".to_string()),
+        ssrf_policy: ssrf,
+        auth: Mutex::new(auth),
+        backend: backend.clone(),
+        ws_events_tx: ws_tx,
+        ws_observer_count: AtomicUsize::new(0),
+    });
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+    let http = reqwest::Client::new();
+
+    // 1. Pair PIN with ?include_qr_svg=true returns base64 SVG QR
+    let pin_resp: PairPinResponse = http
+        .post(format!("http://{addr}/api/v1/pair/pin?include_qr_svg=true"))
+        .header("X-Avr-Local-Admin", "local-admin-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let qr_svg = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(pin_resp.qr_svg_b64.expect("qr_svg_b64 expected"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(qr_svg.contains("<svg"));
+
+    // Claim three dynamic clients (admin_client stays valid for controls/MA tests)
+    let claim_admin: PairClaimResponse = http
+        .post(format!("http://{addr}/api/v1/pair/claim"))
+        .json(&serde_json::json!({
+            "pin": pin_resp.pin,
+            "client_id": "admin-browser",
+            "client_name": "Admin Browser"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let admin_hdr = format!("Bearer {}", claim_admin.avr_token);
+
+    let pin_resp_a: PairPinResponse = http
+        .post(format!("http://{addr}/api/v1/pair/pin"))
+        .header("Authorization", &admin_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(pin_resp_a.qr_svg_b64.is_none());
+
+    let claim_a: PairClaimResponse = http
+        .post(format!("http://{addr}/api/v1/pair/claim"))
+        .json(&serde_json::json!({
+            "pin": pin_resp_a.pin,
+            "client_id": "browser-a",
+            "client_name": "Browser A"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let pin_resp_b: PairPinResponse = http
+        .post(format!("http://{addr}/api/v1/pair/pin"))
+        .header("Authorization", &admin_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(pin_resp_b.qr_svg_b64.is_none());
+
+    let _claim_b: PairClaimResponse = http
+        .post(format!("http://{addr}/api/v1/pair/claim"))
+        .json(&serde_json::json!({
+            "pin": pin_resp_b.pin,
+            "client_id": "phone-b",
+            "client_name": "Pixel 9"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 2. GET /api/v1/clients & revocation guards
+    let clients: PairedClientsResponse = http
+        .get(format!("http://{addr}/api/v1/clients"))
+        .header("Authorization", format!("Bearer {}", claim_a.avr_token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(clients.clients.len(), 3);
+    assert!(clients
+        .clients
+        .iter()
+        .any(|c| c.client_id == "browser-a" && c.is_current));
+
+    let self_rev = http
+        .delete(format!("http://{addr}/api/v1/clients/browser-a"))
+        .header("Authorization", format!("Bearer {}", claim_a.avr_token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(self_rev.status(), reqwest::StatusCode::CONFLICT);
+    let self_err: serde_json::Value = self_rev.json().await.unwrap();
+    assert_eq!(self_err["error_code"], "cannot_revoke_self");
+
+    let static_rev = http
+        .delete(format!("http://{addr}/api/v1/clients/static-admin"))
+        .header("Authorization", format!("Bearer {}", claim_a.avr_token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(static_rev.status(), reqwest::StatusCode::FORBIDDEN);
+    let static_err: serde_json::Value = static_rev.json().await.unwrap();
+    assert_eq!(static_err["error_code"], "cannot_revoke_static_admin");
+
+    let other_rev = http
+        .delete(format!("http://{addr}/api/v1/clients/phone-b"))
+        .header("Authorization", format!("Bearer {}", claim_a.avr_token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_rev.status(), reqwest::StatusCode::OK);
+
+    let force_self = http
+        .delete(format!("http://{addr}/api/v1/clients/browser-a?force=true"))
+        .header("Authorization", format!("Bearer {}", claim_a.avr_token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(force_self.status(), reqwest::StatusCode::OK);
+
+    let after_revoke = http
+        .get(format!("http://{addr}/api/v1/clients"))
+        .header("Authorization", format!("Bearer {}", claim_a.avr_token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_revoke.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 3. POST /api/v1/room/controls validation + broadcast + 412 If-Match
+    let noop = http
+        .post(format!("http://{addr}/api/v1/room/controls"))
+        .header("Authorization", &admin_hdr)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(noop.status(), reqwest::StatusCode::OK);
+
+    let bad_vol = http
+        .post(format!("http://{addr}/api/v1/room/controls"))
+        .header("Authorization", &admin_hdr)
+        .json(&serde_json::json!({ "master_volume": 1.5 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_vol.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(bad_vol.json::<serde_json::Value>().await.unwrap()["error_code"], "invalid_volume");
+
+    let bad_upmix = http
+        .post(format!("http://{addr}/api/v1/room/controls"))
+        .header("Authorization", &admin_hdr)
+        .json(&serde_json::json!({ "upmix_mode": "surround_99" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_upmix.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(bad_upmix.json::<serde_json::Value>().await.unwrap()["error_code"], "invalid_upmix_mode");
+
+    let good_ctrl: AvrStatusResponse = http
+        .post(format!("http://{addr}/api/v1/room/controls"))
+        .header("Authorization", &admin_hdr)
+        .json(&serde_json::json!({
+            "master_volume": 0.62,
+            "muted": false,
+            "eq_bypass": true,
+            "upmix_mode": "neural_height"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!((good_ctrl.master_volume - 0.62).abs() < 1e-6);
+    assert_eq!(good_ctrl.upmix_mode, "neural_height");
+    let ev = ws_rx.try_recv().expect("room.state_changed WS event expected");
+    assert_eq!(ev.msg_type, "room.state_changed");
+
+    let (prof, _) = backend.get_room_profile().await;
+    let stale_put = http
+        .put(format!("http://{addr}/api/v1/room/profile"))
+        .header("Authorization", &admin_hdr)
+        .header("If-Match", "\"v999\"")
+        .json(&prof)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_put.status(), reqwest::StatusCode::PRECONDITION_FAILED);
+
+    // 4. GET/PUT /api/v1/settings/music-assistant security invariants
+    let ma0: MusicAssistantSettingsResponse = http
+        .get(format!("http://{addr}/api/v1/settings/music-assistant"))
+        .header("Authorization", &admin_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!ma0.configured);
+    assert_eq!(ma0.source, "none");
+
+    let ma_set: MusicAssistantSettingsResponse = http
+        .put(format!("http://{addr}/api/v1/settings/music-assistant"))
+        .header("Authorization", &admin_hdr)
+        .json(&serde_json::json!({
+            "base_url": "http://192.168.1.50:8095",
+            "token": "ma-secret-token-xyz",
+            "auto_resume": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ma_set.configured);
+    assert!(ma_set.has_token);
+    assert!(ma_set.auto_resume);
+    assert_eq!(ma_set.source, "file");
+
+    let ma_get_raw = http
+        .get(format!("http://{addr}/api/v1/settings/music-assistant"))
+        .header("Authorization", &admin_hdr)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !ma_get_raw.contains("ma-secret-token-xyz"),
+        "GET music-assistant must never echo stored token"
+    );
+
+    let conflict_tok = http
+        .put(format!("http://{addr}/api/v1/settings/music-assistant"))
+        .header("Authorization", &admin_hdr)
+        .json(&serde_json::json!({
+            "base_url": "http://192.168.1.50:8095",
+            "token": "new-tok",
+            "clear_token": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_tok.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        conflict_tok.json::<serde_json::Value>().await.unwrap()["error_code"],
+        "conflicting_token_flags"
+    );
+
+    let origin_change = http
+        .put(format!("http://{addr}/api/v1/settings/music-assistant"))
+        .header("Authorization", &admin_hdr)
+        .json(&serde_json::json!({
+            "base_url": "http://192.168.1.99:8095",
+            "auto_resume": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(origin_change.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        origin_change.json::<serde_json::Value>().await.unwrap()["error_code"],
+        "token_required_on_origin_change"
+    );
+
+    let ssrf_bad = http
+        .put(format!("http://{addr}/api/v1/settings/music-assistant"))
+        .header("Authorization", &admin_hdr)
+        .json(&serde_json::json!({
+            "base_url": "http://169.254.169.254/latest/meta-data",
+            "clear_token": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ssrf_bad.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        ssrf_bad.json::<serde_json::Value>().await.unwrap()["error_code"],
+        "ssrf_blocked"
+    );
+
+    let ma_disable: MusicAssistantSettingsResponse = http
+        .put(format!("http://{addr}/api/v1/settings/music-assistant"))
+        .header("Authorization", &admin_hdr)
+        .json(&serde_json::json!({ "base_url": "" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!ma_disable.configured);
+    assert_eq!(ma_disable.source, "none");
+    let raw_ma_file = std::fs::read_to_string(tmp_dir.join("ma_config.json")).unwrap();
+    assert!(raw_ma_file.contains("\"disabled\": true"));
+
+    server_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn phase_a_live_renderer_snapshot_and_alsa_capability_warning() {
+    use spatialfin_avr::local_alsa::compute_alsa_capability_warning;
+    use spatialfin_avr::runtime::LiveRendererSnapshot;
+
+    let snap = LiveRendererSnapshot::new();
+    assert_eq!(snap.read(), (None, None, false, None));
+
+    snap.update_metrics("truehd_vbap", Some(11), false, None);
+    assert_eq!(snap.read(), (Some("truehd_vbap"), Some(11), false, None));
+
+    snap.update_metrics("bed", None, true, Some("oamd_parse_error"));
+    assert_eq!(
+        snap.read(),
+        (Some("bed"), None, true, Some("oamd_parse_error"))
+    );
+
+    snap.reset();
+    assert_eq!(snap.read(), (None, None, false, None));
+
+    assert!(compute_alsa_capability_warning("hdmi", 2, true).is_some());
+    assert!(compute_alsa_capability_warning("hdmi", 6, true).is_none());
+    assert!(compute_alsa_capability_warning("hdmi", 2, false).is_none());
+    assert!(compute_alsa_capability_warning("analog", 2, true).is_none());
 }

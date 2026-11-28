@@ -67,7 +67,7 @@ pub fn unpack_interleaved_s24le(raw: &[u8], channels: usize) -> Result<Vec<f32>,
         ));
     }
     let frame_bytes = channels * 3;
-    if raw.len() % frame_bytes != 0 {
+    if !raw.len().is_multiple_of(frame_bytes) {
         return Err(format!(
             "Buffer length {} is not a multiple of frame size {} bytes ({} ch × 3)",
             raw.len(),
@@ -239,6 +239,7 @@ pub async fn run_noise_sink_client(
             client_id: psk_cfg.client_id.clone(),
             channels: channels as u32,
             sample_rate_hz: BUS_SAMPLE_RATE_HZ,
+            codec: "pcm24".to_string(),
         })
         .await?;
     info!(
