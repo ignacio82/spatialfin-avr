@@ -4,15 +4,15 @@ use avr_protocol::{
     BUS_SAMPLE_RATE_HZ, DEFAULT_SENDSPIN_BUFFER_US, MAX_CALIBRATION_GAIN_DBFS,
 };
 use spatialfin_avr::calibration_audio::{
-    build_sweep_signals, dbfs_to_safe_linear, generate_chime_signal,
-    generate_lipsync_chirp_signal, generate_pink_noise_signal, pack_role_audio_for_hub,
-    resolve_target_role, spawn_calibration_timeline, TimedRoleSignal,
+    build_sweep_signals, dbfs_to_safe_linear, generate_bandlimited_pink_noise_signal,
+    generate_chime_signal, generate_lipsync_chirp_signal, generate_pink_noise_signal,
+    pack_role_audio_for_hub, resolve_target_role, spawn_calibration_timeline, TimedRoleSignal,
 };
 use spatialfin_avr::calibration_tier2::{
     build_sweep_plan, deconvolve_sweep_to_ir, generate_log_sweep, generate_reference_chirp,
     optimize_lfe_phase_sum, solve_tier2_sweep, synthesize_bounded_peq, REF_CHIRP_DURATION_S,
 };
-use spatialfin_avr::dsp::{BiquadF64, ChannelEqConfig, RoomEqProfile};
+use spatialfin_avr::dsp::{BiquadF64, ChannelEqConfig, RoomEqProfile, LIMITER_CEILING_LINEAR};
 use spatialfin_avr::sendspin::SendspinLiveHub;
 use spatialfin_avr::storage::AvrStorage;
 use std::collections::HashMap;
@@ -360,4 +360,65 @@ async fn spawn_calibration_timeline_streams_sweep_chunks_and_supports_abort() {
     handle2.cancel();
     tokio::time::sleep(std::time::Duration::from_millis(60)).await;
     assert_eq!(*aborted.lock().unwrap(), Some(false));
+}
+
+#[test]
+fn bandlimited_pink_noise_concentrates_energy_in_500_to_2000_hz_below_limiter() {
+    let fs = BUS_SAMPLE_RATE_HZ;
+    // Request -12 dBFS -> must clamp RMS to -18 dBFS and stay strictly below LIMITER_CEILING_LINEAR
+    let sig = generate_bandlimited_pink_noise_signal(fs, 1_000, -12.0);
+    assert_eq!(sig.len(), fs as usize);
+
+    let peak = sig.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+    assert!(
+        peak < LIMITER_CEILING_LINEAR,
+        "peak {} must stay below limiter ceiling {}",
+        peak,
+        LIMITER_CEILING_LINEAR
+    );
+
+    // Steady-state RMS must match -18 dBFS within 0.5 dB
+    let steady = &sig[4_800..sig.len() - 4_800];
+    let rms = (steady.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / steady.len() as f64)
+        .sqrt();
+    let rms_dbfs = 20.0 * rms.log10();
+    assert!(
+        (rms_dbfs - (-18.0)).abs() < 0.5,
+        "expected RMS near -18.0 dBFS, got {:.2} dBFS",
+        rms_dbfs
+    );
+
+    // Compute Real FFT power spectrum over a 32768-sample steady segment (~0.68 s)
+    // and verify >= 90% spectral energy lies inside the 500 Hz – 2 kHz passband (with LR4 -6 dB corners).
+    use realfft::RealFftPlanner;
+    let n = 32_768usize;
+    let mut planner = RealFftPlanner::<f64>::new();
+    let fft = planner.plan_fft_forward(n);
+    let mut input: Vec<f64> = steady[..n]
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| {
+            let win = 0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos());
+            (s as f64) * win
+        })
+        .collect();
+    let mut spectrum = fft.make_output_vec();
+    fft.process(&mut input, &mut spectrum).unwrap();
+
+    let mut total_energy = 0.0_f64;
+    let mut band_energy = 0.0_f64;
+    for (k, c) in spectrum.iter().enumerate() {
+        let freq = (k as f64) * (fs as f64) / (n as f64);
+        let pwr = c.norm_sqr();
+        total_energy += pwr;
+        if (450.0..=2_200.0).contains(&freq) {
+            band_energy += pwr;
+        }
+    }
+    let ratio = band_energy / total_energy.max(1e-12);
+    assert!(
+        ratio >= 0.90,
+        "expected >= 90% spectral energy in 500..2000 Hz passband, got {:.1}%",
+        ratio * 100.0
+    );
 }

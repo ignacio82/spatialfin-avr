@@ -251,6 +251,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &cfg.sendspin_ws_targets,
         ma_state,
     )?;
+    backend.set_disable_eac3_joc(cfg.disable_eac3_joc);
 
     // Bind live Sendspin 1.0 Noise KKpsk2 downstream TCP server (:8937) routed to owning rooms
     let sendspin_bind = SocketAddr::from(([0, 0, 0, 0], cfg.sendspin_port));
@@ -362,6 +363,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         backend: backend.clone(),
         ws_events_tx: default_ws_tx,
         ws_observer_count: AtomicUsize::new(0),
+        ws_visualizer_observer_count: AtomicUsize::new(0),
     });
 
     let app = build_router(state);

@@ -277,6 +277,11 @@ pub trait ControlPlaneBackend: Send + Sync {
     ) -> BoxFuture<'_, Result<Option<broadcast::Receiver<WsEnvelope>>, BackendError>> {
         Box::pin(async { Ok(None) })
     }
+    fn subscribe_visualizer(
+        &self,
+    ) -> BoxFuture<'_, Option<tokio::sync::watch::Receiver<Option<Arc<String>>>>> {
+        Box::pin(async { None })
+    }
     fn list_rooms(&self) -> BoxFuture<'_, Result<RoomsListResponse, BackendError>> {
         Box::pin(async {
             Err(BackendError::new(
@@ -427,6 +432,8 @@ pub struct RevokeClientQuery {
 pub struct RoomQuery {
     #[serde(default)]
     pub room_id: Option<String>,
+    #[serde(default)]
+    pub visualizer: bool,
 }
 
 pub fn extract_room_id(headers: &HeaderMap, query: &RoomQuery) -> Option<String> {
@@ -468,6 +475,7 @@ pub struct ControlPlaneState {
     pub backend: Arc<dyn ControlPlaneBackend>,
     pub ws_events_tx: broadcast::Sender<WsEnvelope>,
     pub ws_observer_count: std::sync::atomic::AtomicUsize,
+    pub ws_visualizer_observer_count: std::sync::atomic::AtomicUsize,
 }
 
 /// Parses and validates a comma-separated `SPATIALFIN_AVR_CORS_ORIGINS` allowlist.
@@ -670,18 +678,44 @@ pub async fn authorize_headers(
     })
 }
 
-async fn web_ui_handler() -> Response {
+fn sanitize_csp_host(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::HOST)?.to_str().ok()?.trim();
+    if raw.is_empty() || raw.len() > 253 {
+        return None;
+    }
+    if raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+    {
+        Some(raw.to_string())
+    } else {
+        None
+    }
+}
+
+async fn web_ui_handler(headers: HeaderMap) -> Response {
+    let connect_src = match sanitize_csp_host(&headers) {
+        Some(host) => format!("'self' ws://{host} wss://{host}"),
+        None => "'self'".to_string(),
+    };
+    let csp = format!(
+        "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src {connect_src}; frame-ancestors 'none'"
+    );
     (
         StatusCode::OK,
         [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (header::X_FRAME_OPTIONS, "DENY"),
-            (header::REFERRER_POLICY, "no-referrer"),
+            (header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+            (header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
+            (header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
             (
                 header::CONTENT_SECURITY_POLICY,
-                "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
+                HeaderValue::from_str(&csp).unwrap_or_else(|_| {
+                    HeaderValue::from_static(
+                        "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
+                    )
+                }),
             ),
         ],
         WEB_UI_HTML,

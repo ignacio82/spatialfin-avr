@@ -21,6 +21,7 @@ pub const DEFAULT_VIDEO_TIMING_CADENCE_HZ: u32 = 2;
 pub const MAX_WS_FRAME_BYTES: usize = 256 * 1024;
 pub const MAX_MULTIPART_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_WS_OBSERVERS: usize = 16;
+pub const MAX_VISUALIZER_OBSERVERS: usize = 8;
 pub const MAX_SPEAKER_SLOTS: usize = 16;
 pub const MAX_DSP_GROUP_DELAY_US: i64 = 100_000;
 pub const MAX_EQ_GROUP_DELAY_US: i64 = 95_000;
@@ -62,13 +63,19 @@ pub fn all_canonical_codec_tokens() -> Vec<&'static str> {
     out
 }
 
-/// Phase 1-3 advertised codecs: 18 tokens (omitting `"eac3-joc"` so FFmpeg decodes E-AC-3 bed natively).
-pub fn default_advertised_codecs() -> Vec<String> {
+/// Advertised audio codecs per Spec 0 §4: returns all 19 canonical tokens (including `"eac3-joc"`)
+/// when `eac3_joc_enabled == true`, or omits `"eac3-joc"` when `SPATIALFIN_AVR_DISABLE_EAC3_JOC=true`.
+pub fn advertised_codecs(eac3_joc_enabled: bool) -> Vec<String> {
     all_canonical_codec_tokens()
         .into_iter()
-        .filter(|c| *c != "eac3-joc")
+        .filter(|c| eac3_joc_enabled || *c != "eac3-joc")
         .map(String::from)
         .collect()
+}
+
+/// Default advertised codecs (all 19 canonical Spec 0 tokens including `"eac3-joc"`).
+pub fn default_advertised_codecs() -> Vec<String> {
+    advertised_codecs(true)
 }
 
 /// Samples Linux `CLOCK_BOOTTIME` in microseconds (fallback to monotonic on non-Linux).
@@ -421,6 +428,8 @@ pub struct CalibrationChimeRequest {
     pub signal: String,
     pub gain_dbfs: f64,
     pub duration_ms: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_in_ms: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -573,6 +582,35 @@ pub struct TelemetrySessionPayload {
     pub upmix_mode: String,
     pub ma_zone_state: String,
     pub speakers: Vec<SpeakerTelemetry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VisualizerObjectTelemetry {
+    pub id: u8,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub gain_db: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VisualizerSpeakerTelemetry {
+    pub role: String,
+    pub rms_dbfs: f32,
+    pub peak_dbfs: f32,
+    pub clipped: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetryVisualizerPayload {
+    pub renderer_mode: String,
+    pub room_profile_version: u32,
+    pub drift_us: i64,
+    pub resampler_ppm: f64,
+    #[serde(default)]
+    pub objects: Vec<VisualizerObjectTelemetry>,
+    #[serde(default)]
+    pub speakers: Vec<VisualizerSpeakerTelemetry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1022,7 +1060,11 @@ pub fn validate_calibration_chime(req: &CalibrationChimeRequest) -> Result<(), P
             format!("gain_dbfs ({}) exceeds safe limit <= -12.0 dBFS", req.gain_dbfs),
         ));
     }
-    if req.signal != "chime" && req.signal != "pink_noise" && req.signal != "pink_noise_burst" {
+    if req.signal != "chime"
+        && req.signal != "pink_noise"
+        && req.signal != "pink_noise_burst"
+        && req.signal != "pink_noise_bandlimited"
+    {
         return Err(ProtocolValidationError::new(
             "invalid_request",
             format!("Unsupported calibration signal '{}'", req.signal),
@@ -1033,6 +1075,14 @@ pub fn validate_calibration_chime(req: &CalibrationChimeRequest) -> Result<(), P
             "invalid_request",
             "duration_ms must be between 1 and 10000 ms",
         ));
+    }
+    if let Some(lead_in_ms) = req.lead_in_ms {
+        if lead_in_ms > 5_000 {
+            return Err(ProtocolValidationError::new(
+                "invalid_request",
+                "lead_in_ms must be between 0 and 5000 ms",
+            ));
+        }
     }
     Ok(())
 }

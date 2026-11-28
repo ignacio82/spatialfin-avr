@@ -78,6 +78,16 @@ pub struct RendererStatus {
     pub active_oamd_objects: Option<u16>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VisualizerObjectSlot {
+    pub id: u8,
+    pub active: u8,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub gain_db: f32,
+}
+
 pub trait SpatialRenderer: Send {
     fn render(&mut self, packet: &IngestPacket) -> Result<LogicalAudioBlock, String>;
     fn status(&self) -> RendererStatus;
@@ -85,6 +95,15 @@ pub trait SpatialRenderer: Send {
     /// for publishing from the 10 ms real-time audio loop.
     fn live_metrics(&self) -> (&'static str, Option<u16>, bool, Option<&'static str>) {
         ("bed", None, false, None)
+    }
+    /// Zero-allocation snapshot of active Atmos objects (sorted by `gain_db` descending, up to 16)
+    /// into non-unit-vector room-box coordinates (`x, y, z in [-1, 1]`).
+    fn snapshot_objects(&self, _out: &mut [VisualizerObjectSlot; 16]) -> usize {
+        0
+    }
+    /// Flushes any buffered algorithmic lookahead/group-delay tail at stream EOF.
+    fn flush_eof(&mut self, pts_us: i64) -> LogicalAudioBlock {
+        LogicalAudioBlock::silence(pts_us, avr_protocol::BUS_SAMPLE_RATE_HZ, 0)
     }
     fn reset(&mut self);
 }
@@ -173,6 +192,29 @@ impl SpatialRenderer for IdentityBedRenderer {
                             }
                         }
                     }
+                }
+                Ok(block)
+            }
+            IngestPacket::Eac3JocFrame {
+                pts_us,
+                core_pcm,
+                channels,
+                sample_rate_hz,
+                trim_leading_samples,
+                ..
+            } => {
+                let mut block = self.render(&IngestPacket::DecodedPcm {
+                    pts_us: *pts_us,
+                    sample_rate_hz: *sample_rate_hz,
+                    channels: *channels,
+                    interleaved: core_pcm.clone(),
+                })?;
+                let drop_n = (*trim_leading_samples).min(block.frames);
+                if drop_n > 0 {
+                    for ch in &mut block.channels {
+                        ch.drain(..drop_n);
+                    }
+                    block.frames -= drop_n;
                 }
                 Ok(block)
             }

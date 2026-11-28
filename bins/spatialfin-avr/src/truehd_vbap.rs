@@ -1,8 +1,8 @@
 use crate::ingest::IngestPacket;
 use crate::spatial::{
-    IdentityBedRenderer, LogicalAudioBlock, RendererStatus, SpatialRenderer, LOGICAL_BUS_CHANNELS,
-    ROLE_BL, ROLE_BR, ROLE_FC, ROLE_FL, ROLE_FR, ROLE_LFE, ROLE_SL, ROLE_SR, ROLE_TBL, ROLE_TBR,
-    ROLE_TFL, ROLE_TFR,
+    IdentityBedRenderer, LogicalAudioBlock, RendererStatus, SpatialRenderer, VisualizerObjectSlot,
+    LOGICAL_BUS_CHANNELS, ROLE_BL, ROLE_BR, ROLE_FC, ROLE_FL, ROLE_FR, ROLE_LFE, ROLE_SL, ROLE_SR,
+    ROLE_TBL, ROLE_TBR, ROLE_TFL, ROLE_TFR,
 };
 use avr_protocol::{RoomSpeakerConfig, BUS_SAMPLE_RATE_HZ};
 use std::time::Instant;
@@ -220,7 +220,7 @@ fn solve_3x3(a: Vec3, b: Vec3, c: Vec3, p: Vec3) -> Option<[f64; 3]> {
 }
 
 /// Maps an OAMD `SpeakerLabels` bed speaker index (`0..=16`) into our 12-channel logical bus.
-fn oamd_speaker_label_to_logical(label_idx: usize) -> Option<usize> {
+pub(crate) fn oamd_speaker_label_to_logical(label_idx: usize) -> Option<usize> {
     match label_idx {
         0 => Some(ROLE_FL),       // L
         1 => Some(ROLE_FR),       // R
@@ -581,7 +581,7 @@ impl SpatialRenderer for TrueHdAtmosRenderer {
 
                 Ok(combined.unwrap_or_else(|| LogicalAudioBlock::silence(*pts_us, BUS_SAMPLE_RATE_HZ, 0)))
             }
-            IngestPacket::DecodedPcm { .. } => {
+            IngestPacket::DecodedPcm { .. } | IngestPacket::Eac3JocFrame { .. } => {
                 let mut bed = IdentityBedRenderer::new("truehd", self.layout.clone());
                 bed.render(packet)
             }
@@ -628,6 +628,62 @@ impl SpatialRenderer for TrueHdAtmosRenderer {
         } else {
             ("truehd_vbap", Some(self.active_object_count()), false, None)
         }
+    }
+
+    fn snapshot_objects(&self, out: &mut [VisualizerObjectSlot; 16]) -> usize {
+        if self.fallback_bed.is_some() {
+            return 0;
+        }
+        let Some(ref oamd) = self.latest_oamd else {
+            return 0;
+        };
+        let Some(ref obj_el) = oamd.object_element else {
+            return 0;
+        };
+        let num_bed = oamd
+            .program_assignment
+            .bed_assignment
+            .first()
+            .map(|b| b.to_index_vec().len())
+            .unwrap_or(0);
+        let mut count = 0usize;
+        for (idx, obj_blocks) in obj_el.object_data.iter().enumerate().skip(num_bed) {
+            let Some(info_block) = obj_blocks.first() else {
+                continue;
+            };
+            if info_block.b_object_not_active
+                || info_block.b_object_in_bed_or_isf
+                || info_block.object_basic_info.object_gain == GAIN_MINUS_INFINITY
+            {
+                continue;
+            }
+            let pos = info_block.object_render_info.pos3d;
+            let slot = VisualizerObjectSlot {
+                id: idx as u8,
+                active: 1,
+                x: ((pos[0].clamp(0.0, 1.0) * 2.0) - 1.0) as f32,
+                y: pos[2].clamp(-1.0, 1.0) as f32,
+                z: ((pos[1].clamp(0.0, 1.0) * 2.0) - 1.0) as f32,
+                gain_db: (info_block.object_basic_info.object_gain as f32).clamp(-96.0, 12.0),
+            };
+            if count < 16 {
+                out[count] = slot;
+                count += 1;
+            } else {
+                // Keep top-16 loudest objects by gain_db
+                let mut min_i = 0;
+                for i in 1..16 {
+                    if out[i].gain_db < out[min_i].gain_db {
+                        min_i = i;
+                    }
+                }
+                if slot.gain_db > out[min_i].gain_db {
+                    out[min_i] = slot;
+                }
+            }
+        }
+        out[..count].sort_by(|a, b| b.gain_db.total_cmp(&a.gain_db));
+        count
     }
 
     fn reset(&mut self) {

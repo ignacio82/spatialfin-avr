@@ -14,7 +14,7 @@ use avr_protocol::{
     RoomStateChangedPayload, RpcErrorPayload,
     SessionHeartbeatPayload, SessionReleasedPayload, SessionStartOkPayload, SessionStartRequest,
     SessionStopRequest, SpeakerDegradedPayload, SpeakerRestoredPayload, TelemetrySessionPayload,
-    WsEnvelope,
+    TelemetryVisualizerPayload, WsEnvelope,
 };
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -189,6 +189,11 @@ fn all_spec0_manifest_fixtures_roundtrip_and_validate() {
             }
             "telemetry_session" => {
                 let _: TelemetrySessionPayload = serde_json::from_value(payload_val).unwrap();
+                None
+            }
+            "telemetry_visualizer" => {
+                let vis: TelemetryVisualizerPayload = serde_json::from_value(payload_val).unwrap();
+                assert!(vis.speakers.iter().all(|s| s.rms_dbfs >= -96.0 && s.peak_dbfs >= -96.0));
                 None
             }
             "status_idle" => {

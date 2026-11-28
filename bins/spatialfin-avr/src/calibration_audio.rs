@@ -1,7 +1,7 @@
 use crate::calibration_tier2::{
     generate_log_sweep, generate_reference_chirp, ActiveSweepPlan, REF_CHIRP_DURATION_S,
 };
-use crate::dsp::LIMITER_CEILING_LINEAR;
+use crate::dsp::{Lr4Filter, LIMITER_CEILING_LINEAR};
 use crate::sendspin::SendspinLiveHub;
 use avr_protocol::{
     clock_boottime_us, RoomProfileResponse, BUS_SAMPLE_RATE_HZ, MAX_CALIBRATION_GAIN_DBFS,
@@ -116,6 +116,79 @@ pub fn generate_pink_noise_signal(
 
     if peak > 1e-6 {
         let scale = amp / peak;
+        for s in &mut out {
+            *s *= scale;
+        }
+    }
+    out
+}
+
+/// Generates deterministic band-limited (`500 Hz – 2 kHz` LR4) pink noise for auto speaker
+/// level-matching, RMS-calibrated to `gain_dbfs.min(-18.0)` and peak-guarded below
+/// `LIMITER_CEILING_LINEAR` with 20 ms Hann fade-in/out.
+pub fn generate_bandlimited_pink_noise_signal(
+    sample_rate_hz: u32,
+    duration_ms: u32,
+    gain_dbfs: f64,
+) -> Vec<f32> {
+    let fs = sample_rate_hz.max(1) as f64;
+    let total_samples = ((fs * duration_ms as f64) / 1_000.0).round().max(1.0) as usize;
+    let target_rms = dbfs_to_safe_linear(gain_dbfs.min(-18.0));
+    let fade_samples = ((fs * 0.020).round() as usize).clamp(1, total_samples / 2 + 1);
+    let mut hp = Lr4Filter::highpass(500.0, fs);
+    let mut lp = Lr4Filter::lowpass(2_000.0, fs);
+
+    let mut rng: u64 = 0x5EED_CAFE_1234_5678;
+    let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) =
+        (0.0_f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+
+    let mut out = Vec::with_capacity(total_samples);
+    let mut sum_sq = 0.0_f64;
+    let mut steady_count = 0usize;
+
+    for i in 0..total_samples {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let white = ((rng as f64) / (u64::MAX as f64)) * 2.0 - 1.0;
+
+        b0 = 0.99886 * b0 + white * 0.0555179;
+        b1 = 0.99332 * b1 + white * 0.0750759;
+        b2 = 0.96900 * b2 + white * 0.1538520;
+        b3 = 0.86650 * b3 + white * 0.3104856;
+        b4 = 0.55000 * b4 + white * 0.5329522;
+        b5 = -0.7616 * b5 - white * 0.0168980;
+        let pink = b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362;
+        b6 = white * 0.115926;
+
+        let filtered = lp.process(hp.process(pink as f32));
+        let env = if i < fade_samples {
+            0.5 * (1.0 - (PI * i as f64 / fade_samples as f64).cos())
+        } else if i + fade_samples > total_samples {
+            let rem = total_samples.saturating_sub(i);
+            0.5 * (1.0 - (PI * rem as f64 / fade_samples as f64).cos())
+        } else {
+            1.0
+        };
+        let s = filtered * (env as f32);
+        if i >= fade_samples && i + fade_samples <= total_samples {
+            sum_sq += (s as f64) * (s as f64);
+            steady_count += 1;
+        }
+        out.push(s);
+    }
+
+    let rms = if steady_count > 0 {
+        (sum_sq / steady_count as f64).sqrt() as f32
+    } else {
+        let all_sq: f64 = out.iter().map(|&x| (x as f64) * (x as f64)).sum();
+        (all_sq / out.len().max(1) as f64).sqrt() as f32
+    };
+    let peak = out.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+    if rms > 1e-6 && peak > 1e-6 {
+        let rms_scale = target_rms / rms;
+        let ceiling_scale = (LIMITER_CEILING_LINEAR * 0.98) / peak;
+        let scale = rms_scale.min(ceiling_scale);
         for s in &mut out {
             *s *= scale;
         }

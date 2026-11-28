@@ -1,7 +1,7 @@
 use crate::calibration_audio::{
-    build_sweep_signals, generate_chime_signal, generate_lipsync_chirp_signal,
-    generate_pink_noise_signal, resolve_target_role, spawn_calibration_timeline,
-    CalibrationPlaybackHandle, TimedRoleSignal, CALIBRATION_LEAD_US,
+    build_sweep_signals, generate_bandlimited_pink_noise_signal, generate_chime_signal,
+    generate_lipsync_chirp_signal, generate_pink_noise_signal, resolve_target_role,
+    spawn_calibration_timeline, CalibrationPlaybackHandle, TimedRoleSignal, CALIBRATION_LEAD_US,
 };
 use crate::calibration_tier1::import_camilladsp_bundle;
 use crate::calibration_tier2::{
@@ -24,6 +24,7 @@ use crate::runtime::{
     spawn_session_pipeline, ActivePipelineHandle, LiveRendererSnapshot, LiveRuntimeControl,
     PipelineLaunchParams,
 };
+use crate::visualizer::{spawn_visualizer_publisher, VisualizerHandle};
 use crate::sendspin::{EndpointEvent, SendspinDownstreamBridge, SendspinLiveHub};
 use crate::sendspin_ws::{
     discover_lan_sendspin_speakers, probe_ws_speaker_chime, validate_ws_target_url,
@@ -40,7 +41,7 @@ use avr_protocol::http::{
 };
 use avr_protocol::ssrf::{validate_stream_url_syntax, SsrfPolicy};
 use avr_protocol::{
-    clock_boottime_us, default_advertised_codecs, AvrStatusResponse, CalibrationApplyRequest,
+    advertised_codecs, clock_boottime_us, AvrStatusResponse, CalibrationApplyRequest,
     CalibrationApplyResponse, CalibrationBundleResponse, CalibrationCenterSnapOkPayload,
     CalibrationCenterSnapPayload, CalibrationChimeRequest, CalibrationLipSyncChirpOkPayload,
     CalibrationLipSyncChirpPayload, CalibrationRevertResponse, CalibrationSweepAbortResponse,
@@ -121,6 +122,7 @@ pub struct SharedServerState {
     pub claims: Arc<ResourceClaimRegistry>,
     pub noise_hub_map: Arc<std::sync::RwLock<HashMap<String, SendspinLiveHub>>>,
     pub music_assistant: Arc<RwLock<RuntimeMusicAssistantState>>,
+    pub disable_eac3_joc: std::sync::atomic::AtomicBool,
 }
 
 impl SharedServerState {
@@ -196,6 +198,7 @@ struct ActiveCinemaSession {
     target_pts_us: i64,
     last_heartbeat: Instant,
     paused_since: Option<Instant>,
+    fallback_broadcast_sent: bool,
 }
 
 struct RoomInner {
@@ -229,6 +232,8 @@ pub struct RoomBackend {
     live_control: Arc<LiveRuntimeControl>,
     live_renderer: Arc<LiveRendererSnapshot>,
     shared_drift: Arc<std::sync::Mutex<VideoDriftController>>,
+    visualizer_handle: Arc<VisualizerHandle>,
+    visualizer_shutdown_tx: tokio::sync::watch::Sender<bool>,
     inner: Arc<Mutex<RoomInner>>,
     pub ws_tx: broadcast::Sender<WsEnvelope>,
 }
@@ -242,12 +247,24 @@ fn sanitize_persisted_upmix_mode(raw: &str) -> String {
 
 impl RoomBackend {
     pub fn from_record(
-        record: PersistedRoomRecord,
+        mut record: PersistedRoomRecord,
         shared: Arc<SharedServerState>,
         keys_snapshot: &PersistedSendspinKeys,
     ) -> Arc<Self> {
         let active_eq = shared.storage.load_room_active_eq_profile(&record.room_id);
         let backup_eq = shared.storage.load_room_backup_eq_profile(&record.room_id);
+        // One-time load migration: if an existing active EQ profile carries a non-zero channel
+        // trim while RoomSpeakerConfig.trim_db is still 0.0, mirror it into the authoritative
+        // RoomSpeakerConfig.trim_db so playback trims remain unchanged after upgrading.
+        for sp in &mut record.room_profile.speakers {
+            if sp.trim_db.abs() < 1e-6 {
+                if let Some(ch_eq) = active_eq.channels.get(&sp.role.to_ascii_uppercase()) {
+                    if ch_eq.trim_db.is_finite() && ch_eq.trim_db.abs() > 1e-6 {
+                        sp.trim_db = ch_eq.trim_db.clamp(-24.0, 12.0);
+                    }
+                }
+            }
+        }
         let master_volume = if record.master_volume.is_finite() {
             record.master_volume.clamp(0.0, DEFAULT_MAX_SAFE_VOLUME)
         } else {
@@ -278,6 +295,18 @@ impl RoomBackend {
         sendspin.sync_from_room_profile(&record.room_profile.speakers, &names);
         let ma_bridge = MusicAssistantHandoffAdapter::new(record.room_profile.room_name.clone());
         let (ws_tx, _) = broadcast::channel::<WsEnvelope>(256);
+        let shared_drift = Arc::new(std::sync::Mutex::new(VideoDriftController::default()));
+        let (vis_tx, _) = tokio::sync::watch::channel::<Option<Arc<String>>>(None);
+        let visualizer_handle = Arc::new(VisualizerHandle::new(vis_tx));
+        let (visualizer_shutdown_tx, visualizer_shutdown_rx) =
+            tokio::sync::watch::channel::<bool>(false);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            spawn_visualizer_publisher(
+                visualizer_handle.clone(),
+                shared_drift.clone(),
+                visualizer_shutdown_rx,
+            );
+        }
 
         Arc::new(Self {
             room_id: record.room_id,
@@ -293,7 +322,9 @@ impl RoomBackend {
                 &crossovers,
             )),
             live_renderer: Arc::new(LiveRendererSnapshot::new()),
-            shared_drift: Arc::new(std::sync::Mutex::new(VideoDriftController::default())),
+            shared_drift,
+            visualizer_handle,
+            visualizer_shutdown_tx,
             inner: Arc::new(Mutex::new(RoomInner {
                 room_profile: record.room_profile,
                 ws_endpoints: record.ws_endpoints,
@@ -321,6 +352,10 @@ impl RoomBackend {
 
     pub fn live_renderer_snapshot(&self) -> Arc<LiveRendererSnapshot> {
         self.live_renderer.clone()
+    }
+
+    pub fn visualizer_handle(&self) -> Arc<VisualizerHandle> {
+        self.visualizer_handle.clone()
     }
 
     fn build_provisioned_names(
@@ -723,6 +758,9 @@ impl RoomBackend {
             g.sendspin.stream_clear_all();
             self.live_hub.broadcast_stream_clear();
             self.live_renderer.reset();
+            self.visualizer_handle.reset();
+            self.visualizer_handle.close();
+            let _ = self.visualizer_shutdown_tx.send(true);
             g.ma_bridge.on_cinema_session_stop();
             sid
         };
@@ -744,6 +782,7 @@ impl RoomBackend {
         let mut released: Option<(String, &'static str)> = None;
         let endpoint_events: Vec<EndpointEvent>;
         let mut telemetry_to_send: Option<(String, avr_protocol::TelemetrySessionPayload)> = None;
+        let mut fallback_to_send: Option<(String, avr_protocol::DecoderFallbackPayload)> = None;
 
         {
             let mut g = self.inner.lock().await;
@@ -782,19 +821,66 @@ impl RoomBackend {
                 g.sendspin.stream_clear_all();
                 self.live_hub.broadcast_stream_clear();
                 self.live_renderer.reset();
+                self.visualizer_handle.reset();
                 g.ma_bridge.on_cinema_session_stop();
-            } else if let Some(ref s) = g.active_session {
+            } else if g.active_session.is_some() {
+                let layout = g.room_profile.layout.clone();
+                let dsp_group_delay_us = g.dsp.dsp_group_delay_us();
+                let master_volume = g.master_volume;
+                let muted = g.muted;
+                let eq_bypass = g.dsp.eq_bypass();
+                let upmix_mode = g.upmix_mode.clone();
+                let ma_zone_state = g.ma_bridge.state.as_str().to_string();
+                let speakers = g.sendspin.speaker_telemetry();
+                let s = g.active_session.as_mut().unwrap();
                 let is_truehd = s.source_codec.eq_ignore_ascii_case("truehd");
+                let is_eac3_joc = s.source_codec.eq_ignore_ascii_case("eac3-joc")
+                    && !self
+                        .shared
+                        .disable_eac3_joc
+                        .load(std::sync::atomic::Ordering::Relaxed);
                 let (live_mode, active_oamd_objects, fallback_active, fallback_reason) =
                     self.live_renderer.read();
                 let renderer_mode = live_mode
-                    .unwrap_or(if is_truehd { "truehd_vbap" } else { "bed" })
+                    .unwrap_or(if is_truehd {
+                        "truehd_vbap"
+                    } else if is_eac3_joc {
+                        "eac3_joc"
+                    } else {
+                        "bed"
+                    })
                     .to_string();
-                let chain_renderer = if renderer_mode == "truehd_vbap" {
-                    "truehd+vbap"
-                } else {
-                    "ffmpeg-bed"
+                let chain_renderer = match renderer_mode.as_str() {
+                    "truehd_vbap" => "truehd+vbap",
+                    "eac3_joc" => "eac3_joc+vbap",
+                    _ => "ffmpeg-bed",
                 };
+                if fallback_active && !s.fallback_broadcast_sent {
+                    s.fallback_broadcast_sent = true;
+                    let from_renderer = if is_truehd {
+                        "truehd+vbap"
+                    } else {
+                        "eac3_joc+vbap"
+                    };
+                    fallback_to_send = Some((
+                        s.session_id.clone(),
+                        avr_protocol::DecoderFallbackPayload {
+                            from_chain: format!(
+                                "{} -> {}({}) -> rust-dsp -> sendspin",
+                                s.source_codec, from_renderer, layout
+                            ),
+                            to_chain: format!(
+                                "{} -> ffmpeg-bed({}) -> rust-dsp -> sendspin",
+                                s.source_codec, layout
+                            ),
+                            codec_active: s.source_codec.clone(),
+                            renderer_mode: renderer_mode.clone(),
+                            reason: fallback_reason
+                                .unwrap_or("decoder_fallback")
+                                .to_string(),
+                        },
+                    ));
+                }
                 let (drift_us, ppm) = self
                     .shared_drift
                     .lock()
@@ -808,20 +894,20 @@ impl RoomBackend {
                         renderer_mode,
                         active_decode_chain: format!(
                             "{} -> {}({}) -> rust-dsp -> sendspin",
-                            s.source_codec, chain_renderer, g.room_profile.layout
+                            s.source_codec, chain_renderer, layout
                         ),
                         active_oamd_objects,
                         fallback_active,
                         fallback_reason: fallback_reason.map(str::to_string),
                         drift_us,
                         resampler_ppm: ppm,
-                        dsp_group_delay_us: g.dsp.dsp_group_delay_us(),
-                        master_volume: g.master_volume,
-                        muted: g.muted,
-                        eq_bypass: g.dsp.eq_bypass(),
-                        upmix_mode: g.upmix_mode.clone(),
-                        ma_zone_state: g.ma_bridge.state.as_str().to_string(),
-                        speakers: g.sendspin.speaker_telemetry(),
+                        dsp_group_delay_us,
+                        master_volume,
+                        muted,
+                        eq_bypass,
+                        upmix_mode,
+                        ma_zone_state,
+                        speakers,
                     },
                 ));
             }
@@ -863,6 +949,14 @@ impl RoomBackend {
                     );
                 }
             }
+        }
+
+        if let Some((sid, fb_payload)) = fallback_to_send {
+            self.broadcast(
+                "decoder.fallback",
+                Some(sid),
+                serde_json::to_value(fb_payload).unwrap_or_else(|_| json!({})),
+            );
         }
 
         if let Some((sid, reason)) = released {
@@ -955,11 +1049,17 @@ impl ControlPlaneBackend for RoomBackend {
     fn info(&self) -> BoxFuture<'_, HelloOkPayload> {
         Box::pin(async move {
             let g = self.inner.lock().await;
+            let eac3_joc_enabled = !self
+                .shared
+                .disable_eac3_joc
+                .load(std::sync::atomic::Ordering::Relaxed);
             let mut caps = BTreeMap::new();
             caps.insert("truehd_atmos_vbap".to_string(), json!(true));
+            caps.insert("eac3_joc".to_string(), json!(eac3_joc_enabled));
             caps.insert("dts_height_upmix".to_string(), json!(true));
             caps.insert("tier1_camilladsp_import".to_string(), json!(true));
             caps.insert("tier2_umik1_solver".to_string(), json!(true));
+            caps.insert("level_match_bandlimited".to_string(), json!(true));
             caps.insert("multi_room".to_string(), json!(true));
             caps.insert(
                 "local_alsa_output".to_string(),
@@ -977,7 +1077,7 @@ impl ControlPlaneBackend for RoomBackend {
                 heartbeat_ttl_ms: DEFAULT_HEARTBEAT_TTL_MS,
                 pause_idle_release_ms: DEFAULT_PAUSE_IDLE_RELEASE_MS,
                 video_timing_cadence_hz: DEFAULT_VIDEO_TIMING_CADENCE_HZ,
-                supported_audio_codecs: default_advertised_codecs(),
+                supported_audio_codecs: advertised_codecs(eac3_joc_enabled),
                 capabilities: caps,
             }
         })
@@ -997,14 +1097,25 @@ impl ControlPlaneBackend for RoomBackend {
                 fallback_reason,
             ) = if let Some(ref s) = g.active_session {
                 let is_truehd = s.source_codec.eq_ignore_ascii_case("truehd");
+                let is_eac3_joc = s.source_codec.eq_ignore_ascii_case("eac3-joc")
+                    && !self
+                        .shared
+                        .disable_eac3_joc
+                        .load(std::sync::atomic::Ordering::Relaxed);
                 let (live_mode, oamd_objects, fb_active, fb_reason) = self.live_renderer.read();
                 let mode_str = live_mode
-                    .unwrap_or(if is_truehd { "truehd_vbap" } else { "bed" })
+                    .unwrap_or(if is_truehd {
+                        "truehd_vbap"
+                    } else if is_eac3_joc {
+                        "eac3_joc"
+                    } else {
+                        "bed"
+                    })
                     .to_string();
-                let chain_renderer = if mode_str == "truehd_vbap" {
-                    "truehd+vbap"
-                } else {
-                    "ffmpeg-bed"
+                let chain_renderer = match mode_str.as_str() {
+                    "truehd_vbap" => "truehd+vbap",
+                    "eac3_joc" => "eac3_joc+vbap",
+                    _ => "ffmpeg-bed",
                 };
                 (
                     Some(s.session_id.clone()),
@@ -1266,6 +1377,7 @@ impl ControlPlaneBackend for RoomBackend {
                     target_pts_us: req.target_pts_us,
                     last_heartbeat: Instant::now(),
                     paused_since: None,
+                    fallback_broadcast_sent: false,
                 });
                 g.ma_bridge.on_cinema_session_start();
                 g.ma_bridge.record_remote_ma_paused(paused_ma_ids);
@@ -1346,6 +1458,7 @@ impl ControlPlaneBackend for RoomBackend {
                 g.sendspin.stream_clear_all();
                 self.live_hub.broadcast_stream_clear();
                 self.live_renderer.reset();
+                self.visualizer_handle.reset();
                 let paused_ma = g.ma_bridge.on_cinema_session_stop();
                 (true, paused_ma)
             };
@@ -1395,6 +1508,7 @@ impl ControlPlaneBackend for RoomBackend {
             s.state = "priming".to_string();
             s.last_heartbeat = Instant::now();
             s.paused_since = None;
+            s.fallback_broadcast_sent = false;
             if let Some(url) = req.stream_url {
                 s.stream_url = url;
             }
@@ -1409,6 +1523,7 @@ impl ControlPlaneBackend for RoomBackend {
                 p.stop();
             }
             self.live_renderer.reset();
+            self.visualizer_handle.reset();
             g.sendspin.stream_clear_all();
             self.live_hub.broadcast_stream_clear();
             Ok(PlaybackLoadOkPayload {
@@ -1451,8 +1566,14 @@ impl ControlPlaneBackend for RoomBackend {
             s.state = "playing".to_string();
             s.last_heartbeat = Instant::now();
             s.paused_since = None;
+            s.fallback_broadcast_sent = false;
             let codec = s.source_codec.clone();
+            let disable_eac3_joc = self
+                .shared
+                .disable_eac3_joc
+                .load(std::sync::atomic::Ordering::Relaxed);
             let is_truehd = codec.eq_ignore_ascii_case("truehd");
+            let is_eac3_joc = codec.eq_ignore_ascii_case("eac3-joc") && !disable_eac3_joc;
 
             if let Some(prev) = g.active_pipeline.take() {
                 prev.cancel();
@@ -1474,6 +1595,17 @@ impl ControlPlaneBackend for RoomBackend {
             }
             self.live_control.set_target_ppm(0.0);
             self.live_renderer.reset();
+            let vis_roles: Vec<String> = g
+                .room_profile
+                .speakers
+                .iter()
+                .map(|sp| sp.role.clone())
+                .collect();
+            self.visualizer_handle.prepare_session(
+                session_id.clone(),
+                g.room_profile.room_profile_version,
+                vis_roles,
+            );
 
             let launch_params = {
                 let Some(ref s) = g.active_session else {
@@ -1503,6 +1635,8 @@ impl ControlPlaneBackend for RoomBackend {
                     live_control: Some(self.live_control.clone()),
                     live_renderer: Some(self.live_renderer.clone()),
                     shared_drift: Some(self.shared_drift.clone()),
+                    visualizer_frame: Some(self.visualizer_handle.clone()),
+                    disable_eac3_joc,
                 }
             };
             g.active_pipeline = Some(spawn_session_pipeline(launch_params));
@@ -1517,11 +1651,24 @@ impl ControlPlaneBackend for RoomBackend {
                 t_play_avr_us,
                 lead_breakdown_us: breakdown,
                 codec_active: codec.clone(),
-                renderer_mode: if is_truehd { "truehd_vbap" } else { "bed" }.to_string(),
+                renderer_mode: if is_truehd {
+                    "truehd_vbap"
+                } else if is_eac3_joc {
+                    "eac3_joc"
+                } else {
+                    "bed"
+                }
+                .to_string(),
                 active_decode_chain: format!(
                     "{} -> {}({}) -> rust-dsp -> sendspin",
                     codec,
-                    if is_truehd { "truehd+vbap" } else { "ffmpeg-bed" },
+                    if is_truehd {
+                        "truehd+vbap"
+                    } else if is_eac3_joc {
+                        "eac3_joc+vbap"
+                    } else {
+                        "ffmpeg-bed"
+                    },
                     layout
                 ),
             })
@@ -1550,6 +1697,7 @@ impl ControlPlaneBackend for RoomBackend {
                 p.cancel();
             }
             self.live_renderer.reset();
+            self.visualizer_handle.reset();
             if req.flush {
                 g.sendspin.stream_clear_all();
                 self.live_hub.broadcast_stream_clear();
@@ -1578,6 +1726,7 @@ impl ControlPlaneBackend for RoomBackend {
                 p.cancel();
             }
             self.live_renderer.reset();
+            self.visualizer_handle.reset();
             g.sendspin.stream_clear_all();
             self.live_hub.broadcast_stream_clear();
             Ok(())
@@ -1830,6 +1979,13 @@ impl ControlPlaneBackend for RoomBackend {
         Box::pin(async move {
             let (room_profile, target_role) = {
                 let g = self.inner.lock().await;
+                if g.active_session.is_some() {
+                    return Err(BackendError::new(
+                        StatusCode::CONFLICT,
+                        "session_busy",
+                        "Stop active cinema playback before running speaker chime calibration",
+                    ));
+                }
                 if g.active_sweep.is_some() {
                     return Err(BackendError::new(
                         StatusCode::CONFLICT,
@@ -1849,12 +2005,20 @@ impl ControlPlaneBackend for RoomBackend {
 
             self.ensure_outputs_connected_for_calibration().await?;
 
-            let samples = if req.signal.starts_with("pink_noise") {
+            let samples = if req.signal == "pink_noise_bandlimited" {
+                generate_bandlimited_pink_noise_signal(
+                    BUS_SAMPLE_RATE_HZ,
+                    req.duration_ms,
+                    req.gain_dbfs,
+                )
+            } else if req.signal.starts_with("pink_noise") {
                 generate_pink_noise_signal(BUS_SAMPLE_RATE_HZ, req.duration_ms, req.gain_dbfs)
             } else {
                 generate_chime_signal(BUS_SAMPLE_RATE_HZ, req.duration_ms, req.gain_dbfs)
             };
-            let start_us = clock_boottime_us() + CALIBRATION_LEAD_US;
+            let lead_in_us = (req.lead_in_ms.unwrap_or(0).min(5_000) as i64) * 1_000;
+            let timeline_start_us = clock_boottime_us() + CALIBRATION_LEAD_US;
+            let start_us = timeline_start_us.saturating_add(lead_in_us);
             let end_us = start_us + (req.duration_ms as i64) * 1_000;
             self.spawn_calibration_audio(
                 room_profile,
@@ -1863,7 +2027,7 @@ impl ControlPlaneBackend for RoomBackend {
                     start_avr_us: start_us,
                     samples,
                 }],
-                start_us,
+                timeline_start_us,
                 end_us,
                 true,
                 true,
@@ -2185,67 +2349,144 @@ impl ControlPlaneBackend for RoomBackend {
         req: CalibrationApplyRequest,
     ) -> BoxFuture<'_, Result<CalibrationApplyResponse, BackendError>> {
         Box::pin(async move {
-            let mut g = self.inner.lock().await;
-            let Some(draft) = g.draft_eq_profile.take() else {
-                return Err(BackendError::new(
-                    StatusCode::NOT_FOUND,
-                    "calibration_not_found",
-                    "No staged calibration draft to apply",
-                ));
+            let (resp, record) = {
+                let mut g = self.inner.lock().await;
+                let Some(draft) = g.draft_eq_profile.take() else {
+                    return Err(BackendError::new(
+                        StatusCode::NOT_FOUND,
+                        "calibration_not_found",
+                        "No staged calibration draft to apply",
+                    ));
+                };
+                if draft.calibration_id != req.calibration_id {
+                    g.draft_eq_profile = Some(draft);
+                    return Err(BackendError::new(
+                        StatusCode::NOT_FOUND,
+                        "calibration_not_found",
+                        "calibration_id does not match staged draft",
+                    ));
+                }
+                let mut prev = std::mem::replace(&mut g.active_eq_profile, draft.clone());
+                // Preserve pre-apply authoritative RoomSpeakerConfig trims on the backup EQ profile
+                // so revert_calibration restores them cleanly even across server restarts.
+                for sp in &g.room_profile.speakers {
+                    let key = sp.role.to_ascii_uppercase();
+                    prev.channels
+                        .entry(key.clone())
+                        .or_insert_with(|| crate::dsp::ChannelEqConfig {
+                            role: key,
+                            biquads: Vec::new(),
+                            fir_taps: Vec::new(),
+                            trim_db: sp.trim_db,
+                            polarity_invert: sp.polarity_invert,
+                            room_geom_delay_us: sp.room_geom_delay_us,
+                        })
+                        .trim_db = sp.trim_db;
+                }
+                // Copy EQ-derived channel trims into authoritative RoomSpeakerConfig.trim_db.
+                let mut profile_changed = false;
+                for sp in &mut g.room_profile.speakers {
+                    if let Some(ch_eq) = draft.channels.get(&sp.role.to_ascii_uppercase()) {
+                        if ch_eq.trim_db.is_finite() {
+                            let next_trim = ch_eq.trim_db.clamp(-24.0, 12.0);
+                            if (sp.trim_db - next_trim).abs() > 1e-6 {
+                                sp.trim_db = next_trim;
+                                profile_changed = true;
+                            }
+                        }
+                    }
+                }
+                if profile_changed {
+                    g.room_profile.room_profile_version += 1;
+                }
+                if let Err(e) = self
+                    .shared
+                    .storage
+                    .save_room_backup_eq_profile(&self.room_id, &prev)
+                {
+                    warn!("Failed persisting backup EQ profile for {}: {}", self.room_id, e);
+                }
+                if let Err(e) = self
+                    .shared
+                    .storage
+                    .save_room_active_eq_profile(&self.room_id, &draft)
+                {
+                    warn!("Failed persisting active EQ profile for {}: {}", self.room_id, e);
+                }
+                g.backup_eq_profile = Some(prev);
+                let room_prof = g.room_profile.clone();
+                g.dsp.swap_eq_profile(&room_prof, draft);
+                let delay_us = g.dsp.dsp_group_delay_us();
+                let rec = if profile_changed {
+                    Some(self.snapshot_record(&g))
+                } else {
+                    None
+                };
+                (
+                    CalibrationApplyResponse {
+                        active_calibration_id: g.active_eq_profile.calibration_id.clone(),
+                        dsp_group_delay_us: delay_us,
+                    },
+                    rec,
+                )
             };
-            if draft.calibration_id != req.calibration_id {
-                g.draft_eq_profile = Some(draft);
-                return Err(BackendError::new(
-                    StatusCode::NOT_FOUND,
-                    "calibration_not_found",
-                    "calibration_id does not match staged draft",
-                ));
+            if let Some(rec) = record {
+                self.persist_room_record(rec).await;
             }
-            let prev = std::mem::replace(&mut g.active_eq_profile, draft.clone());
-            if let Err(e) = self
-                .shared
-                .storage
-                .save_room_backup_eq_profile(&self.room_id, &prev)
-            {
-                warn!("Failed persisting backup EQ profile for {}: {}", self.room_id, e);
-            }
-            if let Err(e) = self
-                .shared
-                .storage
-                .save_room_active_eq_profile(&self.room_id, &draft)
-            {
-                warn!("Failed persisting active EQ profile for {}: {}", self.room_id, e);
-            }
-            g.backup_eq_profile = Some(prev);
-            let room_prof = g.room_profile.clone();
-            g.dsp.swap_eq_profile(&room_prof, draft);
-            let delay_us = g.dsp.dsp_group_delay_us();
-            Ok(CalibrationApplyResponse {
-                active_calibration_id: g.active_eq_profile.calibration_id.clone(),
-                dsp_group_delay_us: delay_us,
-            })
+            Ok(resp)
         })
     }
 
     fn revert_calibration(&self) -> BoxFuture<'_, Result<CalibrationRevertResponse, BackendError>> {
         Box::pin(async move {
-            let mut g = self.inner.lock().await;
-            let prev = g.backup_eq_profile.take().unwrap_or_default();
-            g.active_eq_profile = prev.clone();
-            if let Err(e) = self
-                .shared
-                .storage
-                .save_room_active_eq_profile(&self.room_id, &prev)
-            {
-                warn!("Failed persisting reverted EQ profile for {}: {}", self.room_id, e);
+            let (resp, record) = {
+                let mut g = self.inner.lock().await;
+                let prev = g.backup_eq_profile.take().unwrap_or_default();
+                let mut profile_changed = false;
+                for sp in &mut g.room_profile.speakers {
+                    let next_trim = prev
+                        .channels
+                        .get(&sp.role.to_ascii_uppercase())
+                        .map(|c| c.trim_db)
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0)
+                        .clamp(-24.0, 12.0);
+                    if (sp.trim_db - next_trim).abs() > 1e-6 {
+                        sp.trim_db = next_trim;
+                        profile_changed = true;
+                    }
+                }
+                if profile_changed {
+                    g.room_profile.room_profile_version += 1;
+                }
+                g.active_eq_profile = prev.clone();
+                if let Err(e) = self
+                    .shared
+                    .storage
+                    .save_room_active_eq_profile(&self.room_id, &prev)
+                {
+                    warn!("Failed persisting reverted EQ profile for {}: {}", self.room_id, e);
+                }
+                let room_prof = g.room_profile.clone();
+                g.dsp.swap_eq_profile(&room_prof, prev);
+                let delay_us = g.dsp.dsp_group_delay_us();
+                let rec = if profile_changed {
+                    Some(self.snapshot_record(&g))
+                } else {
+                    None
+                };
+                (
+                    CalibrationRevertResponse {
+                        active_calibration_id: g.active_eq_profile.calibration_id.clone(),
+                        dsp_group_delay_us: delay_us,
+                    },
+                    rec,
+                )
+            };
+            if let Some(rec) = record {
+                self.persist_room_record(rec).await;
             }
-            let room_prof = g.room_profile.clone();
-            g.dsp.swap_eq_profile(&room_prof, prev);
-            let delay_us = g.dsp.dsp_group_delay_us();
-            Ok(CalibrationRevertResponse {
-                active_calibration_id: g.active_eq_profile.calibration_id.clone(),
-                dsp_group_delay_us: delay_us,
-            })
+            Ok(resp)
         })
     }
 
@@ -2783,6 +3024,13 @@ impl ControlPlaneBackend for RoomBackend {
             })
         })
     }
+
+    fn subscribe_visualizer(
+        &self,
+    ) -> BoxFuture<'_, Option<tokio::sync::watch::Receiver<Option<Arc<String>>>>> {
+        let rx = self.visualizer_handle.subscribe();
+        Box::pin(async move { rx })
+    }
 }
 
 /// Server-level multi-room backend managing all rooms hosted by this `spatialfin-avr` process.
@@ -2870,6 +3118,7 @@ impl MultiRoomAvrBackend {
             claims: Arc::new(ResourceClaimRegistry::default()),
             noise_hub_map: Arc::new(std::sync::RwLock::new(HashMap::new())),
             music_assistant: Arc::new(RwLock::new(music_assistant)),
+            disable_eac3_joc: std::sync::atomic::AtomicBool::new(false),
         });
 
         let mut room_map = HashMap::new();
@@ -2910,6 +3159,12 @@ impl MultiRoomAvrBackend {
             active_room_id: Arc::new(RwLock::new(active_id)),
             noise_hub_map: shared_noise_map,
         }))
+    }
+
+    pub fn set_disable_eac3_joc(&self, disable: bool) {
+        self.shared
+            .disable_eac3_joc
+            .store(disable, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub async fn default_room(&self) -> Arc<RoomBackend> {
@@ -3017,6 +3272,15 @@ impl ControlPlaneBackend for MultiRoomAvrBackend {
         Box::pin(async move {
             let rb = self.get_room(room_id.as_deref()).await?;
             Ok(Some(rb.ws_tx.subscribe()))
+        })
+    }
+
+    fn subscribe_visualizer(
+        &self,
+    ) -> BoxFuture<'_, Option<tokio::sync::watch::Receiver<Option<Arc<String>>>>> {
+        Box::pin(async move {
+            let rb = self.default_room().await;
+            rb.visualizer_handle.subscribe()
         })
     }
 

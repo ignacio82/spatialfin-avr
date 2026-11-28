@@ -22,6 +22,7 @@ pub struct AvrConfig {
     pub cors_origins: String,
     pub sendspin_ws_targets: Vec<SendspinWsEndpointConfig>,
     pub music_assistant: Option<MusicAssistantClientConfig>,
+    pub disable_eac3_joc: bool,
 }
 
 /// Parses `SPATIALFIN_AVR_SENDSPIN_WS_TARGETS` formatted as
@@ -137,6 +138,10 @@ impl AvrConfig {
                 }
             });
 
+        let disable_eac3_joc = std::env::var("SPATIALFIN_AVR_DISABLE_EAC3_JOC")
+            .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+            .unwrap_or(false);
+
         Self {
             port,
             sendspin_port,
@@ -154,6 +159,7 @@ impl AvrConfig {
             cors_origins,
             sendspin_ws_targets,
             music_assistant,
+            disable_eac3_joc,
         }
     }
 

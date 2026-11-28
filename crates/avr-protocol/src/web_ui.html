@@ -5,6 +5,22 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
   <title>SpatialFin AVR — Multi-Room Audio Control</title>
+  <script>
+    (function () {
+      try {
+        var mode = localStorage.getItem('spatialfin_avr_theme') || 'system';
+        var root = document.documentElement;
+        var meta = document.querySelector('meta[name="color-scheme"]');
+        if (mode === 'light' || mode === 'dark') {
+          root.dataset.theme = mode;
+          if (meta) meta.setAttribute('content', mode);
+        } else {
+          delete root.dataset.theme;
+          if (meta) meta.setAttribute('content', 'dark light');
+        }
+      } catch (_) {}
+    })();
+  </script>
   <style>
     :root {
       color-scheme: dark light;
@@ -27,6 +43,20 @@
       --warn-bg: #5b3611;
       --error: #ffb4ab;
       --error-bg: #690005;
+      --svg-bg: #0f141c;
+      --svg-grid: rgba(169, 177, 190, 0.18);
+      --svg-axis: rgba(164, 201, 254, 0.45);
+      --svg-label: #cbd5e1;
+      --svg-speaker-fill: #1e293b;
+      --svg-speaker-stroke: #60a5fa;
+      --svg-object-floor: #38bdf8;
+      --svg-object-height: #f59e0b;
+      --vu-track: #1e293b;
+      --vu-ok: #22c55e;
+      --vu-warn: #f59e0b;
+      --vu-clip: #ef4444;
+      --spark-drift: #60a5fa;
+      --spark-ppm: #a78bfa;
       --radius-sm: 10px;
       --radius-md: 16px;
       --radius-lg: 22px;
@@ -35,8 +65,50 @@
       --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     }
 
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+    }
+
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --bg: #f8f9ff;
+      --surface: #ffffff;
+      --surface-2: #eef1f8;
+      --surface-3: #dfe2eb;
+      --text: #191c20;
+      --text-muted: #43474e;
+      --border: #c3c6cf;
+      --primary: #3a608f;
+      --on-primary: #ffffff;
+      --primary-container: #d3e3ff;
+      --on-primary-container: #001c39;
+      --secondary-container: #d8e3f8;
+      --on-secondary-container: #111c2b;
+      --success: #0d6b56;
+      --success-bg: #d5fff3;
+      --warn: #8a5100;
+      --warn-bg: #ffe5c6;
+      --error: #ba1a1a;
+      --error-bg: #ffdad6;
+      --svg-bg: #f8fafc;
+      --svg-grid: rgba(30, 41, 59, 0.16);
+      --svg-axis: rgba(37, 99, 235, 0.45);
+      --svg-label: #1e293b;
+      --svg-speaker-fill: #ffffff;
+      --svg-speaker-stroke: #2563eb;
+      --svg-object-floor: #0284c7;
+      --svg-object-height: #b45309;
+      --vu-track: #e2e8f0;
+      --vu-ok: #15803d;
+      --vu-warn: #b45309;
+      --vu-clip: #b91c1c;
+      --spark-drift: #1d4ed8;
+      --spark-ppm: #6d28d9;
+    }
+
     @media (prefers-color-scheme: light) {
-      :root {
+      :root:not([data-theme="dark"]) {
+        color-scheme: light;
         --bg: #f8f9ff;
         --surface: #ffffff;
         --surface-2: #eef1f8;
@@ -56,6 +128,20 @@
         --warn-bg: #ffe5c6;
         --error: #ba1a1a;
         --error-bg: #ffdad6;
+        --svg-bg: #f8fafc;
+        --svg-grid: rgba(30, 41, 59, 0.16);
+        --svg-axis: rgba(37, 99, 235, 0.45);
+        --svg-label: #1e293b;
+        --svg-speaker-fill: #ffffff;
+        --svg-speaker-stroke: #2563eb;
+        --svg-object-floor: #0284c7;
+        --svg-object-height: #b45309;
+        --vu-track: #e2e8f0;
+        --vu-ok: #15803d;
+        --vu-warn: #b45309;
+        --vu-clip: #b91c1c;
+        --spark-drift: #1d4ed8;
+        --spark-ppm: #6d28d9;
       }
     }
 
@@ -365,13 +451,97 @@
 
     /* 2D Top-Down SVG Floorplan */
     .floorplan-shell {
-      background: var(--bg);
+      background: var(--svg-bg);
       border: 1px solid var(--border);
       border-radius: var(--radius-md);
       overflow: hidden;
       display: flex;
       justify-content: center;
       padding: 8px;
+    }
+
+    /* Live Visualizer VU Bars & Drift Sparkline */
+    .vu-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .vu-track {
+      flex: 1 1 auto;
+      block-size: 7px;
+      border-radius: var(--radius-pill);
+      background: var(--vu-track);
+      overflow: hidden;
+    }
+
+    .vu-fill {
+      inline-size: 100%;
+      block-size: 100%;
+      transform-origin: left center;
+      transform: scaleX(0);
+      background: var(--vu-ok);
+      border-radius: var(--radius-pill);
+      transition: transform 85ms linear, background-color 85ms linear;
+      will-change: transform;
+    }
+
+    .vu-fill.warn {
+      background: var(--vu-warn);
+    }
+
+    .vu-fill.clip {
+      background: var(--vu-clip);
+    }
+
+    .vu-readout {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+      min-inline-size: 56px;
+      text-align: end;
+    }
+
+    .vu-clip-badge {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: var(--radius-pill);
+      background: var(--vu-clip);
+      color: #ffffff;
+    }
+
+    .vu-clip-badge[hidden] {
+      display: none;
+    }
+
+    .sparkline-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 3px 10px;
+      border-radius: var(--radius-pill);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .sparkline-wrap[hidden] {
+      display: none;
+    }
+
+    .sparkline-svg {
+      inline-size: 108px;
+      block-size: 20px;
+      display: block;
+    }
+
+    .sparkline-ppm {
+      color: var(--spark-ppm);
+      font-weight: 600;
     }
 
     .floorplan-svg {
@@ -805,6 +975,7 @@
       </div>
       <div class="topbar-actions">
         <span id="health-pill" class="pill"><span class="dot"></span><span id="health-text">Connecting</span></span>
+        <button id="btn-theme-toggle" type="button" class="btn btn-sm" aria-label="Theme: System. Click to switch theme." title="Cycle theme: System, Light, Dark">Theme: System</button>
         <button id="btn-pair-device" type="button" class="btn" hidden>Pair SpatialFin Device</button>
         <button id="btn-refresh" type="button" class="btn" hidden>Refresh</button>
         <button id="btn-signout" type="button" class="btn btn-danger" hidden>Sign Out</button>
@@ -944,6 +1115,13 @@
             <span id="telemetry-state-pill" class="pill"><span class="dot"></span>Idle</span>
             <span id="telemetry-codec-pill" class="pill">No active stream</span>
             <span id="telemetry-drift-pill" class="pill">Drift 0.0 ms</span>
+            <span id="telemetry-sparkline-wrap" class="sparkline-wrap" hidden>
+              <svg id="drift-sparkline-svg" class="sparkline-svg" viewBox="0 0 108 20" aria-label="Recent clock drift sparkline">
+                <line x1="0" y1="10" x2="108" y2="10" stroke="var(--svg-grid)" stroke-width="1"></line>
+                <polyline id="drift-sparkline-line" fill="none" stroke="var(--spark-drift)" stroke-width="1.6" points=""></polyline>
+              </svg>
+              <span id="telemetry-ppm-readout" class="sparkline-ppm">0.0 ppm</span>
+            </span>
             <span id="telemetry-fallback-pill" class="pill warn" hidden></span>
           </div>
 
@@ -1356,6 +1534,9 @@
     (() => {
       const STORAGE_TOKEN_KEY = 'spatialfin_avr_web_token';
       const STORAGE_CLIENT_ID_KEY = 'spatialfin_avr_web_client_id';
+      const STORAGE_THEME_KEY = 'spatialfin_avr_theme';
+      const THEME_MODES = ['system', 'light', 'dark'];
+      const THEME_LABELS = { system: 'System', light: 'Light', dark: 'Dark' };
       const AVAILABLE_ROLES = ['FL', 'FR', 'FC', 'LFE1', 'SL', 'SR', 'BL', 'BR', 'TFL', 'TFR', 'TBL', 'TBR', 'MONO', 'STEREO_L', 'STEREO_R'];
       const HEIGHT_ROLES = new Set(['TFL', 'TFR', 'TBL', 'TBR', 'TRL', 'TRR']);
       const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -1393,9 +1574,57 @@
         volumeDragging: false,
         volumeDebounceTimer: null,
         pairCountdownTimer: null,
+        themeMode: (() => {
+          try {
+            const v = localStorage.getItem(STORAGE_THEME_KEY) || 'system';
+            return THEME_MODES.includes(v) ? v : 'system';
+          } catch (_) {
+            return 'system';
+          }
+        })(),
+        floorplanBounds: null,
+        vis: {
+          ws: null,
+          roomId: '',
+          gen: 0,
+          abortCtrl: null,
+          retryTimer: null,
+          retryCount: 0,
+          wsStatusFreshUntil: 0,
+          rafId: 0,
+          frameStartMs: 0,
+          prevObjects: new Map(),
+          targetObjects: new Map(),
+          nodeCache: new Map(),
+          driftHistory: [],
+        },
       };
 
       const $ = (id) => document.getElementById(id);
+
+      function applyThemeMode(mode, persist = true) {
+        const next = THEME_MODES.includes(mode) ? mode : 'system';
+        state.themeMode = next;
+        const root = document.documentElement;
+        const meta = document.querySelector('meta[name="color-scheme"]');
+        if (next === 'light' || next === 'dark') {
+          root.dataset.theme = next;
+          if (meta) meta.setAttribute('content', next);
+        } else {
+          delete root.dataset.theme;
+          if (meta) meta.setAttribute('content', 'dark light');
+        }
+        if (persist) {
+          try { localStorage.setItem(STORAGE_THEME_KEY, next); } catch (_) {}
+        }
+        const btn = $('btn-theme-toggle');
+        if (btn) {
+          const label = THEME_LABELS[next] || 'System';
+          btn.textContent = `Theme: ${label}`;
+          btn.setAttribute('aria-label', `Theme: ${label}. Click to cycle theme.`);
+          btn.title = `Theme: ${label} (click to switch between System, Light, and Dark)`;
+        }
+      }
 
       function showBanner(text, kind = 'info') {
         const el = $('status-banner');
@@ -1428,6 +1657,7 @@
           method: opts.method || 'GET',
           headers,
           body: opts.json !== undefined ? JSON.stringify(opts.json) : opts.body,
+          signal: opts.signal,
         });
         const text = await res.text();
         let data = null;
@@ -1447,6 +1677,7 @@
       }
 
       function clearSession(clearMsg = true) {
+        disconnectVisualizer(true);
         state.token = '';
         localStorage.removeItem(STORAGE_TOKEN_KEY);
         $('workspace-view').hidden = true;
@@ -1516,11 +1747,400 @@
 
       async function pollSelectedRoomStatus() {
         if (!state.token || !state.selectedRoomId || document.visibilityState !== 'visible') return;
+        if (state.vis.ws && state.vis.ws.readyState === WebSocket.OPEN && Date.now() < state.vis.wsStatusFreshUntil) {
+          return;
+        }
         try {
           const { data } = await api('/api/v1/status', { roomId: state.selectedRoomId });
           state.roomStatus = data;
           renderRoomTelemetryAndControls();
+          syncVisualizerConnection();
         } catch (_) {}
+      }
+
+      function clearVisualizerVisuals() {
+        const v = state.vis;
+        if (v.rafId) {
+          cancelAnimationFrame(v.rafId);
+          v.rafId = 0;
+        }
+        v.prevObjects.clear();
+        v.targetObjects.clear();
+        v.nodeCache.clear();
+        v.driftHistory = [];
+        const layer = $('svg-atmos-objects');
+        if (layer) layer.textContent = '';
+        document.querySelectorAll('[data-vu-role]').forEach((row) => {
+          const fill = row.querySelector('.vu-fill');
+          const readout = row.querySelector('.vu-readout');
+          const clip = row.querySelector('.vu-clip-badge');
+          if (fill) {
+            fill.style.transform = 'scaleX(0)';
+            fill.className = 'vu-fill';
+          }
+          if (readout) readout.textContent = '-60 dB';
+          if (clip) clip.hidden = true;
+        });
+        const sparkWrap = $('telemetry-sparkline-wrap');
+        if (sparkWrap) sparkWrap.hidden = true;
+        const sparkLine = $('drift-sparkline-line');
+        if (sparkLine) sparkLine.setAttribute('points', '');
+      }
+
+      function disconnectVisualizer(resetRetry = true) {
+        const v = state.vis;
+        v.gen += 1;
+        if (v.abortCtrl) {
+          try { v.abortCtrl.abort(); } catch (_) {}
+          v.abortCtrl = null;
+        }
+        if (v.retryTimer) {
+          clearTimeout(v.retryTimer);
+          v.retryTimer = null;
+        }
+        if (resetRetry) v.retryCount = 0;
+        v.wsStatusFreshUntil = 0;
+        v.roomId = '';
+        if (v.ws) {
+          const sock = v.ws;
+          v.ws = null;
+          try {
+            if (sock.readyState === WebSocket.OPEN || sock.readyState === WebSocket.CONNECTING) {
+              sock.close(1000, 'idle');
+            }
+          } catch (_) {}
+        }
+        clearVisualizerVisuals();
+      }
+
+      function shouldVisualizerBeConnected() {
+        if (!state.token || !state.selectedRoomId) return false;
+        if (document.visibilityState !== 'visible') return false;
+        const roomState = String((state.roomStatus && state.roomStatus.state) || 'idle').toLowerCase();
+        return roomState === 'playing';
+      }
+
+      function syncVisualizerConnection() {
+        const v = state.vis;
+        if (!shouldVisualizerBeConnected()) {
+          if (v.ws || v.abortCtrl || v.retryTimer || v.targetObjects.size > 0) {
+            disconnectVisualizer(true);
+          }
+          return;
+        }
+        if (v.roomId && v.roomId !== state.selectedRoomId) {
+          disconnectVisualizer(true);
+        }
+        if (v.ws && (v.ws.readyState === WebSocket.OPEN || v.ws.readyState === WebSocket.CONNECTING)) {
+          return;
+        }
+        if (v.abortCtrl || v.retryTimer) return;
+        connectVisualizerSocket();
+      }
+
+      async function connectVisualizerSocket() {
+        const v = state.vis;
+        const targetRoomId = state.selectedRoomId;
+        if (!shouldVisualizerBeConnected() || !targetRoomId) return;
+
+        const gen = ++v.gen;
+        const ctrl = new AbortController();
+        v.abortCtrl = ctrl;
+        v.roomId = targetRoomId;
+
+        let ticket = '';
+        try {
+          const { data } = await api('/api/v1/ws/ticket', {
+            method: 'POST',
+            roomId: targetRoomId,
+            signal: ctrl.signal,
+          });
+          ticket = (data && data.ticket) || '';
+        } catch (err) {
+          if (v.abortCtrl === ctrl) v.abortCtrl = null;
+          if (err && err.name === 'AbortError') return;
+          if (err && err.status === 401) {
+            disconnectVisualizer(true);
+            return;
+          }
+          scheduleVisualizerReconnect(gen);
+          return;
+        }
+
+        if (v.abortCtrl === ctrl) v.abortCtrl = null;
+        if (gen !== v.gen || !ticket || !shouldVisualizerBeConnected() || state.selectedRoomId !== targetRoomId) {
+          return;
+        }
+
+        const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const wsUrl = `${wsProto}//${location.host}/ws/v1/control?room_id=${encodeURIComponent(targetRoomId)}&visualizer=true`;
+        let sock;
+        try {
+          sock = new WebSocket(wsUrl, ['spatialfin-avr.v1', `ticket.${ticket}`]);
+        } catch (_) {
+          scheduleVisualizerReconnect(gen);
+          return;
+        }
+
+        v.ws = sock;
+        sock.addEventListener('open', () => {
+          if (gen !== v.gen) {
+            try { sock.close(1000, 'stale'); } catch (_) {}
+            return;
+          }
+          v.retryCount = 0;
+        });
+
+        sock.addEventListener('message', (ev) => {
+          if (gen !== v.gen) return;
+          let env;
+          try { env = JSON.parse(ev.data); } catch (_) { return; }
+          if (!env || typeof env !== 'object') return;
+          if (env.type === 'telemetry.visualizer' && env.payload) {
+            handleVisualizerPayload(env.payload);
+          } else if (env.type === 'telemetry.session' && env.payload) {
+            v.wsStatusFreshUntil = Date.now() + 5000;
+            state.roomStatus = { ...(state.roomStatus || {}), ...env.payload };
+            renderRoomTelemetryAndControls();
+            if (String(env.payload.state || '').toLowerCase() !== 'playing') {
+              disconnectVisualizer(true);
+            }
+          } else if (env.type === 'room.state_changed' && env.payload) {
+            v.wsStatusFreshUntil = Date.now() + 5000;
+            if (env.payload.state) {
+              state.roomStatus = { ...(state.roomStatus || {}), state: env.payload.state };
+              renderRoomTelemetryAndControls();
+              if (String(env.payload.state).toLowerCase() !== 'playing') {
+                disconnectVisualizer(true);
+              }
+            }
+          } else if (env.type === 'session.released') {
+            state.roomStatus = { ...(state.roomStatus || {}), state: 'idle' };
+            renderRoomTelemetryAndControls();
+            disconnectVisualizer(true);
+          }
+        });
+
+        sock.addEventListener('close', () => {
+          if (v.ws === sock) v.ws = null;
+          v.wsStatusFreshUntil = 0;
+          clearVisualizerVisuals();
+          if (gen !== v.gen) return;
+          if (shouldVisualizerBeConnected()) {
+            scheduleVisualizerReconnect(gen);
+          }
+        });
+
+        sock.addEventListener('error', () => {
+          // Silent fallback to 2s REST polling on close without error banner
+        });
+      }
+
+      function scheduleVisualizerReconnect(gen) {
+        const v = state.vis;
+        if (gen !== v.gen || !shouldVisualizerBeConnected()) return;
+        if (v.retryCount >= 5) return;
+        const delays = [2000, 4000, 8000, 8000, 8000];
+        const delayMs = delays[Math.min(v.retryCount, delays.length - 1)];
+        v.retryCount += 1;
+        v.retryTimer = setTimeout(() => {
+          v.retryTimer = null;
+          if (gen !== v.gen || !shouldVisualizerBeConnected()) return;
+          connectVisualizerSocket();
+        }, delayMs);
+      }
+
+      function handleVisualizerPayload(payload) {
+        const v = state.vis;
+        // 1. Update speaker VU bars
+        if (Array.isArray(payload.speakers)) {
+          const byRole = new Map();
+          payload.speakers.forEach((sp) => {
+            if (sp && sp.role) byRole.set(String(sp.role).toUpperCase(), sp);
+          });
+          document.querySelectorAll('[data-vu-role]').forEach((row) => {
+            const role = String(row.getAttribute('data-vu-role') || '').toUpperCase();
+            const sp = byRole.get(role);
+            const fill = row.querySelector('.vu-fill');
+            const readout = row.querySelector('.vu-readout');
+            const clip = row.querySelector('.vu-clip-badge');
+            const rms = sp && Number.isFinite(sp.rms_dbfs) ? sp.rms_dbfs : -96;
+            const clipped = !!(sp && sp.clipped);
+            const norm = Math.max(0, Math.min(1, (rms + 60) / 60));
+            if (fill) {
+              fill.style.transform = `scaleX(${norm.toFixed(3)})`;
+              fill.className = `vu-fill${clipped ? ' clip' : (rms >= -6 ? ' warn' : '')}`;
+            }
+            if (readout) {
+              readout.textContent = rms <= -60 ? '-60 dB' : `${rms.toFixed(1)} dB`;
+            }
+            if (clip) clip.hidden = !clipped;
+          });
+        }
+
+        // 2. Update 60-sample drift sparkline & PPM readout
+        const driftUs = Number(payload.drift_us || 0);
+        const ppm = Number(payload.resampler_ppm || 0);
+        v.driftHistory.push(driftUs);
+        if (v.driftHistory.length > 60) v.driftHistory.shift();
+        const sparkWrap = $('telemetry-sparkline-wrap');
+        const sparkLine = $('drift-sparkline-line');
+        const ppmEl = $('telemetry-ppm-readout');
+        if (sparkWrap && sparkLine && ppmEl) {
+          sparkWrap.hidden = false;
+          const maxRangeUs = 50000;
+          const n = v.driftHistory.length;
+          const pts = v.driftHistory.map((d, idx) => {
+            const x = n > 1 ? (idx / (n - 1)) * 108 : 54;
+            const clamped = Math.max(-maxRangeUs, Math.min(maxRangeUs, d));
+            const y = 10 - (clamped / maxRangeUs) * 9;
+            return `${x.toFixed(1)},${y.toFixed(1)}`;
+          }).join(' ');
+          sparkLine.setAttribute('points', pts);
+          ppmEl.textContent = `${ppm >= 0 ? '+' : ''}${ppm.toFixed(1)} ppm`;
+        }
+
+        // 3. Update Atmos object interpolation targets
+        const objects = Array.isArray(payload.objects) ? payload.objects : [];
+        if (!objects.length) {
+          v.prevObjects.clear();
+          v.targetObjects.clear();
+          v.nodeCache.clear();
+          const layer = $('svg-atmos-objects');
+          if (layer) layer.textContent = '';
+          if (v.rafId) {
+            cancelAnimationFrame(v.rafId);
+            v.rafId = 0;
+          }
+          return;
+        }
+
+        const nextPrev = new Map();
+        const nextTarget = new Map();
+        const now = performance.now();
+        const elapsed = Math.max(0, Math.min(1, (now - v.frameStartMs) / 100));
+        objects.forEach((obj) => {
+          const id = Number(obj.id);
+          const curTarget = v.targetObjects.get(id);
+          const curPrev = v.prevObjects.get(id);
+          if (curTarget && curPrev) {
+            nextPrev.set(id, {
+              id,
+              x: curPrev.x + (curTarget.x - curPrev.x) * elapsed,
+              y: curPrev.y + (curTarget.y - curPrev.y) * elapsed,
+              z: curPrev.z + (curTarget.z - curPrev.z) * elapsed,
+              gain_db: curPrev.gain_db + (curTarget.gain_db - curPrev.gain_db) * elapsed,
+            });
+          } else {
+            nextPrev.set(id, {
+              id,
+              x: Number(obj.x || 0),
+              y: Number(obj.y || 0),
+              z: Number(obj.z || 0),
+              gain_db: Number(obj.gain_db ?? -24),
+            });
+          }
+          nextTarget.set(id, {
+            id,
+            x: Number(obj.x || 0),
+            y: Number(obj.y || 0),
+            z: Number(obj.z || 0),
+            gain_db: Number(obj.gain_db ?? -24),
+          });
+        });
+        v.prevObjects = nextPrev;
+        v.targetObjects = nextTarget;
+        v.frameStartMs = now;
+        if (!v.rafId) {
+          v.rafId = requestAnimationFrame(stepAtmosObjectAnimation);
+        }
+      }
+
+      function projectAtmosObjectToSvg(ox, oz) {
+        const b = state.floorplanBounds;
+        if (!b) return null;
+        const worldX = b.minX + ((Math.max(-1, Math.min(1, ox)) + 1) * 0.5) * (b.maxX - b.minX);
+        const worldZ = b.minZ + ((Math.max(-1, Math.min(1, oz)) + 1) * 0.5) * (b.maxZ - b.minZ);
+        return {
+          cx: b.pad + ((worldX + b.extent) / (2 * b.extent)) * b.inner,
+          cy: b.pad + ((worldZ + b.extent) / (2 * b.extent)) * b.inner,
+        };
+      }
+
+      function stepAtmosObjectAnimation(now) {
+        const v = state.vis;
+        v.rafId = 0;
+        const layer = $('svg-atmos-objects');
+        if (!layer || !v.targetObjects.size || !state.floorplanBounds) return;
+
+        const t = Math.max(0, Math.min(1, (now - v.frameStartMs) / 100));
+        // Remove stale SVG nodes
+        for (const [id, entry] of v.nodeCache.entries()) {
+          if (!v.targetObjects.has(id) || entry.group.parentNode !== layer) {
+            if (entry.group.parentNode === layer) layer.removeChild(entry.group);
+            v.nodeCache.delete(id);
+          }
+        }
+
+        for (const [id, target] of v.targetObjects.entries()) {
+          const prev = v.prevObjects.get(id) || target;
+          const ox = prev.x + (target.x - prev.x) * t;
+          const oy = prev.y + (target.y - prev.y) * t;
+          const oz = prev.z + (target.z - prev.z) * t;
+          const gainDb = prev.gain_db + (target.gain_db - prev.gain_db) * t;
+
+          const pos = projectAtmosObjectToSvg(ox, oz);
+          if (!pos) continue;
+          const radius = 4 + (Math.max(-48, Math.min(0, gainDb)) + 48) / 48 * 8;
+          const isHeight = oy >= 0.25;
+          const fillColor = isHeight ? 'var(--svg-object-height)' : 'var(--svg-object-floor)';
+
+          let entry = v.nodeCache.get(id);
+          if (!entry) {
+            const group = svgEl('g', { 'data-atmos-id': String(id) });
+            const ring = svgEl('circle', {
+              fill: 'none',
+              stroke: 'var(--svg-object-height)',
+              'stroke-width': '1.6',
+              opacity: '0.85',
+            });
+            const dot = svgEl('circle', {
+              opacity: '0.92',
+            });
+            const lbl = svgEl('text', {
+              'text-anchor': 'middle',
+              fill: 'var(--svg-label)',
+              'font-size': '9',
+              'font-weight': '700',
+            });
+            lbl.textContent = String(id);
+            group.append(ring, dot, lbl);
+            layer.append(group);
+            entry = { group, ring, dot, lbl };
+            v.nodeCache.set(id, entry);
+          }
+
+          entry.dot.setAttribute('cx', pos.cx.toFixed(1));
+          entry.dot.setAttribute('cy', pos.cy.toFixed(1));
+          entry.dot.setAttribute('r', radius.toFixed(1));
+          entry.dot.setAttribute('fill', fillColor);
+
+          if (isHeight) {
+            entry.ring.setAttribute('cx', pos.cx.toFixed(1));
+            entry.ring.setAttribute('cy', pos.cy.toFixed(1));
+            entry.ring.setAttribute('r', (radius + 3.2).toFixed(1));
+            entry.ring.removeAttribute('display');
+          } else {
+            entry.ring.setAttribute('display', 'none');
+          }
+
+          entry.lbl.setAttribute('x', pos.cx.toFixed(1));
+          entry.lbl.setAttribute('y', (pos.cy - radius - 3).toFixed(1));
+        }
+
+        if (t < 1 && v.targetObjects.size > 0) {
+          v.rafId = requestAnimationFrame(stepAtmosObjectAnimation);
+        }
       }
 
       function renderRoomTelemetryAndControls() {
@@ -1539,10 +2159,11 @@
         const codecPill = $('telemetry-codec-pill');
         if (st.codec_active) {
           const modeLabel = st.renderer_mode || 'bed';
-          const objSuffix = (modeLabel === 'truehd_vbap' && st.active_oamd_objects !== null && st.active_oamd_objects !== undefined)
+          const isAtmosMode = modeLabel === 'truehd_vbap' || modeLabel === 'eac3_joc';
+          const objSuffix = (isAtmosMode && st.active_oamd_objects !== null && st.active_oamd_objects !== undefined)
             ? ` · ${st.active_oamd_objects} obj`
             : '';
-          codecPill.className = `pill ${modeLabel === 'truehd_vbap' ? 'primary' : ''}`;
+          codecPill.className = `pill ${isAtmosMode ? 'primary' : ''}`;
           codecPill.textContent = `${st.codec_active.toUpperCase()} · ${modeLabel}${objSuffix}`;
         } else {
           codecPill.className = 'pill';
@@ -1655,6 +2276,7 @@
         renderRoomTelemetryAndControls();
         renderFloorplan();
         renderPairedSpeakers();
+        syncVisualizerConnection();
       }
 
       function isHeightSpeaker(sp) {
@@ -1747,7 +2369,7 @@
         for (let m = -Math.floor(extent); m <= Math.floor(extent); m += gridStep) {
           const gx = toPxX(m);
           const gy = toPxY(m);
-          const stroke = m === 0 ? 'rgba(164,201,254,0.35)' : 'rgba(169,177,190,0.16)';
+          const stroke = m === 0 ? 'var(--svg-axis)' : 'var(--svg-grid)';
           svg.append(svgEl('line', { x1: gx, y1: pad, x2: gx, y2: size - pad, stroke, 'stroke-width': m === 0 ? 1.2 : 1 }));
           svg.append(svgEl('line', { x1: pad, y1: gy, x2: size - pad, y2: gy, stroke, 'stroke-width': m === 0 ? 1.2 : 1 }));
         }
@@ -1760,7 +2382,7 @@
           height: inner,
           rx: 10,
           fill: 'none',
-          stroke: 'rgba(169,177,190,0.35)',
+          stroke: 'var(--svg-axis)',
           'stroke-width': 1.2,
         }));
 
@@ -1827,7 +2449,7 @@
             y1: mlpY,
             x2: cx,
             y2: cy,
-            stroke: isSel ? 'var(--primary)' : 'rgba(169,177,190,0.22)',
+            stroke: isSel ? 'var(--svg-speaker-stroke)' : 'var(--svg-grid)',
             'stroke-dasharray': isH ? '4 3' : '',
             'stroke-width': isSel ? 1.6 : 1,
           }));
@@ -1838,8 +2460,8 @@
             role: 'button',
             'aria-label': `${sp.role} speaker at X ${x.toFixed(2)} m, Z ${z.toFixed(2)} m, height ${y.toFixed(2)} m. Drag or use arrow keys to move.`,
           });
-          const fill = isH ? 'var(--warn-bg)' : 'var(--primary-container)';
-          const stroke = isSel ? 'var(--primary)' : (isH ? 'var(--warn)' : 'var(--border)');
+          const fill = isH ? 'var(--warn-bg)' : 'var(--svg-speaker-fill)';
+          const stroke = isSel ? 'var(--svg-speaker-stroke)' : (isH ? 'var(--svg-object-height)' : 'var(--svg-speaker-stroke)');
           const circle = svgEl('circle', {
             cx,
             cy,
@@ -1852,7 +2474,7 @@
             x: cx,
             y: cy + 4,
             'text-anchor': 'middle',
-            fill: isH ? 'var(--warn)' : 'var(--on-primary-container)',
+            fill: isH ? 'var(--warn)' : 'var(--svg-label)',
             'font-size': 10,
             'font-weight': 700,
             'pointer-events': 'none',
@@ -1924,8 +2546,29 @@
           svg.append(node);
         });
 
+        // Compute configured speaker bounding box for Atmos object projection
+        let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+        speakers.forEach((sp) => {
+          const [sx, , sz] = sp.coord_m || [0, 0, 0];
+          if (sx < minX) minX = sx;
+          if (sx > maxX) maxX = sx;
+          if (sz < minZ) minZ = sz;
+          if (sz > maxZ) maxZ = sz;
+        });
+        if (!Number.isFinite(minX) || maxX - minX < 0.5) { minX = -2.0; maxX = 2.0; }
+        if (!Number.isFinite(minZ) || maxZ - minZ < 0.5) { minZ = -2.5; maxZ = 2.0; }
+        state.floorplanBounds = { minX, maxX, minZ, maxZ, extent, pad, inner };
+
+        // Live Atmos objects layer recreated on every renderFloorplan()
+        const atmosLayer = svgEl('g', { id: 'svg-atmos-objects', 'pointer-events': 'none' });
+        svg.append(atmosLayer);
+        state.vis.nodeCache.clear();
+
         wrap.append(svg);
         updateFloorplanInspector();
+        if (state.vis.targetObjects.size > 0 && !state.vis.rafId) {
+          state.vis.rafId = requestAnimationFrame(stepAtmosObjectAnimation);
+        }
       }
 
       function updateFloorplanInspector() {
@@ -2043,7 +2686,25 @@
           }
 
           top.append(left, actions);
-          card.append(top);
+
+          const vuRow = document.createElement('div');
+          vuRow.className = 'vu-row';
+          vuRow.setAttribute('data-vu-role', String(sp.role || '').toUpperCase());
+          const vuTrack = document.createElement('div');
+          vuTrack.className = 'vu-track';
+          const vuFill = document.createElement('div');
+          vuFill.className = 'vu-fill';
+          vuTrack.append(vuFill);
+          const vuReadout = document.createElement('span');
+          vuReadout.className = 'vu-readout';
+          vuReadout.textContent = '-60 dB';
+          const vuClip = document.createElement('span');
+          vuClip.className = 'vu-clip-badge';
+          vuClip.textContent = 'CLIP';
+          vuClip.hidden = true;
+          vuRow.append(vuTrack, vuReadout, vuClip);
+
+          card.append(top, vuRow);
           container.append(card);
         });
       }
@@ -3088,7 +3749,15 @@
         }
       });
 
+      // Theme Toggle
+      $('btn-theme-toggle').addEventListener('click', () => {
+        const idx = THEME_MODES.indexOf(state.themeMode);
+        const next = THEME_MODES[(idx + 1) % THEME_MODES.length];
+        applyThemeMode(next, true);
+      });
+
       // Boot
+      applyThemeMode(state.themeMode, false);
       populateStaticRoleSelectors();
       renderDiscoveredWs();
       renderLocalAlsa();
@@ -3099,6 +3768,7 @@
         if (document.visibilityState === 'visible') {
           pollSelectedRoomStatus();
         }
+        syncVisualizerConnection();
       });
 
       if (state.token) {

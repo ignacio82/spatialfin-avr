@@ -2,12 +2,15 @@ use crate::dsp::{
     compute_logical_crossovers, DriftMicroResampler, RoomEqProfile, TheaterDspEngine, UpmixMode,
     VideoDriftController, DSP_BLOCK_FRAMES,
 };
+use crate::eac3_joc::Eac3JocAtmosRenderer;
 use crate::ingest::{open_audio_source_stream_blocking, IngestPacket, RangeReaderConfig, DEFAULT_RANGE_SKIP_THRESHOLD_BYTES};
 use crate::sendspin::SendspinLiveHub;
 use crate::spatial::{
-    IdentityBedRenderer, LogicalAudioBlock, RendererStatus, SpatialRenderer, LOGICAL_BUS_CHANNELS,
+    IdentityBedRenderer, LogicalAudioBlock, RendererStatus, SpatialRenderer, VisualizerObjectSlot,
+    LOGICAL_BUS_CHANNELS,
 };
 use crate::truehd_vbap::TrueHdAtmosRenderer;
+use crate::visualizer::{RtVisualizerAccumulator, VisualizerHandle};
 use avr_protocol::ssrf::SsrfPolicy;
 use avr_protocol::{
     clock_boottime_us, RedactedSecret, RoomProfileResponse, RoomSpeakerConfig, BUS_SAMPLE_RATE_HZ,
@@ -29,21 +32,24 @@ pub enum LiveRendererModeCode {
     Idle = 0,
     Bed = 1,
     TrueHdVbap = 2,
+    Eac3Joc = 3,
 }
 
 impl LiveRendererModeCode {
-    fn from_mode_str(mode: &str) -> Self {
+    pub fn from_mode_str(mode: &str) -> Self {
         match mode {
             "truehd_vbap" => Self::TrueHdVbap,
+            "eac3_joc" => Self::Eac3Joc,
             "bed" => Self::Bed,
             _ => Self::Idle,
         }
     }
 
-    fn from_u8(v: u8) -> Self {
+    pub fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::Bed,
             2 => Self::TrueHdVbap,
+            3 => Self::Eac3Joc,
             _ => Self::Idle,
         }
     }
@@ -53,6 +59,7 @@ impl LiveRendererModeCode {
             Self::Idle => None,
             Self::Bed => Some("bed"),
             Self::TrueHdVbap => Some("truehd_vbap"),
+            Self::Eac3Joc => Some("eac3_joc"),
         }
     }
 }
@@ -64,6 +71,7 @@ pub enum LiveFallbackReasonCode {
     OamdParseError = 1,
     TrueHdDecodeError = 2,
     Other = 3,
+    JocParseError = 4,
 }
 
 impl LiveFallbackReasonCode {
@@ -72,6 +80,7 @@ impl LiveFallbackReasonCode {
             None => Self::None,
             Some("oamd_parse_error") => Self::OamdParseError,
             Some("truehd_decode_error") => Self::TrueHdDecodeError,
+            Some("joc_parse_error") => Self::JocParseError,
             Some(_) => Self::Other,
         }
     }
@@ -81,6 +90,7 @@ impl LiveFallbackReasonCode {
             1 => Self::OamdParseError,
             2 => Self::TrueHdDecodeError,
             3 => Self::Other,
+            4 => Self::JocParseError,
             _ => Self::None,
         }
     }
@@ -90,6 +100,7 @@ impl LiveFallbackReasonCode {
             Self::None => None,
             Self::OamdParseError => Some("oamd_parse_error"),
             Self::TrueHdDecodeError => Some("truehd_decode_error"),
+            Self::JocParseError => Some("joc_parse_error"),
             Self::Other => Some("decoder_fallback"),
         }
     }
@@ -308,6 +319,8 @@ pub struct PipelineLaunchParams {
     pub live_control: Option<Arc<LiveRuntimeControl>>,
     pub live_renderer: Option<Arc<LiveRendererSnapshot>>,
     pub shared_drift: Option<Arc<Mutex<VideoDriftController>>>,
+    pub visualizer_frame: Option<Arc<VisualizerHandle>>,
+    pub disable_eac3_joc: bool,
 }
 
 /// Spawns a dedicated named OS thread (`spatialfin-dsp-rt`) that pulls media from Jellyfin over
@@ -370,10 +383,19 @@ fn run_pipeline_loop(params: PipelineLaunchParams, stop: Arc<AtomicBool>, launch
         ))
     });
 
+    let is_eac3_codec = params.source_codec.eq_ignore_ascii_case("eac3")
+        || params.source_codec.eq_ignore_ascii_case("eac3-joc")
+        || source.codec_name().eq_ignore_ascii_case("eac3")
+        || source.codec_name().eq_ignore_ascii_case("eac3-joc");
     let mut renderer: Box<dyn SpatialRenderer> = if params.source_codec.eq_ignore_ascii_case("truehd")
         || source.codec_name().eq_ignore_ascii_case("truehd")
     {
         Box::new(TrueHdAtmosRenderer::new(
+            params.room_profile.layout.clone(),
+            &params.room_profile.speakers,
+        ))
+    } else if is_eac3_codec && !params.disable_eac3_joc {
+        Box::new(Eac3JocAtmosRenderer::new(
             params.room_profile.layout.clone(),
             &params.room_profile.speakers,
         ))
@@ -401,6 +423,8 @@ fn run_pipeline_loop(params: PipelineLaunchParams, stop: Arc<AtomicBool>, launch
     }
 
     let mut resampler = DriftMicroResampler::new();
+    let mut visualizer_acc = RtVisualizerAccumulator::default();
+    let mut visualizer_obj_buf = [VisualizerObjectSlot::default(); 16];
     let mut eof_reached = false;
     let mut media_pts_us: f64 = params.start_pts_us.max(0) as f64;
     let mut block_idx: i64 = 0;
@@ -458,7 +482,32 @@ fn run_pipeline_loop(params: PipelineLaunchParams, stop: Arc<AtomicBool>, launch
                             }
                         }
                     }
-                    if !pushed_atmos {
+                    if !pushed_atmos && !chunk.raw_eac3_packets.is_empty() {
+                        let was_fallback = renderer.status().fallback_active;
+                        let joc_pkt = IngestPacket::Eac3JocFrame {
+                            pts_us: chunk.pts_us,
+                            raw_syncframes: chunk.raw_eac3_packets,
+                            core_pcm: chunk.interleaved_48k,
+                            channels: chunk.channels,
+                            sample_rate_hz: chunk.sample_rate_hz,
+                            trim_leading_samples: chunk.trim_leading_samples,
+                        };
+                        if let Ok(logical) = renderer.render(&joc_pkt) {
+                            if logical.frames > 0 {
+                                resampler.push_block(&logical);
+                            }
+                        }
+                        if !was_fallback && renderer.status().fallback_active {
+                            let st = renderer.status();
+                            if let Some(ref snap) = params.live_renderer {
+                                snap.update_from_status(&st);
+                            }
+                            warn!(
+                                "E-AC-3 JOC Atmos renderer failed over to FFmpeg PCM bed: {:?}",
+                                st.fallback_reason
+                            );
+                        }
+                    } else if !pushed_atmos {
                         let pkt = IngestPacket::DecodedPcm {
                             pts_us: chunk.pts_us,
                             sample_rate_hz: chunk.sample_rate_hz,
@@ -472,6 +521,10 @@ fn run_pipeline_loop(params: PipelineLaunchParams, stop: Arc<AtomicBool>, launch
                 }
                 Ok(None) => {
                     eof_reached = true;
+                    let eof_tail = renderer.flush_eof(media_pts_us.round() as i64);
+                    if eof_tail.frames > 0 {
+                        resampler.push_block(&eof_tail);
+                    }
                     if resampler.buffered_frames() > 0 {
                         // Pad tail so final partial block flushes cleanly
                         resampler.push_silence(DSP_BLOCK_FRAMES + 8);
@@ -518,6 +571,14 @@ fn run_pipeline_loop(params: PipelineLaunchParams, stop: Arc<AtomicBool>, launch
         }
 
         let processed = dsp.process_block(&block);
+        if let Some(ref vis) = params.visualizer_frame {
+            if visualizer_acc.accumulate(&processed) {
+                let (spk_slots, spk_count) = visualizer_acc.finish_and_reset();
+                let (mode_str, _, _, _) = renderer.live_metrics();
+                let obj_count = renderer.snapshot_objects(&mut visualizer_obj_buf);
+                vis.publish_rt(mode_str, &visualizer_obj_buf, obj_count, &spk_slots, spk_count);
+            }
+        }
         let play_at_avr_us = params.t_dac_0_avr_us + block_idx * 10_000;
         let t_mlp_avr_us = params.t_play_avr_us + block_idx * 10_000;
         let pts_rounded = media_pts_us.round() as i64;

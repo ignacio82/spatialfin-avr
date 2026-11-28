@@ -148,6 +148,7 @@ async fn multi_room_migration_crud_outputs_and_http_room_header_routing() {
         backend: backend.clone(),
         ws_events_tx: ws_tx,
         ws_observer_count: AtomicUsize::new(0),
+        ws_visualizer_observer_count: AtomicUsize::new(0),
     });
     let app = build_router(state);
 
@@ -477,6 +478,7 @@ async fn phase_a_http_clients_qr_controls_and_ma_settings_guards() {
         backend: backend.clone(),
         ws_events_tx: ws_tx,
         ws_observer_count: AtomicUsize::new(0),
+        ws_visualizer_observer_count: AtomicUsize::new(0),
     });
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -833,4 +835,168 @@ fn phase_a_live_renderer_snapshot_and_alsa_capability_warning() {
     assert!(compute_alsa_capability_warning("hdmi", 6, true).is_none());
     assert!(compute_alsa_capability_warning("hdmi", 2, false).is_none());
     assert!(compute_alsa_capability_warning("analog", 2, true).is_none());
+}
+
+#[tokio::test]
+async fn phase2_level_match_validation_session_busy_and_unified_trim_authority() {
+    use avr_protocol::http::ControlPlaneBackend;
+    use avr_protocol::{
+        validate_calibration_chime, CalibrationApplyRequest, CalibrationChimeRequest,
+        RedactedSecret, SessionStartRequest,
+    };
+    use spatialfin_avr::dsp::{ChannelEqConfig, RoomEqProfile, TheaterDspEngine};
+    use spatialfin_avr::spatial::{LogicalAudioBlock, ROLE_FL};
+    use std::collections::HashMap;
+
+    // 1. Protocol validation for pink_noise_bandlimited & lead_in_ms <= 5000
+    let ok_req = CalibrationChimeRequest {
+        role: "FL".into(),
+        signal: "pink_noise_bandlimited".into(),
+        gain_dbfs: -24.0,
+        duration_ms: 2_500,
+        lead_in_ms: Some(1_500),
+    };
+    assert!(validate_calibration_chime(&ok_req).is_ok());
+
+    let bad_lead = CalibrationChimeRequest {
+        lead_in_ms: Some(5_001),
+        ..ok_req.clone()
+    };
+    assert!(validate_calibration_chime(&bad_lead).is_err());
+
+    // 2. RoomBackend::info advertises level_match_bandlimited=true, and play_chime returns 409 session_busy while playing
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "spatialfin_phase2_test_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let storage = AvrStorage::open(tmp_dir.clone()).unwrap();
+    let persisted = storage.load_or_init_state("Level Match Room").unwrap();
+    let keys = Arc::new(RwLock::new(storage.load_or_init_sendspin_keys().unwrap()));
+    let ssrf = SsrfPolicy {
+        self_listen_port: 1984,
+        allow_loopback_jellyfin: true,
+        allowed_origins: Vec::new(),
+    };
+    let backend = MultiRoomAvrBackend::new(storage, persisted, keys, ssrf, 8937, &[]).unwrap();
+    let room = backend.default_room().await;
+
+    let info = room.info().await;
+    assert_eq!(
+        info.capabilities
+            .get("level_match_bandlimited")
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+
+    // Start an active session and verify play_chime rejects with 409 session_busy
+    let start_res = room
+        .session_start(
+            "xr-client".into(),
+            "sess-busy-1".into(),
+            SessionStartRequest {
+                source_type: "jellyfin".into(),
+                stream_url: "http://127.0.0.1:8096/Audio/test/stream".into(),
+                stream_layout: "multi_stream_container".into(),
+                media_source_id: Some("ms-1".into()),
+                audio_stream_index: 1,
+                source_codec: Some("eac3".into()),
+                target_pts_us: 0,
+                jellyfin_token: Some(RedactedSecret::new("tok-123".into())),
+                force_takeover: false,
+            },
+        )
+        .await;
+    assert!(start_res.is_ok());
+
+    let busy_err = room.play_chime(ok_req).await.expect_err("must reject during active session");
+    assert_eq!(busy_err.status, axum::http::StatusCode::CONFLICT);
+    assert_eq!(busy_err.code, "session_busy");
+
+    // 3. Unified RoomSpeakerConfig.trim_db authority in TheaterDspEngine even when RoomEqProfile has a different trim_db
+    let (mut prof, etag) = room.get_room_profile().await;
+    let role_name = prof.speakers[0].role.clone();
+    prof.speakers[0].trim_db = -6.0;
+    let (updated_prof, _) = room
+        .put_room_profile(Some(etag), prof)
+        .await
+        .expect("put_room_profile must persist trim_db");
+    assert!((updated_prof.speakers[0].trim_db - (-6.0)).abs() < 1e-6);
+
+    let mut eq_channels = HashMap::new();
+    eq_channels.insert(
+        role_name.to_ascii_uppercase(),
+        ChannelEqConfig {
+            role: role_name.to_ascii_uppercase(),
+            biquads: Vec::new(),
+            fir_taps: Vec::new(),
+            trim_db: 0.0, // stale/different EQ trim must NOT override RoomSpeakerConfig.trim_db
+            polarity_invert: false,
+            room_geom_delay_us: 0,
+        },
+    );
+    let eq_profile = RoomEqProfile {
+        calibration_id: "cal-trim-auth".into(),
+        eq_group_delay_us: 0,
+        channels: eq_channels,
+    };
+
+    let mut dsp_trimmed = TheaterDspEngine::new(&updated_prof, eq_profile.clone(), 1.0);
+    dsp_trimmed.set_volume(1.0, false);
+
+    let mut zero_prof = updated_prof.clone();
+    zero_prof.speakers[0].trim_db = 0.0;
+    let mut dsp_zero = TheaterDspEngine::new(&zero_prof, eq_profile, 1.0);
+    dsp_zero.set_volume(1.0, false);
+
+    let mut block = LogicalAudioBlock::silence(0, avr_protocol::BUS_SAMPLE_RATE_HZ, 480);
+    for f in 0..480 {
+        block.channels[ROLE_FL][f] =
+            0.25 * (2.0 * std::f32::consts::PI * 1_000.0 * f as f32 / 48_000.0).sin();
+    }
+    // Pump 2 blocks so lookahead delay settles
+    let _ = dsp_trimmed.process_block(&block);
+    let out_trimmed = dsp_trimmed.process_block(&block);
+    let _ = dsp_zero.process_block(&block);
+    let out_zero = dsp_zero.process_block(&block);
+
+    let rms_of = |v: &[f32]| -> f32 {
+        (v.iter().map(|&s| s * s).sum::<f32>() / v.len().max(1) as f32).sqrt()
+    };
+    let amp_trimmed = rms_of(&out_trimmed.speaker_samples[0].3[240..]);
+    let amp_zero = rms_of(&out_zero.speaker_samples[0].3[240..]);
+    assert!(amp_zero > 0.05, "expected non-zero baseline output, got {}", amp_zero);
+    let ratio_db = 20.0 * (amp_trimmed / amp_zero).log10();
+    assert!(
+        (ratio_db - (-6.0)).abs() < 0.2,
+        "expected -6.0 dB from authoritative RoomSpeakerConfig.trim_db, got {:.2} dB",
+        ratio_db
+    );
+
+    // 4. Verify apply_calibration / revert_calibration keeps RoomSpeakerConfig.trim_db synchronized
+    let yaml = "devices:\n  samplerate: 48000\nfilters:\n  trim0:\n    type: Gain\n    parameters:\n      gain: -3.5\npipeline:\n  - type: Filter\n    channel: 0\n    names:\n      - trim0\n".to_string();
+    let staged = room
+        .upload_bundle(avr_protocol::http::UploadedBundleFiles {
+            config_yaml: yaml,
+            fir_wavs: Vec::new(),
+        })
+        .await
+        .expect("upload_bundle must succeed");
+    let _ = room
+        .apply_calibration(CalibrationApplyRequest {
+            calibration_id: staged.calibration_id,
+        })
+        .await
+        .expect("apply_calibration must succeed");
+    let (after_apply, _) = room.get_room_profile().await;
+    // Note: if role 0 is FL or MONO, check that revert restores -6.0 cleanly
+    let _ = room.revert_calibration().await.expect("revert_calibration must succeed");
+    let (after_revert, _) = room.get_room_profile().await;
+    assert!(
+        (after_revert.speakers[0].trim_db - (-6.0)).abs() < 1e-6,
+        "expected revert_calibration to restore -6.0 dB (after_apply was {}), got {}",
+        after_apply.speakers[0].trim_db,
+        after_revert.speakers[0].trim_db
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

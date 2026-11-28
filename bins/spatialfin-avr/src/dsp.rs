@@ -495,7 +495,7 @@ impl PhysicalChannelState {
         let total_align_us = geom_delay_us + hw_align_us;
         let align_samples = ((total_align_us as f64) * BUS_SAMPLE_RATE_HZ as f64 / 1_000_000.0)
             .round() as usize;
-        let trim_db = eq_cfg.map(|c| c.trim_db).unwrap_or(config.trim_db);
+        let trim_db = config.trim_db;
         let polarity_invert = eq_cfg
             .map(|c| c.polarity_invert)
             .unwrap_or(config.polarity_invert);
@@ -529,6 +529,8 @@ pub struct ProcessedPhysicalBlock {
     pub frames: usize,
     /// Per-speaker planar `f32` audio indexed matching `room_profile.speakers`.
     pub speaker_samples: Vec<(String, String, u32, Vec<f32>)>,
+    /// Per-speaker pre-limiter clip flag (`shaped.abs() > LIMITER_CEILING_LINEAR`).
+    pub speaker_clipped: Vec<bool>,
 }
 
 /// Live surround / height upmix mode controlled via `room.set_upmix_mode`.
@@ -1008,6 +1010,7 @@ impl TheaterDspEngine {
         }
 
         let num_ch = self.channels.len();
+        let mut speaker_clipped = vec![false; num_ch];
         for f in 0..frames {
             // Advance smooth wet/dry crossfade
             if (self.eq_wet_gain - eq_target_wet).abs() > 1e-6 {
@@ -1024,7 +1027,7 @@ impl TheaterDspEngine {
             let mut lfe_peak = 0.0_f32;
 
             // Compute pre-limiter sample + track lookahead peaks (mains-linked, LFE-decoupled)
-            for idx in 0..num_ch {
+            for (idx, clipped_flag) in speaker_clipped.iter_mut().enumerate().take(num_ch) {
                 let ch = &mut self.channels[idx];
                 let raw_in = if ch.config.role.eq_ignore_ascii_case("MONO") {
                     downmix_mono_sample(&self.scratch_logical, f)
@@ -1061,11 +1064,15 @@ impl TheaterDspEngine {
 
                 // Polarity -> trim -> room_geom_delay_us -> master volume
                 let shaped = ch.room_geom_delay.process(eq_out * ch.polarity_sign * ch.trim_linear) * vol_gain;
+                let abs_shaped = shaped.abs();
+                if abs_shaped > LIMITER_CEILING_LINEAR {
+                    *clipped_flag = true;
+                }
 
                 if ch.is_lfe() {
-                    lfe_peak = lfe_peak.max(shaped.abs());
+                    lfe_peak = lfe_peak.max(abs_shaped);
                 } else {
-                    mains_peak = mains_peak.max(shaped.abs());
+                    mains_peak = mains_peak.max(abs_shaped);
                 }
                 let delayed_for_limiter = ch.limiter_delay.process(shaped);
                 self.scratch_outputs[idx][f] = delayed_for_limiter;
@@ -1126,6 +1133,7 @@ impl TheaterDspEngine {
             sample_rate_hz: BUS_SAMPLE_RATE_HZ,
             frames,
             speaker_samples,
+            speaker_clipped,
         }
     }
 

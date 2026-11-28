@@ -10,7 +10,8 @@ use crate::{
     PlaybackLoadRequest, PlaybackPauseRequest, PlaybackReadyRequest, PlaybackStallRequest,
     PlaybackVideoTimingPayload, RoomSetEqBypassRequest, RoomSetUpmixModeRequest,
     RoomSetVolumeRequest, RpcErrorPayload, SessionHeartbeatPayload, SessionStartRequest,
-    SessionStopRequest, WsEnvelope, MAX_WS_FRAME_BYTES, MAX_WS_OBSERVERS, PROTOCOL_VERSION,
+    SessionStopRequest, WsEnvelope, MAX_VISUALIZER_OBSERVERS, MAX_WS_FRAME_BYTES,
+    MAX_WS_OBSERVERS, PROTOCOL_VERSION,
 };
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -20,10 +21,27 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
 
 const WS_SUBPROTOCOL_V1: &str = "spatialfin-avr.v1";
+
+struct WsObserverGuard {
+    state: Arc<ControlPlaneState>,
+    is_visualizer: bool,
+}
+
+impl Drop for WsObserverGuard {
+    fn drop(&mut self) {
+        if self.is_visualizer {
+            self.state
+                .ws_visualizer_observer_count
+                .fetch_sub(1, Ordering::SeqCst);
+        } else {
+            self.state.ws_observer_count.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
 
 fn validate_ws_origin(state: &ControlPlaneState, headers: &HeaderMap) -> Result<(), Box<Response>> {
     let Some(origin_raw) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
@@ -166,6 +184,7 @@ pub async fn ws_upgrade_handler(
         .into_http_response();
     };
 
+    let is_visualizer = query.visualizer;
     let room_id = extract_room_id(&headers, &query);
     let room_backend = match resolve_backend_for_room(&state, room_id.clone()).await {
         Ok(b) => b,
@@ -176,17 +195,53 @@ pub async fn ws_upgrade_handler(
         Ok(None) => state.ws_events_tx.subscribe(),
         Err(err) => return err.into_http_response(),
     };
+    let visualizer_rx = if is_visualizer {
+        room_backend.subscribe_visualizer().await
+    } else {
+        None
+    };
 
-    let prev = state.ws_observer_count.fetch_add(1, Ordering::SeqCst);
-    if prev >= MAX_WS_OBSERVERS {
-        state.ws_observer_count.fetch_sub(1, Ordering::SeqCst);
-        return BackendError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "too_many_connections",
-            format!("Maximum {} concurrent WebSocket observers reached", MAX_WS_OBSERVERS),
-        )
-        .into_http_response();
-    }
+    let guard = if is_visualizer {
+        let prev = state
+            .ws_visualizer_observer_count
+            .fetch_add(1, Ordering::SeqCst);
+        if prev >= MAX_VISUALIZER_OBSERVERS {
+            state
+                .ws_visualizer_observer_count
+                .fetch_sub(1, Ordering::SeqCst);
+            return BackendError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too_many_connections",
+                format!(
+                    "Maximum {} concurrent visualizer WebSocket observers reached",
+                    MAX_VISUALIZER_OBSERVERS
+                ),
+            )
+            .into_http_response();
+        }
+        WsObserverGuard {
+            state: state.clone(),
+            is_visualizer: true,
+        }
+    } else {
+        let prev = state.ws_observer_count.fetch_add(1, Ordering::SeqCst);
+        if prev >= MAX_WS_OBSERVERS {
+            state.ws_observer_count.fetch_sub(1, Ordering::SeqCst);
+            return BackendError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too_many_connections",
+                format!(
+                    "Maximum {} concurrent WebSocket observers reached",
+                    MAX_WS_OBSERVERS
+                ),
+            )
+            .into_http_response();
+        }
+        WsObserverGuard {
+            state: state.clone(),
+            is_visualizer: false,
+        }
+    };
 
     let ws = if offered_v1 {
         ws.protocols([WS_SUBPROTOCOL_V1])
@@ -197,26 +252,69 @@ pub async fn ws_upgrade_handler(
     ws.max_message_size(MAX_WS_FRAME_BYTES)
         .max_frame_size(MAX_WS_FRAME_BYTES)
         .on_upgrade(move |socket| {
-            handle_ws_connection(state, room_backend, events_rx, client_id, room_id, socket)
+            handle_ws_connection(
+                state,
+                room_backend,
+                events_rx,
+                visualizer_rx,
+                is_visualizer,
+                guard,
+                client_id,
+                room_id,
+                socket,
+            )
         })
 }
 
+async fn recv_visualizer_frame(
+    rx: &mut Option<watch::Receiver<Option<Arc<String>>>>,
+) -> Result<Option<Arc<String>>, ()> {
+    match rx {
+        Some(r) => match r.changed().await {
+            Ok(()) => Ok(r.borrow_and_update().clone()),
+            Err(_) => Err(()),
+        },
+        None => std::future::pending().await,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_ws_connection(
     state: Arc<ControlPlaneState>,
     backend: Arc<dyn ControlPlaneBackend>,
     mut events_rx: broadcast::Receiver<WsEnvelope>,
+    mut visualizer_rx: Option<watch::Receiver<Option<Arc<String>>>>,
+    is_visualizer: bool,
+    _guard: WsObserverGuard,
     authenticated_client_id: String,
     room_id: Option<String>,
     socket: WebSocket,
 ) {
     info!(
-        "Theater WS connected client_id={} room_id={:?}",
-        authenticated_client_id, room_id
+        "Theater WS connected client_id={} room_id={:?} visualizer={}",
+        authenticated_client_id, room_id, is_visualizer
     );
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     loop {
         tokio::select! {
+            vis = recv_visualizer_frame(&mut visualizer_rx) => {
+                match vis {
+                    Ok(Some(text)) => {
+                        if ws_tx.send(Message::Text(text.as_str().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(()) => {
+                        let _ = ws_tx.send(Message::Close(Some(CloseFrame {
+                            code: 1001,
+                            reason: "Room closed".into(),
+                        }))).await;
+                        break;
+                    }
+                }
+            }
             push = events_rx.recv() => {
                 match push {
                     Ok(env) => {
@@ -254,6 +352,26 @@ async fn handle_ws_connection(
                             }))).await;
                             break;
                         }
+                        if is_visualizer {
+                            let parsed_id = serde_json::from_str::<serde_json::Value>(&txt)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("id").and_then(|id| id.as_str()).map(str::to_string)
+                                });
+                            let err_env = rpc_err(
+                                parsed_id,
+                                None,
+                                "forbidden_observer_mode",
+                                "Visualizer WebSocket connections are read-only",
+                                false,
+                            );
+                            if let Ok(out) = serde_json::to_string(&err_env) {
+                                if ws_tx.send(Message::Text(out.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
                         if let Some(reply) = dispatch_text_frame(&state, backend.as_ref(), &authenticated_client_id, &txt).await {
                             if let Ok(out) = serde_json::to_string(&reply) {
                                 if ws_tx.send(Message::Text(out.into())).await.is_err() {
@@ -281,8 +399,10 @@ async fn handle_ws_connection(
         }
     }
 
-    state.ws_observer_count.fetch_sub(1, Ordering::SeqCst);
-    info!("Theater WS disconnected client_id={} room_id={:?}", authenticated_client_id, room_id);
+    info!(
+        "Theater WS disconnected client_id={} room_id={:?} visualizer={}",
+        authenticated_client_id, room_id, is_visualizer
+    );
 }
 
 fn rpc_ok(id: Option<String>, session_id: Option<String>, payload: Value) -> WsEnvelope {

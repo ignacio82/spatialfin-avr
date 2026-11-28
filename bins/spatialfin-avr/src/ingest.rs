@@ -25,6 +25,16 @@ pub enum IngestPacket {
         channels: u16,
         interleaved: Vec<f32>,
     },
+    /// Coupled E-AC-3 JOC (DD+ Atmos) frame carrying FFmpeg's untrimmed 48 kHz core PCM alongside
+    /// the raw E-AC-3 syncframe bytes containing `0x5838` EMDF Payload 11 (OAMD) and Payload 14 (JOC).
+    Eac3JocFrame {
+        pts_us: i64,
+        raw_syncframes: Vec<Vec<u8>>,
+        core_pcm: Vec<f32>,
+        channels: u16,
+        sample_rate_hz: u32,
+        trim_leading_samples: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -260,6 +270,8 @@ pub struct DecodedAudioChunk {
     pub channels: u16,
     pub interleaved_48k: Vec<f32>,
     pub raw_truehd_packets: Vec<(i64, Vec<u8>, bool)>,
+    pub raw_eac3_packets: Vec<Vec<u8>>,
+    pub trim_leading_samples: usize,
 }
 
 /// Continuous streaming audio decoder interface consumed by `runtime.rs`.
@@ -522,6 +534,8 @@ impl AudioSourceStream for WavStreamDecoder {
                         channels: self.channels,
                         interleaved_48k: tail,
                         raw_truehd_packets: Vec::new(),
+                        raw_eac3_packets: Vec::new(),
+                        trim_leading_samples: 0,
                     }));
                 }
             }
@@ -583,6 +597,8 @@ impl AudioSourceStream for WavStreamDecoder {
             channels: self.channels,
             interleaved_48k: out_48k,
             raw_truehd_packets: Vec::new(),
+            raw_eac3_packets: Vec::new(),
+            trim_leading_samples: 0,
         }))
     }
 }
@@ -739,8 +755,10 @@ pub mod ffmpeg_decoder {
         next_pts_us: i64,
         channels: u16,
         codec_name: String,
+        is_eac3: bool,
         resampler: Option<StreamingResampler48k>,
         pending_raw_truehd: Vec<(i64, Vec<u8>, bool)>,
+        pending_raw_eac3: Vec<Vec<u8>>,
         eof_fed: bool,
         flushed: bool,
     }
@@ -946,6 +964,8 @@ pub mod ffmpeg_decoder {
                     }
                 }
 
+                let is_eac3 = (*codecpar).codec_id == AVCodecID::AV_CODEC_ID_EAC3
+                    || detected_codec.eq_ignore_ascii_case("eac3");
                 let init_channels = (*codecpar).ch_layout.nb_channels.max(1) as u16;
                 Ok(Self {
                     fmt_ctx,
@@ -961,8 +981,10 @@ pub mod ffmpeg_decoder {
                     next_pts_us: clamped_start,
                     channels: init_channels,
                     codec_name: detected_codec,
+                    is_eac3,
                     resampler: None,
                     pending_raw_truehd: Vec::new(),
+                    pending_raw_eac3: Vec::new(),
                     eof_fed: false,
                     flushed: false,
                 })
@@ -1123,10 +1145,14 @@ pub mod ffmpeg_decoder {
                         }
 
                         // Pre-roll trim after backward seek
+                        let mut trim_leading_samples = 0usize;
+                        let keep_untrimmed_for_joc = self.is_eac3 && sr == BUS_SAMPLE_RATE_HZ;
                         if frame_ts < self.trim_until_pts_us {
                             let frame_dur_us = (nb_samples as i64) * 1_000_000 / sr as i64;
                             let end_ts = frame_ts + frame_dur_us;
                             if end_ts <= self.trim_until_pts_us {
+                                // Drain paired raw packets for dropped pre-roll frames so metadata stays aligned
+                                self.pending_raw_eac3.clear();
                                 continue;
                             }
                             let drop_us = self.trim_until_pts_us - frame_ts;
@@ -1134,12 +1160,18 @@ pub mod ffmpeg_decoder {
                                 (((drop_us as f64) * (sr as f64) / 1_000_000.0).round() as usize)
                                     .min(nb_samples);
                             if drop_samples > 0 {
-                                raw_f32.drain(..drop_samples * chs as usize);
+                                if keep_untrimmed_for_joc {
+                                    // Preserve complete 1,536-sample E-AC-3 frame for 64-band QMF; trim post-render
+                                    trim_leading_samples = drop_samples;
+                                } else {
+                                    raw_f32.drain(..drop_samples * chs as usize);
+                                }
                             }
                             self.trim_until_pts_us = 0;
                         }
 
                         if raw_f32.is_empty() {
+                            self.pending_raw_eac3.clear();
                             continue;
                         }
                         if self.resampler.is_none() {
@@ -1151,16 +1183,25 @@ pub mod ffmpeg_decoder {
                             continue;
                         }
                         let out_frames = out_48k.len() / chs as usize;
+                        let effective_frames = out_frames.saturating_sub(trim_leading_samples);
                         let chunk_pts = self.next_pts_us.max(frame_ts);
-                        self.next_pts_us =
-                            chunk_pts + (out_frames as i64) * 1_000_000 / BUS_SAMPLE_RATE_HZ as i64;
+                        self.next_pts_us = chunk_pts
+                            + (effective_frames as i64) * 1_000_000 / BUS_SAMPLE_RATE_HZ as i64;
                         let raw_truehd_packets = std::mem::take(&mut self.pending_raw_truehd);
+                        let raw_eac3_packets = if keep_untrimmed_for_joc {
+                            std::mem::take(&mut self.pending_raw_eac3)
+                        } else {
+                            self.pending_raw_eac3.clear();
+                            Vec::new()
+                        };
                         return Ok(Some(DecodedAudioChunk {
                             pts_us: chunk_pts,
                             sample_rate_hz: BUS_SAMPLE_RATE_HZ,
                             channels: chs,
                             interleaved_48k: out_48k,
                             raw_truehd_packets,
+                            raw_eac3_packets,
+                            trim_leading_samples,
                         }));
                     } else if rx_ret == AVERROR_EOF {
                         if !self.flushed {
@@ -1170,12 +1211,15 @@ pub mod ffmpeg_decoder {
                                 if !tail.is_empty() {
                                     let raw_truehd_packets =
                                         std::mem::take(&mut self.pending_raw_truehd);
+                                    self.pending_raw_eac3.clear();
                                     return Ok(Some(DecodedAudioChunk {
                                         pts_us: self.next_pts_us,
                                         sample_rate_hz: BUS_SAMPLE_RATE_HZ,
                                         channels: self.channels,
                                         interleaved_48k: tail,
                                         raw_truehd_packets,
+                                        raw_eac3_packets: Vec::new(),
+                                        trim_leading_samples: 0,
                                     }));
                                 }
                             }
@@ -1228,6 +1272,13 @@ pub mod ffmpeg_decoder {
                             let is_major = crate::truehd_vbap::is_truehd_major_sync(raw_slice);
                             self.pending_raw_truehd
                                 .push((pkt_pts, raw_slice.to_vec(), is_major));
+                        }
+                        if self.is_eac3 && !(*self.pkt).data.is_null() && (*self.pkt).size > 0 {
+                            let raw_slice = std::slice::from_raw_parts(
+                                (*self.pkt).data,
+                                (*self.pkt).size as usize,
+                            );
+                            self.pending_raw_eac3.push(raw_slice.to_vec());
                         }
                         let tx_ret = avcodec_send_packet(self.codec_ctx, self.pkt);
                         av_packet_unref(self.pkt);
