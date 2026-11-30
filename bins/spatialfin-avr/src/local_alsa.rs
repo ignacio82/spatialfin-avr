@@ -665,14 +665,43 @@ fn probe_local_alsa_chime_blocking(
     gain_dbfs: f64,
     duration_ms: u32,
 ) -> Result<(), String> {
+    use alsa::ctl::Ctl;
     use alsa::pcm::PCM;
     use alsa::Direction;
 
-    let samples = if signal.starts_with("pink_noise") {
+    // Ensure HDMI IEC 60958 status is in LPCM audio mode before opening PCM, and detect whether
+    // this device is an HDMI sink that requires an active wake-up silence lead-in (~1.5 s) so the
+    // soundbar/AVR unmutes before the short chime plays.
+    let mut is_hdmi = device_id.to_ascii_lowercase().contains("hdmi");
+    if let Some((card_idx, dev_idx)) = parse_alsa_card_dev(device_id) {
+        if let Ok(ctl) = Ctl::new(&format!("hw:{card_idx}"), false) {
+            let card_name = ctl
+                .card_info()
+                .ok()
+                .and_then(|ci| ci.get_name().ok().map(str::to_string))
+                .unwrap_or_default();
+            if let Some(ord) = find_hdmi_ordinal(&ctl, dev_idx, &card_name) {
+                is_hdmi = true;
+                let _ = set_iec958_channel_status(card_idx, dev_idx, Some(ord), false, 0x02);
+            }
+        }
+    }
+
+    let chime = if signal.starts_with("pink_noise") {
         generate_pink_noise_signal(BUS_SAMPLE_RATE_HZ, duration_ms, gain_dbfs)
     } else {
         generate_chime_signal(BUS_SAMPLE_RATE_HZ, duration_ms, gain_dbfs)
     };
+    let lead_in_frames = if is_hdmi {
+        (BUS_SAMPLE_RATE_HZ as usize * 3) / 2 // 1.5 s HDMI sink wake-up silence
+    } else {
+        (BUS_SAMPLE_RATE_HZ as usize) / 10 // 100 ms ramp silence
+    };
+    let tail_frames = (BUS_SAMPLE_RATE_HZ as usize) / 5; // 200 ms tail silence
+    let mut samples = Vec::with_capacity(lead_in_frames + chime.len() + tail_frames);
+    samples.resize(lead_in_frames, 0.0_f32);
+    samples.extend_from_slice(&chime);
+    samples.resize(samples.len() + tail_frames, 0.0_f32);
 
     let pcm = PCM::new(device_id, Direction::Playback, false)
         .map_err(|e| format!("Failed opening ALSA device '{device_id}': {e}"))?;
@@ -873,6 +902,13 @@ fn configure_alsa_pcm(pcm: &alsa::pcm::PCM, channels: u32) -> Result<bool, Strin
             .map_err(|e| format!("ALSA set_period_time failed: {e}"))?;
         pcm.hw_params(&hwp)
             .map_err(|e| format!("ALSA hw_params apply failed: {e}"))?;
+        if let (Ok(cur_hw), Ok(swp)) = (pcm.hw_params_current(), pcm.sw_params_current()) {
+            let period = cur_hw.get_period_size().unwrap_or(480).max(1);
+            let buf = cur_hw.get_buffer_size().unwrap_or(period * 4).max(period);
+            let start_thresh = (period * 2).min(buf);
+            let _ = swp.set_start_threshold(start_thresh);
+            let _ = pcm.sw_params(&swp);
+        }
         pcm.prepare()
             .map_err(|e| format!("ALSA prepare failed: {e}"))?;
         Ok(())
@@ -908,6 +944,22 @@ fn open_alsa_pcm_with_ebusy_retry(
 
 #[cfg(feature = "alsa-native")]
 fn open_lpcm_alsa_pcm(cfg: &LocalAlsaOutputConfig) -> Result<(alsa::pcm::PCM, bool, Vec<Option<usize>>), String> {
+    use alsa::ctl::Ctl;
+
+    // Guarantee HDMI outputs are back in PCM audio mode (`AES0=0x04, AES3=0x02`) before opening LPCM.
+    if let Some((card_idx, dev_idx)) = parse_alsa_card_dev(&cfg.device_id) {
+        if let Ok(ctl) = Ctl::new(&format!("hw:{card_idx}"), false) {
+            let card_name = ctl
+                .card_info()
+                .ok()
+                .and_then(|ci| ci.get_name().ok().map(str::to_string))
+                .unwrap_or_default();
+            if let Some(ord) = find_hdmi_ordinal(&ctl, dev_idx, &card_name) {
+                let _ = set_iec958_channel_status(card_idx, dev_idx, Some(ord), false, 0x02);
+            }
+        }
+    }
+
     let dst_channels: u32 = match cfg.roles.len() {
         0..=2 => 2,
         3..=6 => 6,
@@ -1554,7 +1606,7 @@ fn run_local_alsa_thread(
                 remap,
             } => {
                 if let Some((play_at_us, src_ch, _)) = lpcm_queue.front() {
-                    let wait_us = *play_at_us - clock_boottime_us() - 20_000;
+                    let wait_us = *play_at_us - clock_boottime_us() - 40_000;
                     if wait_us > 2_000 {
                         std::thread::sleep(Duration::from_micros(wait_us.min(5_000) as u64));
                         continue;

@@ -2781,7 +2781,7 @@ impl ControlPlaneBackend for RoomBackend {
 
     fn play_chime(&self, req: CalibrationChimeRequest) -> BoxFuture<'_, Result<(), BackendError>> {
         Box::pin(async move {
-            let (room_profile, target_role) = {
+            let (room_profile, target_role, has_local_alsa) = {
                 let g = self.inner.lock().await;
                 if g.active_session.is_some() {
                     return Err(BackendError::new(
@@ -2804,10 +2804,14 @@ impl ControlPlaneBackend for RoomBackend {
                         format!("No speaker configured for role '{}'", req.role),
                     ));
                 };
-                (g.room_profile.clone(), role)
+                (
+                    g.room_profile.clone(),
+                    role,
+                    !g.local_alsa_outputs.is_empty(),
+                )
             };
 
-            self.ensure_outputs_connected_for_calibration().await?;
+            let freshly_connected = self.ensure_outputs_connected_for_calibration().await?;
 
             let samples = if req.signal == "pink_noise_bandlimited" {
                 generate_bandlimited_pink_noise_signal(
@@ -2820,7 +2824,14 @@ impl ControlPlaneBackend for RoomBackend {
             } else {
                 generate_chime_signal(BUS_SAMPLE_RATE_HZ, req.duration_ms, req.gain_dbfs)
             };
-            let lead_in_us = (req.lead_in_ms.unwrap_or(0).min(5_000) as i64) * 1_000;
+            // Cold HDMI soundbars/AVRs require ~1.0-1.5 s of active LPCM clocking to unmute.
+            let default_lead_in_ms = if freshly_connected && has_local_alsa {
+                1_500
+            } else {
+                0
+            };
+            let lead_in_us =
+                (req.lead_in_ms.unwrap_or(default_lead_in_ms).min(5_000) as i64) * 1_000;
             let timeline_start_us = clock_boottime_us() + CALIBRATION_LEAD_US;
             let start_us = timeline_start_us.saturating_add(lead_in_us);
             let end_us = start_us + (req.duration_ms as i64) * 1_000;
@@ -2846,7 +2857,7 @@ impl ControlPlaneBackend for RoomBackend {
         req: CalibrationCenterSnapPayload,
     ) -> BoxFuture<'_, Result<CalibrationCenterSnapOkPayload, BackendError>> {
         Box::pin(async move {
-            let (room_profile, target_role, has_active_session) = {
+            let (room_profile, target_role, has_active_session, has_local_alsa) = {
                 let g = self.inner.lock().await;
                 if self.is_bitstream_active_locked(&g) {
                     return Err(BackendError::new(
@@ -2857,16 +2868,27 @@ impl ControlPlaneBackend for RoomBackend {
                 }
                 let role = resolve_target_role(&g.room_profile, "FC", true)
                     .unwrap_or_else(|| "FC".to_string());
-                (g.room_profile.clone(), role, g.active_session.is_some())
+                (
+                    g.room_profile.clone(),
+                    role,
+                    g.active_session.is_some(),
+                    !g.local_alsa_outputs.is_empty(),
+                )
             };
 
             let freshly_connected = self.ensure_outputs_connected_for_calibration().await?;
-            let lead_us = if freshly_connected {
-                CALIBRATION_LEAD_US
+            let timeline_start_us = clock_boottime_us()
+                + if freshly_connected {
+                    CALIBRATION_LEAD_US
+                } else {
+                    250_000
+                };
+            let hdmi_wake_us = if freshly_connected && has_local_alsa {
+                1_500_000
             } else {
-                250_000
+                0
             };
-            let scheduled = clock_boottime_us() + lead_us;
+            let scheduled = timeline_start_us.saturating_add(hdmi_wake_us);
             let end_us = scheduled + (req.duration_ms as i64) * 1_000;
             let samples =
                 generate_chime_signal(BUS_SAMPLE_RATE_HZ, req.duration_ms, req.gain_dbfs);
@@ -2878,7 +2900,7 @@ impl ControlPlaneBackend for RoomBackend {
                     start_avr_us: scheduled,
                     samples,
                 }],
-                scheduled,
+                timeline_start_us,
                 end_us,
                 !has_active_session,
                 !has_active_session,

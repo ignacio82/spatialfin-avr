@@ -1165,8 +1165,8 @@
               <legend>Test Chime / Noise Gain</legend>
               <div class="chip-group" id="gain-presets">
                 <label class="chip-option"><input type="radio" name="chime_gain" value="-30"> -30 dBFS</label>
-                <label class="chip-option"><input type="radio" name="chime_gain" value="-24" checked> -24 dBFS</label>
-                <label class="chip-option"><input type="radio" name="chime_gain" value="-18"> -18 dBFS</label>
+                <label class="chip-option"><input type="radio" name="chime_gain" value="-24"> -24 dBFS</label>
+                <label class="chip-option"><input type="radio" name="chime_gain" value="-18" checked> -18 dBFS</label>
                 <label class="chip-option"><input type="radio" name="chime_gain" value="-12"> -12 dBFS</label>
               </div>
             </fieldset>
@@ -1656,7 +1656,7 @@
 
       function selectedGainDbfs() {
         const checked = document.querySelector('input[name="chime_gain"]:checked');
-        return checked ? Number(checked.value) : -24;
+        return checked ? Number(checked.value) : -18;
       }
 
       async function api(path, opts = {}) {
