@@ -239,7 +239,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => RuntimeMusicAssistantState::from_env(cfg.music_assistant.clone()),
     };
 
-    // Warm the local ALSA capability cache at startup before any room claims an exclusive HDMI handle.
+    // Ensure fallback IEC958 non-audio status bits are clean at boot in case a previous process crashed,
+    // then warm the local ALSA capability cache before any room claims an exclusive HDMI handle.
+    spatialfin_avr::local_alsa::reset_all_fallback_iec958_pcm_mode();
     let _ = discover_local_alsa_outputs().await;
 
     let backend = MultiRoomAvrBackend::new_with_ma_state(
@@ -252,6 +254,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ma_state,
     )?;
     backend.set_disable_eac3_joc(cfg.disable_eac3_joc);
+    backend
+        .apply_hdmi_runtime_config(cfg.cec_device.clone(), cfg.disable_bitstream_edits.clone())
+        .await;
 
     // Bind live Sendspin 1.0 Noise KKpsk2 downstream TCP server (:8937) routed to owning rooms
     let sendspin_bind = SocketAddr::from(([0, 0, 0, 0], cfg.sendspin_port));
@@ -380,6 +385,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             wait_for_shutdown_signal().await;
             warn!("Shutdown signal received — flushing persisted state and releasing all active rooms");
             shutdown_backend.shutdown_all().await;
+            spatialfin_avr::local_alsa::reset_all_fallback_iec958_pcm_mode();
             tls_handle_shutdown.graceful_shutdown(Some(Duration::from_secs(5)));
             let _ = http_shutdown_tx.send(());
         });
@@ -443,6 +449,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             wait_for_shutdown_signal().await;
             warn!("Shutdown signal received — flushing persisted state and releasing all active rooms");
             shutdown_backend.shutdown_all().await;
+            spatialfin_avr::local_alsa::reset_all_fallback_iec958_pcm_mode();
         })
         .await?;
     }

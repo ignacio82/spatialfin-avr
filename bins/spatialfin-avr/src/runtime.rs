@@ -1,9 +1,21 @@
+#[allow(unused_imports)]
+use crate::bitstream::{
+    build_iec61937_pause_burst, is_eac3_dependent_packet, BitstreamDriftAction,
+    BitstreamDriftController,
+};
 use crate::dsp::{
     compute_logical_crossovers, DriftMicroResampler, RoomEqProfile, TheaterDspEngine, UpmixMode,
     VideoDriftController, DSP_BLOCK_FRAMES,
 };
 use crate::eac3_joc::Eac3JocAtmosRenderer;
-use crate::ingest::{open_audio_source_stream_blocking, IngestPacket, RangeReaderConfig, DEFAULT_RANGE_SKIP_THRESHOLD_BYTES};
+use crate::hdmi_routing::{BitstreamCodec, HdmiRouteMode};
+use crate::ingest::{
+    open_audio_source_stream_blocking, AudioSourceStream, IngestPacket, RangeReaderConfig,
+    RawCompressedPacket, DEFAULT_RANGE_SKIP_THRESHOLD_BYTES,
+};
+use crate::local_alsa::{
+    LocalAlsaBitstreamStatus, LocalAlsaCommand, LocalAlsaHandle, LocalAlsaOutputMode,
+};
 use crate::sendspin::SendspinLiveHub;
 use crate::spatial::{
     IdentityBedRenderer, LogicalAudioBlock, RendererStatus, SpatialRenderer, VisualizerObjectSlot,
@@ -16,7 +28,8 @@ use avr_protocol::{
     clock_boottime_us, RedactedSecret, RoomProfileResponse, RoomSpeakerConfig, BUS_SAMPLE_RATE_HZ,
     DEFAULT_SENDSPIN_BUFFER_US,
 };
-use std::collections::HashMap;
+#[allow(unused_imports)]
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -33,6 +46,7 @@ pub enum LiveRendererModeCode {
     Bed = 1,
     TrueHdVbap = 2,
     Eac3Joc = 3,
+    HdmiBitstream = 4,
 }
 
 impl LiveRendererModeCode {
@@ -40,6 +54,7 @@ impl LiveRendererModeCode {
         match mode {
             "truehd_vbap" => Self::TrueHdVbap,
             "eac3_joc" => Self::Eac3Joc,
+            "hdmi_bitstream" => Self::HdmiBitstream,
             "bed" => Self::Bed,
             _ => Self::Idle,
         }
@@ -50,6 +65,7 @@ impl LiveRendererModeCode {
             1 => Self::Bed,
             2 => Self::TrueHdVbap,
             3 => Self::Eac3Joc,
+            4 => Self::HdmiBitstream,
             _ => Self::Idle,
         }
     }
@@ -60,6 +76,7 @@ impl LiveRendererModeCode {
             Self::Bed => Some("bed"),
             Self::TrueHdVbap => Some("truehd_vbap"),
             Self::Eac3Joc => Some("eac3_joc"),
+            Self::HdmiBitstream => Some("hdmi_bitstream"),
         }
     }
 }
@@ -72,6 +89,9 @@ pub enum LiveFallbackReasonCode {
     TrueHdDecodeError = 2,
     Other = 3,
     JocParseError = 4,
+    AlsaBitstreamOpenFailed = 5,
+    BitstreamPacketizeError = 6,
+    RoomMutedRequiresLpcm = 7,
 }
 
 impl LiveFallbackReasonCode {
@@ -81,6 +101,9 @@ impl LiveFallbackReasonCode {
             Some("oamd_parse_error") => Self::OamdParseError,
             Some("truehd_decode_error") => Self::TrueHdDecodeError,
             Some("joc_parse_error") => Self::JocParseError,
+            Some("alsa_bitstream_open_failed") => Self::AlsaBitstreamOpenFailed,
+            Some("bitstream_packetize_error") => Self::BitstreamPacketizeError,
+            Some("room_muted_requires_lpcm") => Self::RoomMutedRequiresLpcm,
             Some(_) => Self::Other,
         }
     }
@@ -91,6 +114,9 @@ impl LiveFallbackReasonCode {
             2 => Self::TrueHdDecodeError,
             3 => Self::Other,
             4 => Self::JocParseError,
+            5 => Self::AlsaBitstreamOpenFailed,
+            6 => Self::BitstreamPacketizeError,
+            7 => Self::RoomMutedRequiresLpcm,
             _ => Self::None,
         }
     }
@@ -101,6 +127,9 @@ impl LiveFallbackReasonCode {
             Self::OamdParseError => Some("oamd_parse_error"),
             Self::TrueHdDecodeError => Some("truehd_decode_error"),
             Self::JocParseError => Some("joc_parse_error"),
+            Self::AlsaBitstreamOpenFailed => Some("alsa_bitstream_open_failed"),
+            Self::BitstreamPacketizeError => Some("bitstream_packetize_error"),
+            Self::RoomMutedRequiresLpcm => Some("room_muted_requires_lpcm"),
             Self::Other => Some("decoder_fallback"),
         }
     }
@@ -321,12 +350,20 @@ pub struct PipelineLaunchParams {
     pub shared_drift: Option<Arc<Mutex<VideoDriftController>>>,
     pub visualizer_frame: Option<Arc<VisualizerHandle>>,
     pub disable_eac3_joc: bool,
+    pub preopened_source: Option<Box<dyn AudioSourceStream>>,
+    pub hdmi_route: HdmiRouteMode,
+    pub effective_bitstream_hw_delay_us: i64,
+    pub actual_preroll_us: i64,
+    pub max_air_flight_us: i64,
+    pub allow_discrete_edits: bool,
+    pub force_fallback_flag: Option<Arc<AtomicBool>>,
+    pub local_alsa_handle: Option<LocalAlsaHandle>,
 }
 
 /// Spawns a dedicated named OS thread (`spatialfin-dsp-rt`) that pulls media from Jellyfin over
 /// the SSRF-pinned HTTP `Range` reader, decodes frames continuously, runs `SpatialRenderer` ->
 /// `DriftMicroResampler` -> `TheaterDspEngine`, and fans out 24-bit interleaved PCM blocks over
-/// [SendspinLiveHub].
+/// [SendspinLiveHub] (or streams IEC 61937 bitstream bursts to [LocalAlsaHandle]).
 pub fn spawn_session_pipeline(params: PipelineLaunchParams) -> ActivePipelineHandle {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_ref = stop_flag.clone();
@@ -345,35 +382,453 @@ pub fn spawn_session_pipeline(params: PipelineLaunchParams) -> ActivePipelineHan
     }
 }
 
-fn run_pipeline_loop(params: PipelineLaunchParams, stop: Arc<AtomicBool>, launch_clear_seq: u64) {
-    info!("spatialfin-dsp-rt starting url={} pts={}", params.stream_url, params.start_pts_us);
-    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-    else {
-        warn!("Failed to initialize pipeline ingest runtime");
-        return;
+#[allow(dead_code)]
+enum BitstreamExit {
+    Finished,
+    Stopped,
+    Fallback {
+        reason: &'static str,
+        buffered_packets: Vec<RawCompressedPacket>,
+        resume_pts_us: i64,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_bitstream_cmd_blocking(
+    alsa_handle: &LocalAlsaHandle,
+    stop: &AtomicBool,
+    force_fallback: Option<&AtomicBool>,
+    mut cmd: LocalAlsaCommand,
+) -> Result<(), &'static str> {
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Err("stopped");
+        }
+        if alsa_handle.bitstream_status() == LocalAlsaBitstreamStatus::Failed {
+            return Err("alsa_bitstream_open_failed");
+        }
+        if force_fallback.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return Err("room_muted_requires_lpcm");
+        }
+        match alsa_handle.cmd_tx.try_send(cmd) {
+            Ok(()) => return Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
+                cmd = returned;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                return Err("alsa_bitstream_open_failed");
+            }
+        }
+    }
+}
+
+fn run_bitstream_loop(
+    source: &mut Box<dyn AudioSourceStream>,
+    bs_codec: BitstreamCodec,
+    params: &PipelineLaunchParams,
+    alsa_handle: &LocalAlsaHandle,
+    stop: &AtomicBool,
+    launch_clear_seq: u64,
+) -> BitstreamExit {
+    let cfg = bs_codec.alsa_config();
+    let burst_dur_us = cfg.pause_burst_duration_us.max(1_000);
+    let t_dac_bitstream_0_us =
+        params.t_play_avr_us - params.max_air_flight_us - params.effective_bitstream_hw_delay_us;
+    let sendspin_buf_us = if params.sendspin_buffer_us > 0 {
+        params.sendspin_buffer_us
+    } else {
+        DEFAULT_SENDSPIN_BUFFER_US
     };
 
-    let mut source = match open_audio_source_stream_blocking(
-        RangeReaderConfig {
-            url: params.stream_url.clone(),
-            jellyfin_token: params.jellyfin_token.clone(),
-            skip_threshold_bytes: DEFAULT_RANGE_SKIP_THRESHOLD_BYTES,
-            ssrf_policy: params.ssrf_policy.clone(),
-        },
-        params.source_codec.clone(),
-        params.audio_stream_index,
-        params.start_pts_us,
-        rt.handle().clone(),
-    ) {
-        Ok(src) => src,
-        Err(e) => {
-            warn!("Pipeline audio stream open failed: {}", e);
+    if let Some(ref snap) = params.live_renderer {
+        snap.update_metrics("hdmi_bitstream", None, false, None);
+    }
+
+    // 1. Emit burst-quantized IEC 61937 Type 3 PAUSE pre-roll before codec-typed frame 0
+    let n_preroll = if params.actual_preroll_us > 0 {
+        (params.actual_preroll_us + burst_dur_us - 1) / burst_dur_us
+    } else {
+        0
+    };
+    let pause_bytes = build_iec61937_pause_burst(cfg.pause_burst_bytes);
+    for i in 0..n_preroll {
+        let play_at = t_dac_bitstream_0_us - (n_preroll - i) * burst_dur_us;
+        if let Err(err) = send_bitstream_cmd_blocking(
+            alsa_handle,
+            stop,
+            params.force_fallback_flag.as_deref(),
+            LocalAlsaCommand::BitstreamBurst {
+                clear_seq: launch_clear_seq,
+                pts_us: i64::MIN,
+                play_at_avr_us: play_at,
+                config: cfg,
+                iec61937_bytes: pause_bytes.clone(),
+            },
+        ) {
+            return if err == "stopped" {
+                BitstreamExit::Stopped
+            } else {
+                BitstreamExit::Fallback {
+                    reason: err,
+                    buffered_packets: Vec::new(),
+                    resume_pts_us: params.start_pts_us,
+                }
+            };
+        }
+    }
+
+    #[cfg(not(feature = "ffmpeg-native"))]
+    {
+        let _ = (source, pause_bytes, sendspin_buf_us, bs_codec);
+        BitstreamExit::Fallback {
+            reason: "bitstream_packetize_error",
+            buffered_packets: Vec::new(),
+            resume_pts_us: params.start_pts_us,
+        }
+    }
+
+    #[cfg(feature = "ffmpeg-native")]
+    {
+        use crate::bitstream::ffmpeg_spdif::Iec61937Packetizer;
+
+        let Some(codec_params) = source.bitstream_codec_params() else {
+            return BitstreamExit::Fallback {
+                reason: "bitstream_packetize_error",
+                buffered_packets: Vec::new(),
+                resume_pts_us: params.start_pts_us,
+            };
+        };
+        let mut packetizer = match Iec61937Packetizer::new(codec_params, bs_codec) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!("Iec61937Packetizer init failed ({}), failing back to LPCM: {}", bs_codec.as_wire_str(), e);
+                return BitstreamExit::Fallback {
+                    reason: "bitstream_packetize_error",
+                    buffered_packets: Vec::new(),
+                    resume_pts_us: params.start_pts_us,
+                };
+            }
+        };
+
+        let mut lookahead: VecDeque<RawCompressedPacket> = VecDeque::new();
+        let mut demux_eof = false;
+        let fill_lookahead =
+            |src: &mut Box<dyn AudioSourceStream>,
+             q: &mut VecDeque<RawCompressedPacket>,
+             eof: &mut bool,
+             target: usize|
+             -> Result<(), String> {
+                while q.len() < target && !*eof {
+                    match src.next_raw_packet()? {
+                        Some(p) => q.push_back(p),
+                        None => *eof = true,
+                    }
+                }
+                Ok(())
+            };
+
+        let mut next_play_at_us = t_dac_bitstream_0_us;
+        let mut last_pts_us = params.start_pts_us.max(0);
+        let mut drift_ctrl = BitstreamDriftController::new(params.allow_discrete_edits);
+        let mut seek_trimmed = params.start_pts_us <= 0;
+
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return BitstreamExit::Stopped;
+            }
+            if alsa_handle.bitstream_status() == LocalAlsaBitstreamStatus::Failed {
+                return BitstreamExit::Fallback {
+                    reason: "alsa_bitstream_open_failed",
+                    buffered_packets: lookahead.into_iter().collect(),
+                    resume_pts_us: last_pts_us,
+                };
+            }
+            if params
+                .force_fallback_flag
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Acquire))
+            {
+                return BitstreamExit::Fallback {
+                    reason: "room_muted_requires_lpcm",
+                    buffered_packets: lookahead.into_iter().collect(),
+                    resume_pts_us: last_pts_us,
+                };
+            }
+
+            if let Err(e) = fill_lookahead(source, &mut lookahead, &mut demux_eof, 48) {
+                warn!("Bitstream demux error: {}", e);
+                return BitstreamExit::Fallback {
+                    reason: "bitstream_packetize_error",
+                    buffered_packets: lookahead.into_iter().collect(),
+                    resume_pts_us: last_pts_us,
+                };
+            }
+            if lookahead.is_empty() {
+                if let Err(e) = packetizer.flush() {
+                    warn!("Bitstream spdif flush error: {}", e);
+                }
+                while let Some((b_pts, bytes)) = packetizer.pop_burst() {
+                    if send_bitstream_cmd_blocking(
+                        alsa_handle,
+                        stop,
+                        params.force_fallback_flag.as_deref(),
+                        LocalAlsaCommand::BitstreamBurst {
+                            clear_seq: launch_clear_seq,
+                            pts_us: b_pts,
+                            play_at_avr_us: next_play_at_us,
+                            config: cfg,
+                            iec61937_bytes: bytes,
+                        },
+                    )
+                    .is_err()
+                    {
+                        return BitstreamExit::Stopped;
+                    }
+                    next_play_at_us += burst_dur_us;
+                }
+                return BitstreamExit::Finished;
+            }
+
+            // Skip backward-seek pre-roll cleanly at independent/major-sync boundaries
+            if !seek_trimmed {
+                while lookahead.len() > 1 {
+                    let front = lookahead.front().unwrap();
+                    let next_p = lookahead.get(1).unwrap();
+                    if front.pts_us + front.duration_us <= params.start_pts_us - 15_000 {
+                        if matches!(bs_codec, BitstreamCodec::TrueHd | BitstreamCodec::TrueHdAtmos)
+                            && !next_p.is_major_sync
+                        {
+                            break;
+                        }
+                        lookahead.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                seek_trimmed = true;
+            }
+
+            // Evaluate discrete bitstream drift correction
+            if let Some(sample) = params
+                .shared_drift
+                .as_ref()
+                .and_then(|s| s.lock().ok().map(|d| d.bitstream_drift_sample()))
+            {
+                let prev_edit = drift_ctrl.last_edit_avr_us();
+                match drift_ctrl.evaluate(
+                    sample.drift_us,
+                    sample.clock_uncertainty_us,
+                    clock_boottime_us(),
+                ) {
+                    BitstreamDriftAction::Hold => {}
+                    BitstreamDriftAction::InsertPauseBurst => {
+                        if let Err(err) = send_bitstream_cmd_blocking(
+                            alsa_handle,
+                            stop,
+                            params.force_fallback_flag.as_deref(),
+                            LocalAlsaCommand::BitstreamBurst {
+                                clear_seq: launch_clear_seq,
+                                pts_us: i64::MIN,
+                                play_at_avr_us: next_play_at_us,
+                                config: cfg,
+                                iec61937_bytes: pause_bytes.clone(),
+                            },
+                        ) {
+                            return BitstreamExit::Fallback {
+                                reason: err,
+                                buffered_packets: lookahead.into_iter().collect(),
+                                resume_pts_us: last_pts_us,
+                            };
+                        }
+                        next_play_at_us += burst_dur_us;
+                        if let Some(ref sd) = params.shared_drift {
+                            if let Ok(mut d) = sd.lock() {
+                                d.notify_discrete_edit();
+                            }
+                        }
+                    }
+                    BitstreamDriftAction::DropAccessUnit => {
+                        let dropped = if matches!(
+                            bs_codec,
+                            BitstreamCodec::TrueHd | BitstreamCodec::TrueHdAtmos
+                        ) {
+                            // Never drop mid-MAT-frame: only drop if consecutive major syncs are <= 40 ms apart
+                            let major_idxs: Vec<usize> = lookahead
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, p)| p.is_major_sync)
+                                .map(|(i, _)| i)
+                                .take(2)
+                                .collect();
+                            if major_idxs.len() == 2
+                                && (lookahead[major_idxs[1]].pts_us
+                                    - lookahead[major_idxs[0]].pts_us)
+                                    <= 40_000
+                            {
+                                for _ in 0..major_idxs[1] {
+                                    lookahead.pop_front();
+                                }
+                                let _ = packetizer.reset_at_major_sync();
+                                true
+                            } else {
+                                false
+                            }
+                        } else if matches!(bs_codec, BitstreamCodec::Eac3 | BitstreamCodec::Eac3Joc)
+                        {
+                            let mut dropped_any = false;
+                            if lookahead.pop_front().is_some() {
+                                dropped_any = true;
+                                while lookahead
+                                    .front()
+                                    .is_some_and(|p| is_eac3_dependent_packet(&p.data))
+                                {
+                                    lookahead.pop_front();
+                                }
+                            }
+                            dropped_any
+                        } else {
+                            lookahead.pop_front().is_some()
+                        };
+                        if dropped {
+                            if let Some(ref sd) = params.shared_drift {
+                                if let Ok(mut d) = sd.lock() {
+                                    d.notify_discrete_edit();
+                                }
+                            }
+                        } else {
+                            drift_ctrl.rollback_edit(prev_edit);
+                        }
+                    }
+                }
+            }
+
+            let Some(pkt) = lookahead.pop_front() else {
+                continue;
+            };
+            last_pts_us = pkt.pts_us;
+            let pkt_dur_us = pkt.duration_us;
+            if let Err(e) = packetizer.push_packet(pkt.pts_us, &pkt.data) {
+                warn!("Bitstream packetize error: {}", e);
+                return BitstreamExit::Fallback {
+                    reason: "bitstream_packetize_error",
+                    buffered_packets: std::iter::once(pkt).chain(lookahead).collect(),
+                    resume_pts_us: last_pts_us,
+                };
+            }
+
+            while let Some((burst_pts_us, iec61937_bytes)) = packetizer.pop_burst() {
+                if let Err(err) = send_bitstream_cmd_blocking(
+                    alsa_handle,
+                    stop,
+                    params.force_fallback_flag.as_deref(),
+                    LocalAlsaCommand::BitstreamBurst {
+                        clear_seq: launch_clear_seq,
+                        pts_us: burst_pts_us,
+                        play_at_avr_us: next_play_at_us,
+                        config: cfg,
+                        iec61937_bytes,
+                    },
+                ) {
+                    return if err == "stopped" {
+                        BitstreamExit::Stopped
+                    } else {
+                        BitstreamExit::Fallback {
+                            reason: err,
+                            buffered_packets: lookahead.into_iter().collect(),
+                            resume_pts_us: burst_pts_us.max(0),
+                        }
+                    };
+                }
+                let step_us = if matches!(
+                    bs_codec,
+                    BitstreamCodec::TrueHd
+                        | BitstreamCodec::TrueHdAtmos
+                        | BitstreamCodec::Eac3
+                        | BitstreamCodec::Eac3Joc
+                ) {
+                    burst_dur_us
+                } else if pkt_dur_us > 0 {
+                    pkt_dur_us
+                } else {
+                    burst_dur_us
+                };
+                next_play_at_us += step_us;
+
+                // Demand-driven burst-fill pacing
+                loop {
+                    if stop.load(Ordering::SeqCst) {
+                        return BitstreamExit::Stopped;
+                    }
+                    if alsa_handle.bitstream_status() == LocalAlsaBitstreamStatus::Failed {
+                        return BitstreamExit::Fallback {
+                            reason: "alsa_bitstream_open_failed",
+                            buffered_packets: lookahead.into_iter().collect(),
+                            resume_pts_us: last_pts_us,
+                        };
+                    }
+                    if params
+                        .force_fallback_flag
+                        .as_ref()
+                        .is_some_and(|f| f.load(Ordering::Acquire))
+                    {
+                        return BitstreamExit::Fallback {
+                            reason: "room_muted_requires_lpcm",
+                            buffered_packets: lookahead.into_iter().collect(),
+                            resume_pts_us: last_pts_us,
+                        };
+                    }
+                    let now_us = clock_boottime_us();
+                    let lead_ahead_us = next_play_at_us - now_us;
+                    if lead_ahead_us <= sendspin_buf_us {
+                        break;
+                    }
+                    let sleep_us = (lead_ahead_us - sendspin_buf_us).min(10_000) as u64;
+                    if sleep_us > 0 {
+                        std::thread::sleep(Duration::from_micros(sleep_us));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run_pipeline_loop(mut params: PipelineLaunchParams, stop: Arc<AtomicBool>, mut launch_clear_seq: u64) {
+    info!("spatialfin-dsp-rt starting url={} pts={}", params.stream_url, params.start_pts_us);
+    let mut owned_rt: Option<tokio::runtime::Runtime> = None;
+    let mut source = if let Some(pre) = params.preopened_source.take() {
+        pre
+    } else {
+        let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+        else {
+            warn!("Failed to initialize pipeline ingest runtime");
             return;
+        };
+        let rt_handle = rt.handle().clone();
+        owned_rt = Some(rt);
+        match open_audio_source_stream_blocking(
+            RangeReaderConfig {
+                url: params.stream_url.clone(),
+                jellyfin_token: params.jellyfin_token.clone(),
+                skip_threshold_bytes: DEFAULT_RANGE_SKIP_THRESHOLD_BYTES,
+                ssrf_policy: params.ssrf_policy.clone(),
+            },
+            params.source_codec.clone(),
+            params.audio_stream_index,
+            params.start_pts_us,
+            rt_handle,
+        ) {
+            Ok(src) => src,
+            Err(e) => {
+                warn!("Pipeline audio stream open failed: {}", e);
+                return;
+            }
         }
     };
+    let _keep_rt_alive = owned_rt;
 
     let live_control = params.live_control.clone().unwrap_or_else(|| {
         Arc::new(LiveRuntimeControl::new(
@@ -382,6 +837,74 @@ fn run_pipeline_loop(params: PipelineLaunchParams, stop: Arc<AtomicBool>, launch
             params.eq_bypass,
         ))
     });
+
+    let mut fallback_override_reason: Option<&'static str> = None;
+    let mut base_t_dac_0_avr_us = params.t_dac_0_avr_us;
+    let mut base_t_play_avr_us = params.t_play_avr_us;
+    let mut effective_sendspin_buf_us = if params.sendspin_buffer_us > 0 {
+        params.sendspin_buffer_us
+    } else {
+        DEFAULT_SENDSPIN_BUFFER_US
+    };
+    let mut rejoin_pts_sync = false;
+
+    if let HdmiRouteMode::HdmiBitstream(bs_codec) = params.hdmi_route {
+        if let Some(ref alsa_handle) = params.local_alsa_handle {
+            match run_bitstream_loop(
+                &mut source,
+                bs_codec,
+                &params,
+                alsa_handle,
+                &stop,
+                launch_clear_seq,
+            ) {
+                BitstreamExit::Finished | BitstreamExit::Stopped => return,
+                BitstreamExit::Fallback {
+                    reason,
+                    mut buffered_packets,
+                    resume_pts_us,
+                } => {
+                    warn!(
+                        "HDMI bitstream triggered mid-stream LPCM fallback (reason={}, resume_pts_us={})",
+                        reason, resume_pts_us
+                    );
+                    // 5-step deterministic mid-stream fallback:
+                    // (1) Bump clear_seq & flush ALSA queue
+                    params.live_hub.broadcast_stream_clear();
+                    launch_clear_seq = params.live_hub.current_clear_seq();
+                    // (2) Switch ALSA handle to LPCM (clears AES0 non-audio bit)
+                    let _ = alsa_handle.send_prepare_mode_blocking(
+                        LocalAlsaOutputMode::Lpcm,
+                        launch_clear_seq,
+                        params.shared_drift.clone(),
+                        params.max_air_flight_us,
+                        0,
+                    );
+                    // (3) Disable bitstream drift mode (re-enable PI micro-resampler)
+                    if let Some(ref sd) = params.shared_drift {
+                        if let Ok(mut d) = sd.lock() {
+                            d.set_bitstream_mode(false);
+                            d.reset();
+                        }
+                    }
+                    // (4) Requeue unplayed compressed packets aligning TrueHD/E-AC-3 sync boundary
+                    if matches!(bs_codec, BitstreamCodec::TrueHd | BitstreamCodec::TrueHdAtmos) {
+                        if let Some(idx) = buffered_packets.iter().position(|p| p.is_major_sync) {
+                            buffered_packets.drain(..idx);
+                        }
+                    }
+                    if !buffered_packets.is_empty() {
+                        source.push_front_raw_packets(buffered_packets);
+                    }
+                    fallback_override_reason = Some(reason);
+                    let now_rejoin = clock_boottime_us();
+                    base_t_dac_0_avr_us = now_rejoin + 40_000;
+                    effective_sendspin_buf_us = 80_000; // Local-only HDMI fast rejoin without 600 ms fill
+                    rejoin_pts_sync = true;
+                }
+            }
+        }
+    }
 
     let is_eac3_codec = params.source_codec.eq_ignore_ascii_case("eac3")
         || params.source_codec.eq_ignore_ascii_case("eac3-joc")
@@ -418,8 +941,19 @@ fn run_pipeline_loop(params: PipelineLaunchParams, stop: Arc<AtomicBool>, launch
     let mut seen_crossover_version = live_control.crossover_version();
     dsp.update_crossovers_hz(&live_control.crossover_hz_snapshot());
 
+    if fallback_override_reason.is_some() {
+        base_t_play_avr_us =
+            base_t_dac_0_avr_us + dsp.dsp_group_delay_us() + params.max_air_flight_us;
+    }
+
     if let Some(ref snap) = params.live_renderer {
-        snap.update_from_status(&renderer.status());
+        let st = renderer.status();
+        snap.update_metrics(
+            &st.renderer_mode,
+            st.active_oamd_objects,
+            fallback_override_reason.is_some() || st.fallback_active,
+            fallback_override_reason.or(st.fallback_reason.as_deref()),
+        );
     }
 
     let mut resampler = DriftMicroResampler::new();
@@ -429,18 +963,14 @@ fn run_pipeline_loop(params: PipelineLaunchParams, stop: Arc<AtomicBool>, launch
     let mut media_pts_us: f64 = params.start_pts_us.max(0) as f64;
     let mut block_idx: i64 = 0;
     let mut fade_samples_done: usize = 0;
-    let sendspin_buf_us = if params.sendspin_buffer_us > 0 {
-        params.sendspin_buffer_us
-    } else {
-        DEFAULT_SENDSPIN_BUFFER_US
-    };
+    let sendspin_buf_us = effective_sendspin_buf_us;
 
     info!(
         "spatialfin-dsp-rt streaming codec={} mode={} start_pts_us={} t_dac_0_us={} peers={}",
         source.codec_name(),
         renderer.status().renderer_mode,
         params.start_pts_us,
-        params.t_dac_0_avr_us,
+        base_t_dac_0_avr_us,
         params.live_hub.connected_peer_count()
     );
 
@@ -454,6 +984,10 @@ fn run_pipeline_loop(params: PipelineLaunchParams, stop: Arc<AtomicBool>, launch
             }
             match source.next_chunk_48k() {
                 Ok(Some(chunk)) => {
+                    if rejoin_pts_sync && chunk.pts_us >= 0 {
+                        media_pts_us = chunk.pts_us as f64;
+                        rejoin_pts_sync = false;
+                    }
                     let mut pushed_atmos = false;
                     if !chunk.raw_truehd_packets.is_empty() && !renderer.status().fallback_active {
                         for (pkt_pts, data, is_major_sync) in chunk.raw_truehd_packets {
@@ -566,7 +1100,12 @@ fn run_pipeline_loop(params: PipelineLaunchParams, stop: Arc<AtomicBool>, launch
         if block_idx % 100 == 0 {
             if let Some(ref snap) = params.live_renderer {
                 let (mode, objs, fb, reason) = renderer.live_metrics();
-                snap.update_metrics(mode, objs, fb, reason);
+                snap.update_metrics(
+                    mode,
+                    objs,
+                    fallback_override_reason.is_some() || fb,
+                    fallback_override_reason.or(reason),
+                );
             }
         }
 
@@ -579,8 +1118,8 @@ fn run_pipeline_loop(params: PipelineLaunchParams, stop: Arc<AtomicBool>, launch
                 vis.publish_rt(mode_str, &visualizer_obj_buf, obj_count, &spk_slots, spk_count);
             }
         }
-        let play_at_avr_us = params.t_dac_0_avr_us + block_idx * 10_000;
-        let t_mlp_avr_us = params.t_play_avr_us + block_idx * 10_000;
+        let play_at_avr_us = base_t_dac_0_avr_us + block_idx * 10_000;
+        let t_mlp_avr_us = base_t_play_avr_us + block_idx * 10_000;
         let pts_rounded = media_pts_us.round() as i64;
 
         if block_idx % 5 == 0 {

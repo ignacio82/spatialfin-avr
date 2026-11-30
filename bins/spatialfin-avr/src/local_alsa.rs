@@ -5,7 +5,6 @@ use crate::sendspin::SendspinLiveHub;
 use avr_protocol::BUS_SAMPLE_RATE_HZ;
 use avr_protocol::LocalAudioOutputDevice;
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "alsa-native")]
 use std::collections::HashMap;
 #[cfg(feature = "alsa-native")]
 use std::sync::OnceLock;
@@ -39,10 +38,244 @@ pub fn compute_alsa_capability_warning(
     }
 }
 
+/// Computes an HDMI capability warning combining probed PCM channels with parsed sink ELD codecs.
+pub fn compute_alsa_capability_warning_with_eld(
+    kind: &str,
+    max_channels: u32,
+    probe_succeeded: bool,
+    eld: Option<&crate::hdmi_eld::ParsedHdmiEld>,
+) -> Option<String> {
+    if !probe_succeeded || !kind.eq_ignore_ascii_case("hdmi") {
+        return None;
+    }
+    if max_channels <= 2 {
+        let has_hd_bitstream = eld
+            .filter(|e| e.valid)
+            .map(|e| {
+                e.supported_bitstream_codecs
+                    .iter()
+                    .any(|c| c == "truehd" || c == "eac3" || c == "dts-hd")
+            })
+            .unwrap_or(false);
+        if !has_hd_bitstream {
+            return Some(
+                "HDMI port advertises stereo (2-channel) PCM only without TrueHD/E-AC-3/DTS-HD bitstream support (typical ARC limit). Enable eARC for multi-channel LPCM or lossless Atmos."
+                    .to_string(),
+            );
+        }
+        return Some(
+            "HDMI port advertises 2-channel LPCM only (ARC limit), though compressed bitstream passthrough is supported by ELD."
+                .to_string(),
+        );
+    }
+    None
+}
+
+/// Looks up a previously discovered ALSA output entry (`kind`, ELD, channel caps) without opening PCM.
+pub fn lookup_cached_device(device_id: &str) -> Option<LocalAudioOutputDevice> {
+    #[cfg(feature = "alsa-native")]
+    {
+        alsa_capabilities_cache()
+            .lock()
+            .ok()
+            .and_then(|g| g.get(device_id).cloned())
+    }
+    #[cfg(not(feature = "alsa-native"))]
+    {
+        let _ = device_id;
+        None
+    }
+}
+
+#[cfg(feature = "alsa-native")]
+pub(crate) fn set_iec958_channel_status(
+    card_idx: i32,
+    dev_idx: i32,
+    hdmi_ordinal: Option<u32>,
+    non_audio: bool,
+    aes3_byte: u8,
+) -> Result<(), String> {
+    use std::ffi::CString;
+
+    let card_c = CString::new(format!("hw:{card_idx}")).map_err(|e| e.to_string())?;
+    let mut ctl: *mut alsa_sys::snd_ctl_t = std::ptr::null_mut();
+    let rc = unsafe { alsa_sys::snd_ctl_open(&mut ctl, card_c.as_ptr(), 0) };
+    if rc < 0 || ctl.is_null() {
+        return Err(format!("snd_ctl_open(hw:{card_idx}) failed: {rc}"));
+    }
+
+    struct CtlGuard(*mut alsa_sys::snd_ctl_t);
+    impl Drop for CtlGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { alsa_sys::snd_ctl_close(self.0) };
+            }
+        }
+    }
+    let _guard = CtlGuard(ctl);
+
+    let try_elem = |iface: alsa_sys::snd_ctl_elem_iface_t,
+                    name: &str,
+                    device: u32,
+                    index: u32|
+     -> Result<bool, String> {
+        let name_c = CString::new(name).map_err(|e| e.to_string())?;
+        let mut id: *mut alsa_sys::snd_ctl_elem_id_t = std::ptr::null_mut();
+        let mut info: *mut alsa_sys::snd_ctl_elem_info_t = std::ptr::null_mut();
+        let mut val: *mut alsa_sys::snd_ctl_elem_value_t = std::ptr::null_mut();
+        unsafe {
+            alsa_sys::snd_ctl_elem_id_malloc(&mut id);
+            alsa_sys::snd_ctl_elem_info_malloc(&mut info);
+            alsa_sys::snd_ctl_elem_value_malloc(&mut val);
+        }
+        struct ElemGuard(
+            *mut alsa_sys::snd_ctl_elem_id_t,
+            *mut alsa_sys::snd_ctl_elem_info_t,
+            *mut alsa_sys::snd_ctl_elem_value_t,
+        );
+        impl Drop for ElemGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if !self.2.is_null() {
+                        alsa_sys::snd_ctl_elem_value_free(self.2);
+                    }
+                    if !self.1.is_null() {
+                        alsa_sys::snd_ctl_elem_info_free(self.1);
+                    }
+                    if !self.0.is_null() {
+                        alsa_sys::snd_ctl_elem_id_free(self.0);
+                    }
+                }
+            }
+        }
+        let _eg = ElemGuard(id, info, val);
+        if id.is_null() || info.is_null() || val.is_null() {
+            return Err("alsa-lib OOM allocating elem structs".to_string());
+        }
+        unsafe {
+            alsa_sys::snd_ctl_elem_id_set_interface(id, iface);
+            alsa_sys::snd_ctl_elem_id_set_name(id, name_c.as_ptr());
+            alsa_sys::snd_ctl_elem_id_set_device(id, device);
+            alsa_sys::snd_ctl_elem_id_set_index(id, index);
+            alsa_sys::snd_ctl_elem_info_set_id(info, id);
+            if alsa_sys::snd_ctl_elem_info(ctl, info) < 0 {
+                return Ok(false);
+            }
+            if alsa_sys::snd_ctl_elem_info_is_inactive(info) != 0 {
+                return Ok(false);
+            }
+            alsa_sys::snd_ctl_elem_value_set_id(val, id);
+            if alsa_sys::snd_ctl_elem_read(ctl, val) < 0 {
+                return Ok(false);
+            }
+            let mut iec: alsa_sys::snd_aes_iec958_t = std::mem::zeroed();
+            alsa_sys::snd_ctl_elem_value_get_iec958(val, &mut iec);
+            // Byte 0 bit 1 = Non-Audio; bit 2 = Copyright/Consumer.
+            iec.status[0] = if non_audio { 0x06 } else { 0x04 };
+            iec.status[1] = 0x82; // Category = general / digital converter
+            iec.status[2] = 0x00;
+            iec.status[3] = aes3_byte;
+            alsa_sys::snd_ctl_elem_value_set_iec958(val, &iec);
+            let wrc = alsa_sys::snd_ctl_elem_write(ctl, val);
+            if wrc < 0 {
+                return Err(format!("snd_ctl_elem_write({name}) failed: {wrc}"));
+            }
+        }
+        Ok(true)
+    };
+
+    if dev_idx >= 0 {
+        if let Ok(true) = try_elem(
+            alsa_sys::SND_CTL_ELEM_IFACE_PCM,
+            "IEC958 Playback PCM Stream",
+            dev_idx as u32,
+            0,
+        ) {
+            return Ok(());
+        }
+    }
+    if let Some(ord) = hdmi_ordinal {
+        if let Ok(true) = try_elem(
+            alsa_sys::SND_CTL_ELEM_IFACE_MIXER,
+            "IEC958 Playback Default",
+            0,
+            ord,
+        ) {
+            return Ok(());
+        }
+    }
+    if dev_idx >= 0 {
+        if let Ok(true) = try_elem(
+            alsa_sys::SND_CTL_ELEM_IFACE_PCM,
+            "IEC958 Playback Default",
+            dev_idx as u32,
+            0,
+        ) {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "alsa-native")]
+pub(crate) fn find_hdmi_ordinal(ctl: &alsa::ctl::Ctl, target_dev_idx: i32, card_name: &str) -> Option<u32> {
+    use alsa::ctl::DeviceIter;
+    use alsa::Direction;
+    let mut ordinal = 0u32;
+    for dev_idx in DeviceIter::new(ctl) {
+        let Ok(info) = ctl.pcm_info(dev_idx as u32, 0, Direction::Playback) else {
+            continue;
+        };
+        let dev_id = info.get_id().unwrap_or("");
+        let dev_name = info.get_name().unwrap_or("");
+        if classify_alsa_kind(card_name, dev_id, dev_name) == "hdmi" {
+            if dev_idx == target_dev_idx {
+                return Some(ordinal);
+            }
+            ordinal += 1;
+        }
+    }
+    None
+}
+
+/// Clears the fallback `IEC958 Playback Default` Non-Audio bit (`AES0 &= !0x02`) across all HDMI outputs.
+pub fn reset_all_fallback_iec958_pcm_mode() {
+    #[cfg(feature = "alsa-native")]
+    {
+        use alsa::card::Iter as CardIter;
+        use alsa::ctl::{Ctl, DeviceIter};
+        use alsa::Direction;
+        for card_res in CardIter::new() {
+            let Ok(card) = card_res else { continue };
+            let card_idx = card.get_index();
+            let card_name = card.get_name().unwrap_or_default();
+            let Ok(ctl) = Ctl::new(&format!("hw:{card_idx}"), false) else {
+                continue;
+            };
+            let mut ordinal = 0u32;
+            for dev_idx in DeviceIter::new(&ctl) {
+                let Ok(info) = ctl.pcm_info(dev_idx as u32, 0, Direction::Playback) else {
+                    continue;
+                };
+                let dev_id = info.get_id().unwrap_or("");
+                let dev_name = info.get_name().unwrap_or("");
+                if classify_alsa_kind(&card_name, dev_id, dev_name) == "hdmi" {
+                    let _ = set_iec958_channel_status(card_idx, dev_idx, Some(ordinal), false, 0x02);
+                    ordinal += 1;
+                }
+            }
+        }
+    }
+}
+
 pub const DEFAULT_LOCAL_ALSA_HW_DELAY_US: i64 = 12_000;
 
 fn default_local_alsa_hw_delay_us() -> i64 {
     DEFAULT_LOCAL_ALSA_HW_DELAY_US
+}
+
+pub fn default_bitstream_preroll_ms() -> u32 {
+    300
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -53,6 +286,12 @@ pub struct LocalAlsaOutputConfig {
     pub roles: Vec<String>,
     #[serde(default = "default_local_alsa_hw_delay_us")]
     pub fixed_hw_delay_us: i64,
+    #[serde(default)]
+    pub bitstream_hw_delay_offset_us: i64,
+    #[serde(default = "default_bitstream_preroll_ms")]
+    pub bitstream_preroll_ms: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cec_device: Option<String>,
 }
 
 /// Computes an output channel remap vector `out_map[alsa_ch] = Option<src_idx>` mapping the
@@ -188,8 +427,8 @@ pub fn pack_s24le_to_alsa_s16(
 }
 
 #[cfg(feature = "alsa-native")]
-fn classify_alsa_kind(card_name: &str, dev_name: &str) -> String {
-    let combined = format!("{} {}", card_name, dev_name).to_ascii_lowercase();
+fn classify_alsa_kind(card_name: &str, dev_id: &str, dev_name: &str) -> String {
+    let combined = format!("{} {} {}", card_name, dev_id, dev_name).to_ascii_lowercase();
     if combined.contains("hdmi") || combined.contains("displayport") || combined.contains("dp ") {
         "hdmi".to_string()
     } else if combined.contains("usb") || combined.contains("dac") {
@@ -248,17 +487,28 @@ fn discover_local_alsa_outputs_blocking() -> (bool, Vec<LocalAudioOutputDevice>)
             let Ok(info) = ctl.pcm_info(dev_idx as u32, 0, Direction::Playback) else {
                 continue;
             };
+            let dev_id = info.get_id().unwrap_or("");
             let dev_name = info
                 .get_name()
                 .map(|s| s.to_string())
                 .unwrap_or_else(|_| format!("Device {dev_idx}"));
-            let kind = classify_alsa_kind(&card_name, &dev_name);
+            let mut kind = classify_alsa_kind(&card_name, dev_id, &dev_name);
             let device_id = format!("plughw:{card_idx},{dev_idx}");
             let hw_probe_id = format!("hw:{card_idx},{dev_idx}");
+            let eld = crate::hdmi_eld::read_alsa_pcm_eld(&ctl, dev_idx);
+            if eld.is_some() {
+                kind = "hdmi".to_string();
+            }
+            let eld_monitor_name = eld.as_ref().and_then(|e| e.monitor_name.clone());
+            let eld_max_lpcm_channels = eld.as_ref().and_then(|e| e.max_lpcm_channels);
+            let supported_bitstream_codecs = eld
+                .as_ref()
+                .map(|e| e.supported_bitstream_codecs.clone())
+                .unwrap_or_default();
 
             // Non-blocking hardware probe to inspect formats and channel range.
             // If the device is actively playing (`EBUSY`), serve startup-cached capabilities
-            // with `in_use = true` rather than emitting a false 2-ch ARC warning.
+            // with `in_use = true` and live ELD rather than emitting a false 2-ch ARC warning.
             let dev = match PCM::new(&hw_probe_id, Direction::Playback, true) {
                 Ok(pcm) => {
                     let (min_ch, max_ch, probe_ok) = match HwParams::any(&pcm) {
@@ -297,8 +547,12 @@ fn discover_local_alsa_outputs_blocking() -> (bool, Vec<LocalAudioOutputDevice>)
                         .max()
                         .unwrap_or(max_ch)
                         .max(min_ch);
-                    let capability_warning =
-                        compute_alsa_capability_warning(&kind, effective_max, probe_ok);
+                    let capability_warning = compute_alsa_capability_warning_with_eld(
+                        &kind,
+                        effective_max,
+                        probe_ok,
+                        eld.as_ref(),
+                    );
 
                     let probed = LocalAudioOutputDevice {
                         device_id: device_id.clone(),
@@ -314,6 +568,9 @@ fn discover_local_alsa_outputs_blocking() -> (bool, Vec<LocalAudioOutputDevice>)
                         supported_channel_counts,
                         in_use: false,
                         capability_warning,
+                        eld_monitor_name,
+                        eld_max_lpcm_channels,
+                        supported_bitstream_codecs,
                     };
                     if probe_ok {
                         freshly_probed.push(probed.clone());
@@ -325,10 +582,14 @@ fn discover_local_alsa_outputs_blocking() -> (bool, Vec<LocalAudioOutputDevice>)
                         cached.in_use = true;
                         cached.assigned_room_id = None;
                         cached.assigned_roles.clear();
+                        cached.eld_monitor_name = eld_monitor_name;
+                        cached.eld_max_lpcm_channels = eld_max_lpcm_channels;
+                        cached.supported_bitstream_codecs = supported_bitstream_codecs;
+                        freshly_probed.push(cached.clone());
                         cached
                     } else {
-                        LocalAudioOutputDevice {
-                            device_id,
+                        let busy_dev = LocalAudioOutputDevice {
+                            device_id: device_id.clone(),
                             name: format!("{} · {}", card_name.trim(), dev_name.trim()),
                             card_index: card_idx,
                             device_index: dev_idx,
@@ -341,7 +602,16 @@ fn discover_local_alsa_outputs_blocking() -> (bool, Vec<LocalAudioOutputDevice>)
                             supported_channel_counts: Vec::new(),
                             in_use: true,
                             capability_warning: None,
+                            eld_monitor_name,
+                            eld_max_lpcm_channels,
+                            supported_bitstream_codecs,
+                        };
+                        if busy_dev.eld_monitor_name.is_some()
+                            || !busy_dev.supported_bitstream_codecs.is_empty()
+                        {
+                            freshly_probed.push(busy_dev.clone());
                         }
+                        busy_dev
                     }
                 }
             };
@@ -449,6 +719,139 @@ fn probe_local_alsa_chime_blocking(
     Ok(())
 }
 
+use crate::dsp::VideoDriftController;
+use crate::hdmi_routing::AlsaBitstreamConfig;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+
+/// Lock-free status shared between `alsa-{client_id}` and `spatialfin-dsp-rt` / `RoomBackend`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalAlsaBitstreamStatus {
+    Idle = 0,
+    Active = 1,
+    Failed = 2,
+}
+
+impl LocalAlsaBitstreamStatus {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Active,
+            2 => Self::Failed,
+            _ => Self::Idle,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalAlsaOutputMode {
+    Closed,
+    Lpcm,
+    Bitstream(AlsaBitstreamConfig),
+}
+
+pub enum LocalAlsaCommand {
+    PrepareMode {
+        mode: LocalAlsaOutputMode,
+        clear_seq: u64,
+        shared_drift: Option<Arc<std::sync::Mutex<VideoDriftController>>>,
+        max_air_flight_us: i64,
+        effective_bitstream_hw_delay_us: i64,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
+    BitstreamBurst {
+        clear_seq: u64,
+        pts_us: i64,
+        play_at_avr_us: i64,
+        config: AlsaBitstreamConfig,
+        iec61937_bytes: Vec<u8>,
+    },
+}
+
+#[derive(Clone)]
+pub struct LocalAlsaHandle {
+    pub cmd_tx: tokio::sync::mpsc::Sender<LocalAlsaCommand>,
+    pub bitstream_status: Arc<AtomicU8>,
+    pub clear_seq: Arc<AtomicU64>,
+}
+
+impl LocalAlsaHandle {
+    pub fn bitstream_status(&self) -> LocalAlsaBitstreamStatus {
+        LocalAlsaBitstreamStatus::from_u8(self.bitstream_status.load(Ordering::Acquire))
+    }
+
+    pub fn bump_clear_seq(&self, seq: u64) {
+        self.clear_seq.store(seq, Ordering::Release);
+    }
+
+    pub async fn prepare_mode(
+        &self,
+        mode: LocalAlsaOutputMode,
+        clear_seq: u64,
+        shared_drift: Option<Arc<std::sync::Mutex<VideoDriftController>>>,
+        max_air_flight_us: i64,
+        effective_bitstream_hw_delay_us: i64,
+    ) -> Result<(), String> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.clear_seq.store(clear_seq, Ordering::Release);
+        self.cmd_tx
+            .send(LocalAlsaCommand::PrepareMode {
+                mode,
+                clear_seq,
+                shared_drift,
+                max_air_flight_us,
+                effective_bitstream_hw_delay_us,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| "Local ALSA thread command channel closed".to_string())?;
+        match tokio::time::timeout(std::time::Duration::from_millis(120), reply_rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err("Local ALSA thread dropped PrepareMode reply".to_string()),
+            Err(_) => Err("Timed out waiting for ALSA PrepareMode (<= 100 ms SLA)".to_string()),
+        }
+    }
+
+    pub fn send_prepare_mode_blocking(
+        &self,
+        mode: LocalAlsaOutputMode,
+        clear_seq: u64,
+        shared_drift: Option<Arc<std::sync::Mutex<VideoDriftController>>>,
+        max_air_flight_us: i64,
+        effective_bitstream_hw_delay_us: i64,
+    ) -> Result<(), String> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.clear_seq.store(clear_seq, Ordering::Release);
+        self.cmd_tx
+            .blocking_send(LocalAlsaCommand::PrepareMode {
+                mode,
+                clear_seq,
+                shared_drift,
+                max_air_flight_us,
+                effective_bitstream_hw_delay_us,
+                reply: reply_tx,
+            })
+            .map_err(|_| "Local ALSA thread command channel closed".to_string())?;
+        reply_rx
+            .blocking_recv()
+            .map_err(|_| "Local ALSA thread dropped PrepareMode reply".to_string())?
+    }
+}
+
+pub fn parse_alsa_card_dev(device_id: &str) -> Option<(i32, i32)> {
+    let trimmed = device_id.trim();
+    let rest = trimmed
+        .strip_prefix("plughw:")
+        .or_else(|| trimmed.strip_prefix("hw:"))?;
+    let (card_s, dev_s) = rest.split_once(',')?;
+    let card = card_s.trim().parse::<i32>().ok()?;
+    let dev = dev_s.trim().parse::<i32>().ok()?;
+    if card >= 0 && dev >= 0 {
+        Some((card, dev))
+    } else {
+        None
+    }
+}
+
 #[cfg(feature = "alsa-native")]
 fn configure_alsa_pcm(pcm: &alsa::pcm::PCM, channels: u32) -> Result<bool, String> {
     use alsa::pcm::{Access, Format, HwParams};
@@ -482,6 +885,120 @@ fn configure_alsa_pcm(pcm: &alsa::pcm::PCM, channels: u32) -> Result<bool, Strin
     Ok(false)
 }
 
+#[cfg(feature = "alsa-native")]
+fn open_alsa_pcm_with_ebusy_retry(
+    alsa_id: &str,
+) -> Result<alsa::pcm::PCM, String> {
+    use alsa::pcm::PCM;
+    use alsa::Direction;
+    for attempt in 0..3 {
+        match PCM::new(alsa_id, Direction::Playback, false) {
+            Ok(p) => return Ok(p),
+            Err(e) => {
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                } else {
+                    return Err(format!("PCM::new({alsa_id}) failed: {e}"));
+                }
+            }
+        }
+    }
+    unreachable!()
+}
+
+#[cfg(feature = "alsa-native")]
+fn open_lpcm_alsa_pcm(cfg: &LocalAlsaOutputConfig) -> Result<(alsa::pcm::PCM, bool, Vec<Option<usize>>), String> {
+    let dst_channels: u32 = match cfg.roles.len() {
+        0..=2 => 2,
+        3..=6 => 6,
+        _ => 8,
+    };
+    let pcm = open_alsa_pcm_with_ebusy_retry(&cfg.device_id)?;
+    let use_s32 = match configure_alsa_pcm(&pcm, dst_channels) {
+        Ok(s32) => s32,
+        Err(e) => {
+            if dst_channels > 2 {
+                configure_alsa_pcm(&pcm, 2)
+                    .map_err(|e2| format!("ALSA configure failed ({dst_channels}ch: {e}, 2ch: {e2})"))?
+            } else {
+                return Err(format!("ALSA configure failed on '{}': {e}", cfg.device_id));
+            }
+        }
+    };
+    let actual_ch = pcm
+        .hw_params_current()
+        .ok()
+        .and_then(|p| p.get_channels().ok())
+        .unwrap_or(dst_channels) as usize;
+    let remap = compute_alsa_channel_remap(&cfg.roles, actual_ch);
+    Ok((pcm, use_s32, remap))
+}
+
+#[cfg(feature = "alsa-native")]
+fn open_bitstream_alsa_pcm(
+    card_idx: i32,
+    dev_idx: i32,
+    hdmi_ordinal: Option<u32>,
+    bs_cfg: AlsaBitstreamConfig,
+) -> Result<alsa::pcm::PCM, String> {
+    use alsa::pcm::{Access, Format, HwParams};
+    use alsa::ValueOr;
+
+    let hw_name = format!("hw:{card_idx},{dev_idx}");
+    let pcm = open_alsa_pcm_with_ebusy_retry(&hw_name)?;
+
+    // Open PCM first so stream-scoped `IEC958 Playback PCM Stream` becomes active, then set non-audio.
+    if let Err(e) = set_iec958_channel_status(
+        card_idx,
+        dev_idx,
+        hdmi_ordinal,
+        true,
+        bs_cfg.aes3_byte,
+    ) {
+        drop(pcm);
+        let _ = set_iec958_channel_status(card_idx, dev_idx, hdmi_ordinal, false, 0x02);
+        return Err(e);
+    }
+
+    let apply = || -> Result<(), String> {
+        let hwp = HwParams::any(&pcm).map_err(|e| format!("ALSA HwParams::any failed: {e}"))?;
+        hwp.set_access(Access::RWInterleaved)
+            .map_err(|e| format!("ALSA bitstream set_access failed: {e}"))?;
+        hwp.set_format(Format::s16())
+            .map_err(|e| format!("ALSA bitstream set_format(S16_LE) failed: {e}"))?;
+        hwp.set_channels(bs_cfg.channels)
+            .map_err(|e| format!("ALSA bitstream set_channels({}) failed: {e}", bs_cfg.channels))?;
+        hwp.set_rate(bs_cfg.sample_rate_hz, ValueOr::Nearest)
+            .map_err(|e| format!("ALSA bitstream set_rate({}) failed: {e}", bs_cfg.sample_rate_hz))?;
+        let period_us = (bs_cfg.pause_burst_duration_us.max(10_000) as u32).min(64_000);
+        let buffer_us = (period_us * 4).max(160_000);
+        let _ = hwp.set_buffer_time_near(buffer_us, ValueOr::Nearest);
+        let _ = hwp.set_period_time_near(period_us, ValueOr::Nearest);
+        pcm.hw_params(&hwp)
+            .map_err(|e| format!("ALSA bitstream hw_params apply failed: {e}"))?;
+        let cur = pcm
+            .hw_params_current()
+            .map_err(|e| format!("ALSA bitstream hw_params_current failed: {e}"))?;
+        let negotiated_rate = cur.get_rate().unwrap_or(0);
+        if negotiated_rate != bs_cfg.sample_rate_hz {
+            return Err(format!(
+                "HDMI hw rate mismatch for bitstream (wanted {} Hz, got {} Hz)",
+                bs_cfg.sample_rate_hz, negotiated_rate
+            ));
+        }
+        pcm.prepare()
+            .map_err(|e| format!("ALSA bitstream prepare failed: {e}"))?;
+        Ok(())
+    };
+
+    if let Err(e) = apply() {
+        drop(pcm);
+        let _ = set_iec958_channel_status(card_idx, dev_idx, hdmi_ordinal, false, 0x02);
+        return Err(e);
+    }
+    Ok(pcm)
+}
+
 struct ActiveLocalAlsaPeer {
     client_id: String,
     shutdown_tx: watch::Sender<bool>,
@@ -494,11 +1011,16 @@ struct ActiveLocalAlsaPeer {
 #[derive(Default)]
 pub struct LocalAlsaOutputManager {
     active: Mutex<Vec<ActiveLocalAlsaPeer>>,
+    handles: Mutex<HashMap<String, LocalAlsaHandle>>,
 }
 
 impl LocalAlsaOutputManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub async fn handle(&self, client_id: &str) -> Option<LocalAlsaHandle> {
+        self.handles.lock().await.get(client_id).cloned()
     }
 
     pub async fn connect_all(
@@ -524,12 +1046,23 @@ impl LocalAlsaOutputManager {
             let mut connected = Vec::new();
             let mut peers = Vec::new();
             let mut pending = Vec::new();
+            let mut handle_map = HashMap::new();
 
             for out in outputs {
                 let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<bool>();
                 let (shutdown_tx, shutdown_rx) = watch::channel(false);
                 let (frame_tx, frame_rx) =
                     tokio::sync::mpsc::channel::<avr_protocol::sendspin_wire::SendspinWireFrame>(128);
+                let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<LocalAlsaCommand>(128);
+                let bitstream_status = Arc::new(AtomicU8::new(LocalAlsaBitstreamStatus::Idle as u8));
+                let clear_seq = Arc::new(AtomicU64::new(hub.current_clear_seq()));
+                let handle = LocalAlsaHandle {
+                    cmd_tx,
+                    bitstream_status: bitstream_status.clone(),
+                    clear_seq: clear_seq.clone(),
+                };
+                handle_map.insert(out.client_id.clone(), handle);
+
                 let out_cfg = out.clone();
                 let hub_ref = hub.clone();
                 let hb_cb = on_heartbeat.clone();
@@ -542,6 +1075,9 @@ impl LocalAlsaOutputManager {
                             hub_ref,
                             frame_tx,
                             frame_rx,
+                            cmd_rx,
+                            bitstream_status,
+                            clear_seq,
                             hb_cb,
                             ready_tx,
                             shutdown_rx,
@@ -561,9 +1097,15 @@ impl LocalAlsaOutputManager {
             for (cid, rx) in pending {
                 if let Ok(Ok(true)) = tokio::time::timeout_at(deadline, rx).await {
                     connected.push(cid);
+                } else {
+                    handle_map.remove(&cid);
                 }
             }
 
+            {
+                let mut h = self.handles.lock().await;
+                *h = handle_map;
+            }
             let mut g = self.active.lock().await;
             *g = peers;
             connected
@@ -571,6 +1113,10 @@ impl LocalAlsaOutputManager {
     }
 
     pub async fn disconnect_all(&self) {
+        {
+            let mut h = self.handles.lock().await;
+            h.clear();
+        }
         let peers = {
             let mut g = self.active.lock().await;
             std::mem::take(&mut *g)
@@ -592,15 +1138,20 @@ impl LocalAlsaOutputManager {
 }
 
 #[cfg(feature = "alsa-native")]
+#[allow(clippy::too_many_arguments)]
 fn run_local_alsa_thread(
     cfg: LocalAlsaOutputConfig,
     hub: SendspinLiveHub,
     frame_tx: tokio::sync::mpsc::Sender<avr_protocol::sendspin_wire::SendspinWireFrame>,
     mut frame_rx: tokio::sync::mpsc::Receiver<avr_protocol::sendspin_wire::SendspinWireFrame>,
+    mut cmd_rx: tokio::sync::mpsc::Receiver<LocalAlsaCommand>,
+    bitstream_status: Arc<AtomicU8>,
+    clear_seq_atomic: Arc<AtomicU64>,
     on_heartbeat: Arc<dyn Fn(String, i64, u32) + Send + Sync>,
     ready_tx: tokio::sync::oneshot::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
+    use alsa::ctl::Ctl;
     use alsa::pcm::PCM;
     use alsa::Direction;
     use avr_protocol::clock_boottime_us;
@@ -608,68 +1159,86 @@ fn run_local_alsa_thread(
     use std::collections::VecDeque;
     use std::time::{Duration, Instant};
 
-    let dst_channels: u32 = match cfg.roles.len() {
-        0..=2 => 2,
-        3..=6 => 6,
-        _ => 8,
-    };
+    enum ActivePcm {
+        Closed,
+        Lpcm {
+            pcm: PCM,
+            use_s32: bool,
+            remap: Vec<Option<usize>>,
+        },
+        Bitstream {
+            pcm: PCM,
+            config: AlsaBitstreamConfig,
+            shared_drift: Option<Arc<std::sync::Mutex<VideoDriftController>>>,
+            max_air_flight_us: i64,
+            effective_bitstream_hw_delay_us: i64,
+            card_idx: i32,
+            dev_idx: i32,
+            hdmi_ordinal: Option<u32>,
+            smoothed_delay_frames: Option<f64>,
+        },
+    }
 
-    let pcm = match PCM::new(&cfg.device_id, Direction::Playback, false) {
-        Ok(p) => p,
-        Err(e) => {
-            warn!(
-                "Failed opening local ALSA device '{}' for '{}': {}",
-                cfg.device_id, cfg.client_id, e
-            );
+    let card_dev = parse_alsa_card_dev(&cfg.device_id);
+    let mut hdmi_ordinal: Option<u32> = None;
+
+    // Validate local ALSA hardware on session.start without forcing premature LPCM HDMI lock
+    // if `playback.ready` selects Bitstream moments later.
+    if let Some((card_idx, dev_idx)) = card_dev {
+        let Ok(ctl) = Ctl::new(&format!("hw:{card_idx}"), false) else {
+            warn!("ALSA control open failed for '{}' (hw:{card_idx})", cfg.device_id);
+            let _ = ready_tx.send(false);
+            return;
+        };
+        if ctl.pcm_info(dev_idx as u32, 0, Direction::Playback).is_err() {
+            warn!("ALSA PCM device '{}' is absent or non-playback", cfg.device_id);
             let _ = ready_tx.send(false);
             return;
         }
-    };
-
-    let use_s32 = match configure_alsa_pcm(&pcm, dst_channels) {
-        Ok(s32) => s32,
-        Err(e) => {
-            // Fallback to 2ch stereo if HDMI receiver only exposes 2ch PCM right now
-            if dst_channels > 2 {
-                match configure_alsa_pcm(&pcm, 2) {
-                    Ok(s32) => s32,
-                    Err(e2) => {
-                        warn!(
-                            "ALSA configure failed on '{}' ({}ch: {}, 2ch: {})",
-                            cfg.device_id, dst_channels, e, e2
-                        );
-                        let _ = ready_tx.send(false);
-                        return;
-                    }
-                }
-            } else {
-                warn!("ALSA configure failed on '{}': {}", cfg.device_id, e);
-                let _ = ready_tx.send(false);
-                return;
-            }
+        let card_name = ctl
+            .card_info()
+            .ok()
+            .and_then(|ci| ci.get_name().ok().map(str::to_string))
+            .unwrap_or_default();
+        hdmi_ordinal = find_hdmi_ordinal(&ctl, dev_idx, &card_name);
+    } else {
+        // Fallback probe for named ALSA aliases (`default`, etc.)
+        if open_lpcm_alsa_pcm(&cfg).is_err() {
+            let _ = ready_tx.send(false);
+            return;
         }
-    };
-
-    let actual_ch = pcm
-        .hw_params_current()
-        .ok()
-        .and_then(|p| p.get_channels().ok())
-        .unwrap_or(dst_channels) as usize;
-    let remap = compute_alsa_channel_remap(&cfg.roles, actual_ch);
+    }
 
     hub.register_peer(cfg.client_id.clone(), frame_tx);
     on_heartbeat(cfg.client_id.clone(), 0, 0);
     let _ = ready_tx.send(true);
-    info!(
-        "Local ALSA output active: client_id={} device={} ch={} fmt={}",
-        cfg.client_id,
-        cfg.device_id,
-        actual_ch,
-        if use_s32 { "s32le" } else { "s16le" }
-    );
+    info!("Local ALSA thread ready: client_id={} device={}", cfg.client_id, cfg.device_id);
 
-    let mut queue: VecDeque<(i64, u32, Vec<u8>)> = VecDeque::new();
+    let mut active_pcm = ActivePcm::Closed;
+    let mut lpcm_queue: VecDeque<(i64, u32, Vec<u8>)> = VecDeque::new();
+    let mut bs_queue: VecDeque<(i64, i64, AlsaBitstreamConfig, Vec<u8>)> = VecDeque::new();
+    let mut min_valid_clear_seq = clear_seq_atomic.load(Ordering::Acquire);
     let mut last_hb = Instant::now();
+
+    let close_active = |active: &mut ActivePcm, bs_status: &AtomicU8| {
+        let prev = std::mem::replace(active, ActivePcm::Closed);
+        if let ActivePcm::Bitstream {
+            pcm,
+            card_idx,
+            dev_idx,
+            hdmi_ordinal,
+            ..
+        } = prev
+        {
+            let _ = pcm.drop();
+            drop(pcm);
+            let _ = set_iec958_channel_status(card_idx, dev_idx, hdmi_ordinal, false, 0x02);
+        } else if let ActivePcm::Lpcm { pcm, .. } = prev {
+            let _ = pcm.drop();
+            drop(pcm);
+        }
+        bs_status.store(LocalAlsaBitstreamStatus::Idle as u8, Ordering::Release);
+    };
 
     while !*shutdown_rx.borrow() {
         if last_hb.elapsed() >= Duration::from_millis(200) {
@@ -677,8 +1246,151 @@ fn run_local_alsa_thread(
             last_hb = Instant::now();
         }
 
-        // Drain all available incoming hub frames non-blockingly so StreamClear is instant
+        // 1. Priority control & bitstream command drain ahead of queued frames
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(LocalAlsaCommand::PrepareMode {
+                    mode,
+                    clear_seq,
+                    shared_drift,
+                    max_air_flight_us,
+                    effective_bitstream_hw_delay_us,
+                    reply,
+                }) => {
+                    lpcm_queue.clear();
+                    bs_queue.clear();
+                    min_valid_clear_seq = min_valid_clear_seq.max(clear_seq);
+                    clear_seq_atomic.store(min_valid_clear_seq, Ordering::Release);
+
+                    match mode {
+                        LocalAlsaOutputMode::Closed => {
+                            close_active(&mut active_pcm, &bitstream_status);
+                            let _ = reply.send(Ok(()));
+                        }
+                        LocalAlsaOutputMode::Lpcm => {
+                            if let ActivePcm::Lpcm { ref pcm, .. } = active_pcm {
+                                let _ = pcm.drop();
+                                let res = pcm
+                                    .prepare()
+                                    .map_err(|e| format!("ALSA LPCM prepare failed: {e}"));
+                                bitstream_status
+                                    .store(LocalAlsaBitstreamStatus::Idle as u8, Ordering::Release);
+                                let _ = reply.send(res);
+                            } else {
+                                close_active(&mut active_pcm, &bitstream_status);
+                                match open_lpcm_alsa_pcm(&cfg) {
+                                    Ok((pcm, use_s32, remap)) => {
+                                        active_pcm = ActivePcm::Lpcm {
+                                            pcm,
+                                            use_s32,
+                                            remap,
+                                        };
+                                        let _ = reply.send(Ok(()));
+                                    }
+                                    Err(e) => {
+                                        let _ = reply.send(Err(e));
+                                    }
+                                }
+                            }
+                        }
+                        LocalAlsaOutputMode::Bitstream(target_cfg) => {
+                            if let ActivePcm::Bitstream {
+                                ref pcm,
+                                config: cur_cfg,
+                                shared_drift: ref mut sd,
+                                max_air_flight_us: ref mut maf,
+                                effective_bitstream_hw_delay_us: ref mut ehd,
+                                smoothed_delay_frames: ref mut sdf,
+                                ..
+                            } = active_pcm
+                            {
+                                if cur_cfg == target_cfg {
+                                    let _ = pcm.drop();
+                                    match pcm.prepare() {
+                                        Ok(()) => {
+                                            *sd = shared_drift;
+                                            *maf = max_air_flight_us;
+                                            *ehd = effective_bitstream_hw_delay_us;
+                                            *sdf = None;
+                                            bitstream_status.store(
+                                                LocalAlsaBitstreamStatus::Active as u8,
+                                                Ordering::Release,
+                                            );
+                                            let _ = reply.send(Ok(()));
+                                            continue;
+                                        }
+                                        Err(_) => {
+                                            close_active(&mut active_pcm, &bitstream_status);
+                                        }
+                                    }
+                                } else {
+                                    close_active(&mut active_pcm, &bitstream_status);
+                                }
+                            } else {
+                                close_active(&mut active_pcm, &bitstream_status);
+                            }
+
+                            let Some((card_idx, dev_idx)) = card_dev else {
+                                let _ = reply.send(Err(format!(
+                                    "ALSA bitstream requires numeric card,device id (got '{}')",
+                                    cfg.device_id
+                                )));
+                                continue;
+                            };
+                            match open_bitstream_alsa_pcm(card_idx, dev_idx, hdmi_ordinal, target_cfg)
+                            {
+                                Ok(pcm) => {
+                                    active_pcm = ActivePcm::Bitstream {
+                                        pcm,
+                                        config: target_cfg,
+                                        shared_drift,
+                                        max_air_flight_us,
+                                        effective_bitstream_hw_delay_us,
+                                        card_idx,
+                                        dev_idx,
+                                        hdmi_ordinal,
+                                        smoothed_delay_frames: None,
+                                    };
+                                    bitstream_status.store(
+                                        LocalAlsaBitstreamStatus::Active as u8,
+                                        Ordering::Release,
+                                    );
+                                    let _ = reply.send(Ok(()));
+                                }
+                                Err(e) => {
+                                    bitstream_status.store(
+                                        LocalAlsaBitstreamStatus::Idle as u8,
+                                        Ordering::Release,
+                                    );
+                                    let _ = reply.send(Err(e));
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(LocalAlsaCommand::BitstreamBurst {
+                    clear_seq,
+                    pts_us,
+                    play_at_avr_us,
+                    config,
+                    iec61937_bytes,
+                }) => {
+                    if clear_seq >= min_valid_clear_seq {
+                        if let ActivePcm::Bitstream { config: active_cfg, .. } = active_pcm {
+                            if active_cfg == config {
+                                bs_queue.push_back((pts_us, play_at_avr_us, config, iec61937_bytes));
+                            }
+                        }
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+
+        // 2. Drain SendspinWireFrame queue non-blockingly so StreamClear is instant
         let mut cleared = false;
+        let is_bitstream_active = matches!(active_pcm, ActivePcm::Bitstream { .. });
         loop {
             match frame_rx.try_recv() {
                 Ok(SendspinWireFrame::AudioChunk {
@@ -687,59 +1399,234 @@ fn run_local_alsa_thread(
                     pcm_s24le,
                     ..
                 }) => {
-                    queue.push_back((play_at_avr_us, channels, pcm_s24le));
+                    if !is_bitstream_active {
+                        lpcm_queue.push_back((play_at_avr_us, channels, pcm_s24le));
+                    }
                 }
-                Ok(SendspinWireFrame::StreamClear { .. }) => {
-                    queue.clear();
+                Ok(SendspinWireFrame::StreamClear { seq }) => {
+                    lpcm_queue.clear();
+                    bs_queue.clear();
+                    min_valid_clear_seq = min_valid_clear_seq.max(seq);
                     cleared = true;
                 }
                 Ok(_) => {}
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                     hub.unregister_peer(&cfg.client_id);
-                    let _ = pcm.drop();
+                    close_active(&mut active_pcm, &bitstream_status);
                     return;
                 }
             }
         }
         if cleared {
-            let _ = pcm.drop();
-            let _ = pcm.prepare();
+            match &active_pcm {
+                ActivePcm::Lpcm { pcm, .. } | ActivePcm::Bitstream { pcm, .. } => {
+                    let _ = pcm.drop();
+                    let _ = pcm.prepare();
+                }
+                ActivePcm::Closed => {}
+            }
         }
 
-        if let Some((play_at_us, src_ch, _)) = queue.front() {
-            let now_us = clock_boottime_us();
-            // Prime ALSA ring buffer ~20 ms ahead of `play_at_avr_us` so acoustic emergence matches
-            // clock_boottime_us() tightly while avoiding underruns.
-            let wait_us = *play_at_us - now_us - 20_000;
-            if wait_us > 2_000 {
-                std::thread::sleep(Duration::from_micros(wait_us.min(5_000) as u64));
-                continue;
-            }
-            let src_channels = (*src_ch).max(1) as usize;
-            let (_, _, pcm_s24le) = queue.pop_front().unwrap();
-            if use_s32 {
-                let s32 = pack_s24le_to_alsa_s32(&pcm_s24le, src_channels, &remap);
-                if let Ok(io) = pcm.io_i32() {
-                    if let Err(e) = io.writei(&s32) {
-                        let _ = pcm.try_recover(e, true);
-                        let _ = io.writei(&s32);
+        // 3. Emit next scheduled burst or LPCM chunk without stalling control drains
+        match &mut active_pcm {
+            ActivePcm::Bitstream {
+                pcm,
+                config,
+                shared_drift,
+                max_air_flight_us,
+                effective_bitstream_hw_delay_us,
+                smoothed_delay_frames,
+                ..
+            } => {
+                if let Some((_, play_at_us, _, _)) = bs_queue.front() {
+                    let wait_us = *play_at_us - clock_boottime_us() - 20_000;
+                    if wait_us > 2_000 {
+                        std::thread::sleep(Duration::from_micros(wait_us.min(4_000) as u64));
+                        continue;
                     }
-                }
-            } else {
-                let s16 = pack_s24le_to_alsa_s16(&pcm_s24le, src_channels, &remap);
-                if let Ok(io) = pcm.io_i16() {
-                    if let Err(e) = io.writei(&s16) {
-                        let _ = pcm.try_recover(e, true);
-                        let _ = io.writei(&s16);
+                    let burst_frames = bs_queue
+                        .front()
+                        .map(|(_, _, c, b)| b.len() / (c.channels as usize * 2))
+                        .unwrap_or(0);
+                    match pcm.avail_update() {
+                        Ok(avail) if (avail as usize) < burst_frames => {
+                            std::thread::sleep(Duration::from_millis(2));
+                            continue;
+                        }
+                        Err(e) => {
+                            if pcm.try_recover(e, true).is_err() {
+                                warn!("ALSA bitstream avail_update recovery failed; latching Failed");
+                                close_active(&mut active_pcm, &bitstream_status);
+                                bitstream_status
+                                    .store(LocalAlsaBitstreamStatus::Failed as u8, Ordering::Release);
+                                continue;
+                            }
+                        }
+                        Ok(_) => {}
                     }
+
+                    let (pts_us, _, _, raw_bytes) = bs_queue.pop_front().unwrap();
+                    let s16_words: Vec<i16> = raw_bytes
+                        .chunks_exact(2)
+                        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+
+                    // Pre-write hardware clock playout anchor (`snd_pcm_delay` + sink hw delay + air flight)
+                    let now_anchor_us = clock_boottime_us();
+                    let raw_delay = pcm.delay().unwrap_or(0).max(0) as f64;
+                    let delay_frames = match *smoothed_delay_frames {
+                        Some(prev) => prev * 0.7 + raw_delay * 0.3,
+                        None => raw_delay,
+                    };
+                    *smoothed_delay_frames = Some(delay_frames);
+                    let snd_delay_us =
+                        (delay_frames * 1_000_000.0 / config.sample_rate_hz as f64).round() as i64;
+                    if pts_us >= 0 {
+                        if let Some(ref sd) = shared_drift {
+                            if let Ok(mut d) = sd.lock() {
+                                let t_mlp_avr_us = now_anchor_us
+                                    + snd_delay_us
+                                    + *effective_bitstream_hw_delay_us
+                                    + *max_air_flight_us;
+                                d.record_emitted(t_mlp_avr_us, pts_us);
+                            }
+                        }
+                    }
+
+                    let mut write_ok = false;
+                    for attempt in 0..3 {
+                        match pcm.io_i16() {
+                            Ok(io) => match io.writei(&s16_words) {
+                                Ok(_) => {
+                                    write_ok = true;
+                                    break;
+                                }
+                                Err(e) => {
+                                    if attempt < 2 && pcm.try_recover(e, true).is_ok() {
+                                        continue;
+                                    }
+                                    warn!("ALSA bitstream writei error: {}", e);
+                                    break;
+                                }
+                            },
+                            Err(e) => {
+                                if attempt < 2 && pcm.try_recover(e, true).is_ok() {
+                                    continue;
+                                }
+                                warn!("ALSA bitstream io_i16 error: {}", e);
+                                break;
+                            }
+                        }
+                    }
+                    if !write_ok {
+                        close_active(&mut active_pcm, &bitstream_status);
+                        bitstream_status
+                            .store(LocalAlsaBitstreamStatus::Failed as u8, Ordering::Release);
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(3));
                 }
             }
-        } else {
-            std::thread::sleep(Duration::from_millis(5));
+            ActivePcm::Closed => {
+                if !lpcm_queue.is_empty() {
+                    match open_lpcm_alsa_pcm(&cfg) {
+                        Ok((pcm, use_s32, remap)) => {
+                            active_pcm = ActivePcm::Lpcm {
+                                pcm,
+                                use_s32,
+                                remap,
+                            };
+                        }
+                        Err(e) => {
+                            warn!("Lazy LPCM open failed on '{}': {}", cfg.device_id, e);
+                            lpcm_queue.clear();
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(4));
+                }
+            }
+            ActivePcm::Lpcm {
+                pcm,
+                use_s32,
+                remap,
+            } => {
+                if let Some((play_at_us, src_ch, _)) = lpcm_queue.front() {
+                    let wait_us = *play_at_us - clock_boottime_us() - 20_000;
+                    if wait_us > 2_000 {
+                        std::thread::sleep(Duration::from_micros(wait_us.min(5_000) as u64));
+                        continue;
+                    }
+                    let src_channels = (*src_ch).max(1) as usize;
+                    let frames = lpcm_queue
+                        .front()
+                        .map(|(_, c, b)| b.len() / ((*c).max(1) as usize * 3))
+                        .unwrap_or(0);
+                    if let Ok(avail) = pcm.avail_update() {
+                        if (avail as usize) < frames {
+                            std::thread::sleep(Duration::from_millis(2));
+                            continue;
+                        }
+                    }
+                    let (_, _, pcm_s24le) = lpcm_queue.pop_front().unwrap();
+                    if *use_s32 {
+                        let s32 = pack_s24le_to_alsa_s32(&pcm_s24le, src_channels, remap);
+                        if let Ok(io) = pcm.io_i32() {
+                            if let Err(e) = io.writei(&s32) {
+                                let _ = pcm.try_recover(e, true);
+                                let _ = io.writei(&s32);
+                            }
+                        }
+                    } else {
+                        let s16 = pack_s24le_to_alsa_s16(&pcm_s24le, src_channels, remap);
+                        if let Ok(io) = pcm.io_i16() {
+                            if let Err(e) = io.writei(&s16) {
+                                let _ = pcm.try_recover(e, true);
+                                let _ = io.writei(&s16);
+                            }
+                        }
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(4));
+                }
+            }
         }
     }
 
     hub.unregister_peer(&cfg.client_id);
-    let _ = pcm.drop();
+    close_active(&mut active_pcm, &bitstream_status);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hdmi_eld::ParsedHdmiEld;
+
+    #[test]
+    fn eld_aware_capability_warning_flags_arc_ports_without_hd_bitstream() {
+        assert!(compute_alsa_capability_warning_with_eld("hdmi", 8, true, None).is_none());
+        let arc_no_hd = ParsedHdmiEld {
+            monitor_name: Some("Old TV".into()),
+            max_lpcm_channels: Some(2),
+            supported_bitstream_codecs: vec!["ac3".into()],
+            valid: true,
+        };
+        let warn_no_hd =
+            compute_alsa_capability_warning_with_eld("hdmi", 2, true, Some(&arc_no_hd))
+                .expect("2ch ARC without HD bitstream should warn");
+        assert!(warn_no_hd.contains("without TrueHD/E-AC-3"));
+
+        let arc_ddp = ParsedHdmiEld {
+            monitor_name: Some("Soundbar".into()),
+            max_lpcm_channels: Some(2),
+            supported_bitstream_codecs: vec!["ac3".into(), "eac3".into()],
+            valid: true,
+        };
+        let warn_ddp =
+            compute_alsa_capability_warning_with_eld("hdmi", 2, true, Some(&arc_ddp))
+                .expect("2ch LPCM still notes ARC limit");
+        assert!(warn_ddp.contains("compressed bitstream passthrough is supported"));
+    }
 }

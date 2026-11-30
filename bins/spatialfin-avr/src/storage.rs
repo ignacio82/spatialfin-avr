@@ -20,6 +20,10 @@ pub fn default_room_upmix_mode() -> String {
     "native".to_string()
 }
 
+pub fn default_room_hdmi_output_mode() -> String {
+    "auto".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedRoomRecord {
     pub room_id: String,
@@ -38,6 +42,8 @@ pub struct PersistedRoomRecord {
     pub eq_bypass: bool,
     #[serde(default = "default_room_upmix_mode")]
     pub upmix_mode: String,
+    #[serde(default = "default_room_hdmi_output_mode")]
+    pub hdmi_output_mode: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -143,6 +149,7 @@ impl AvrStorage {
                 muted: false,
                 eq_bypass: false,
                 upmix_mode: default_room_upmix_mode(),
+                hdmi_output_mode: default_room_hdmi_output_mode(),
             }],
         };
         self.save_state(&state)?;
@@ -186,6 +193,7 @@ impl AvrStorage {
                 muted: false,
                 eq_bypass: false,
                 upmix_mode: default_room_upmix_mode(),
+                hdmi_output_mode: default_room_hdmi_output_mode(),
             });
             state.schema_version = state.schema_version.max(2);
             dirty = true;

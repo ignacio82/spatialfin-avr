@@ -6,7 +6,8 @@ use avr_protocol::{
     CalibrationChimeRequest, CalibrationLipSyncChirpPayload, CalibrationRevertResponse,
     CalibrationSweepStartRequest, CalibrationSweepUploadResponse, ClockPingOkPayload,
     ClockPingRequest, DecoderFallbackPayload, HelloOkPayload, HelloRequest, HttpErrorResponse,
-    MaStateChangedPayload, PairClaimRequest, PairClaimResponse, PairPinResponse,
+    LocalOutputsDiscoverResponse, MaStateChangedPayload, PairClaimRequest, PairClaimResponse,
+    PairPinResponse,
     PlaybackLoadRequest, PlaybackPauseRequest, PlaybackReadyOkPayload, PlaybackReadyRequest,
     PlaybackResyncRequiredPayload, PlaybackStallRequest, PlaybackVideoTimingPayload,
     RoomControlsUpdateRequest, RoomProfileResponse, RoomProfileUpdatedPayload,
@@ -230,6 +231,10 @@ fn all_spec0_manifest_fixtures_roundtrip_and_validate() {
             }
             "room_controls_req" => {
                 let _: RoomControlsUpdateRequest = serde_json::from_value(payload_val).unwrap();
+                None
+            }
+            "local_outputs_discover_ok" => {
+                let _: LocalOutputsDiscoverResponse = serde_json::from_value(payload_val).unwrap();
                 None
             }
             "rpc_error" => {

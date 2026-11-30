@@ -1,9 +1,13 @@
 pub mod calibration_audio;
 pub mod calibration_tier1;
 pub mod calibration_tier2;
+pub mod bitstream;
 pub mod config;
 pub mod dsp;
 pub mod eac3_joc;
+pub mod hdmi_cec;
+pub mod hdmi_eld;
+pub mod hdmi_routing;
 pub mod ingest;
 pub mod local_alsa;
 pub mod ma_bridge;

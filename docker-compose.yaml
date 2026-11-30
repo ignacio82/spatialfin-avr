@@ -10,8 +10,11 @@ services:
     user: "1000:1000"
     group_add:
       - "${SPATIALFIN_AUDIO_GID:-29}"
+      # Uncomment below to grant optional HDMI-CEC (/dev/cec0) control access:
+      # - "${SPATIALFIN_VIDEO_GID:-44}"
     devices:
       - "/dev/snd:/dev/snd"
+      # - "/dev/cec0:/dev/cec0"
     cap_drop:
       - ALL
     environment:
@@ -30,6 +33,8 @@ services:
       SPATIALFIN_AVR_TLS_KEY: "${SPATIALFIN_AVR_TLS_KEY:-}"
       SPATIALFIN_AVR_DISABLE_HTTP: "${SPATIALFIN_AVR_DISABLE_HTTP:-false}"
       SPATIALFIN_AVR_DISABLE_EAC3_JOC: "${SPATIALFIN_AVR_DISABLE_EAC3_JOC:-false}"
+      SPATIALFIN_AVR_CEC_DEVICE: "${SPATIALFIN_AVR_CEC_DEVICE:-}"
+      SPATIALFIN_AVR_DISABLE_BITSTREAM_EDITS: "${SPATIALFIN_AVR_DISABLE_BITSTREAM_EDITS:-}"
       SPATIALFIN_AVR_CORS_ORIGINS: "${SPATIALFIN_AVR_CORS_ORIGINS:-}"
       RUST_LOG: "info"
     volumes:

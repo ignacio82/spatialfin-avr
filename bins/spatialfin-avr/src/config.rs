@@ -23,6 +23,8 @@ pub struct AvrConfig {
     pub sendspin_ws_targets: Vec<SendspinWsEndpointConfig>,
     pub music_assistant: Option<MusicAssistantClientConfig>,
     pub disable_eac3_joc: bool,
+    pub cec_device: Option<PathBuf>,
+    pub disable_bitstream_edits: String,
 }
 
 /// Parses `SPATIALFIN_AVR_SENDSPIN_WS_TARGETS` formatted as
@@ -141,6 +143,13 @@ impl AvrConfig {
         let disable_eac3_joc = std::env::var("SPATIALFIN_AVR_DISABLE_EAC3_JOC")
             .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
             .unwrap_or(false);
+        let cec_device = std::env::var("SPATIALFIN_AVR_CEC_DEVICE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let disable_bitstream_edits = std::env::var("SPATIALFIN_AVR_DISABLE_BITSTREAM_EDITS")
+            .unwrap_or_default();
 
         Self {
             port,
@@ -160,6 +169,8 @@ impl AvrConfig {
             sendspin_ws_targets,
             music_assistant,
             disable_eac3_joc,
+            cec_device,
+            disable_bitstream_edits,
         }
     }
 

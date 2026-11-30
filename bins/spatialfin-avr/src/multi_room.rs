@@ -1,3 +1,4 @@
+use crate::bitstream::{detect_stream_object_audio, parse_allow_discrete_edits};
 use crate::calibration_audio::{
     build_sweep_signals, generate_bandlimited_pink_noise_signal, generate_chime_signal,
     generate_lipsync_chirp_signal, generate_pink_noise_signal, resolve_target_role,
@@ -12,9 +13,19 @@ use crate::dsp::{
     compute_causal_launch, compute_logical_crossovers, compute_room_timing_delays, RoomEqProfile,
     TheaterDspEngine, UpmixMode, VideoDriftController,
 };
+use crate::hdmi_cec::{CecStepOutcome, HdmiCecVolumeBridge, VolumeControlMode};
+use crate::hdmi_routing::{
+    decide_hdmi_output_route, is_single_hdmi_room, normalize_stream_codec, HdmiOutputPolicy,
+    HdmiRouteDecision, HdmiRouteInput, HdmiRouteMode, StreamProbeResult,
+};
+use crate::ingest::{
+    open_audio_source_stream_blocking, AudioSourceStream, RangeReaderConfig,
+    DEFAULT_RANGE_SKIP_THRESHOLD_BYTES,
+};
 use crate::local_alsa::{
-    discover_local_alsa_outputs, probe_local_alsa_chime, LocalAlsaOutputConfig,
-    LocalAlsaOutputManager, DEFAULT_LOCAL_ALSA_HW_DELAY_US,
+    discover_local_alsa_outputs, lookup_cached_device, probe_local_alsa_chime,
+    LocalAlsaOutputConfig, LocalAlsaOutputManager, LocalAlsaOutputMode,
+    DEFAULT_LOCAL_ALSA_HW_DELAY_US,
 };
 use crate::ma_bridge::{
     normalized_ma_origin, pause_matching_ma_players, resume_ma_players, MaConfigSource,
@@ -41,12 +52,13 @@ use avr_protocol::http::{
 };
 use avr_protocol::ssrf::{validate_stream_url_syntax, SsrfPolicy};
 use avr_protocol::{
-    advertised_codecs, clock_boottime_us, AvrStatusResponse, CalibrationApplyRequest,
-    CalibrationApplyResponse, CalibrationBundleResponse, CalibrationCenterSnapOkPayload,
-    CalibrationCenterSnapPayload, CalibrationChimeRequest, CalibrationLipSyncChirpOkPayload,
-    CalibrationLipSyncChirpPayload, CalibrationRevertResponse, CalibrationSweepAbortResponse,
-    CalibrationSweepStartRequest, CalibrationSweepStartResponse, CalibrationSweepUploadResponse,
-    CreateRoomRequest, DeleteRoomResponse, HelloOkPayload, LocalOutputPairRequest,
+    advertised_codecs, clock_boottime_us, validate_cec_step, validate_hdmi_output_mode,
+    AvrStatusResponse, CalibrationApplyRequest, CalibrationApplyResponse,
+    CalibrationBundleResponse, CalibrationCenterSnapOkPayload, CalibrationCenterSnapPayload,
+    CalibrationChimeRequest, CalibrationLipSyncChirpOkPayload, CalibrationLipSyncChirpPayload,
+    CalibrationRevertResponse, CalibrationSweepAbortResponse, CalibrationSweepStartRequest,
+    CalibrationSweepStartResponse, CalibrationSweepUploadResponse, CreateRoomRequest,
+    DeleteRoomResponse, HelloOkPayload, HelloRequest, LocalOutputPairRequest,
     LocalOutputProbeChimeRequest, LocalOutputsDiscoverResponse, MusicAssistantSettingsRequest,
     MusicAssistantSettingsResponse, NoiseEndpointProvisionRequest, NoiseEndpointProvisionResponse,
     PairedSpeakerEndpointInfo, PlaybackLoadOkPayload, PlaybackLoadRequest, PlaybackPauseOkPayload,
@@ -66,6 +78,8 @@ use avr_protocol::{
 use axum::http::StatusCode;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Mutex, RwLock};
@@ -122,7 +136,11 @@ pub struct SharedServerState {
     pub claims: Arc<ResourceClaimRegistry>,
     pub noise_hub_map: Arc<std::sync::RwLock<HashMap<String, SendspinLiveHub>>>,
     pub music_assistant: Arc<RwLock<RuntimeMusicAssistantState>>,
-    pub disable_eac3_joc: std::sync::atomic::AtomicBool,
+    pub disable_eac3_joc: AtomicBool,
+    pub default_cec_device: std::sync::RwLock<Option<PathBuf>>,
+    pub disable_bitstream_edits: std::sync::RwLock<String>,
+    pub client_bitstream_aware: std::sync::RwLock<HashMap<String, bool>>,
+    pub total_room_count: std::sync::atomic::AtomicUsize,
 }
 
 impl SharedServerState {
@@ -186,6 +204,8 @@ impl SharedServerState {
     }
 }
 
+type TrackProbeKey = (String, Option<String>, i32);
+
 struct ActiveCinemaSession {
     session_id: String,
     _owner_client_id: String,
@@ -194,11 +214,20 @@ struct ActiveCinemaSession {
     source_codec: String,
     audio_stream_index: i32,
     stream_url: String,
+    media_source_id: Option<String>,
     jellyfin_token: Option<RedactedSecret>,
     target_pts_us: i64,
     last_heartbeat: Instant,
     paused_since: Option<Instant>,
     fallback_broadcast_sent: bool,
+    client_hdmi_bitstream_aware: bool,
+    bitstream_codec: Option<String>,
+    hdmi_route_reason: Option<String>,
+    bitstream_failed_for_session: bool,
+    cached_track_probe: Option<(TrackProbeKey, StreamProbeResult)>,
+    force_fallback_flag: Arc<AtomicBool>,
+    launched_decode_chain: Option<String>,
+    fallback_from_chain: Option<String>,
 }
 
 struct RoomInner {
@@ -221,6 +250,7 @@ struct RoomInner {
     master_volume: f64,
     muted: bool,
     upmix_mode: String,
+    hdmi_output_mode: HdmiOutputPolicy,
 }
 
 pub struct RoomBackend {
@@ -234,6 +264,7 @@ pub struct RoomBackend {
     shared_drift: Arc<std::sync::Mutex<VideoDriftController>>,
     visualizer_handle: Arc<VisualizerHandle>,
     visualizer_shutdown_tx: tokio::sync::watch::Sender<bool>,
+    cec_bridge: std::sync::RwLock<HdmiCecVolumeBridge>,
     inner: Arc<Mutex<RoomInner>>,
     pub ws_tx: broadcast::Sender<WsEnvelope>,
 }
@@ -246,6 +277,124 @@ fn sanitize_persisted_upmix_mode(raw: &str) -> String {
 }
 
 impl RoomBackend {
+    fn resolve_room_cec_path(
+        shared: &SharedServerState,
+        local_alsa_outputs: &[LocalAlsaOutputConfig],
+    ) -> Option<PathBuf> {
+        if let Some(p) = local_alsa_outputs
+            .iter()
+            .find_map(|o| o.cec_device.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        {
+            return Some(PathBuf::from(p));
+        }
+        if shared
+            .total_room_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+            <= 1
+        {
+            return shared.default_cec_device.read().ok().and_then(|d| d.clone());
+        }
+        None
+    }
+
+    pub fn refresh_cec_bridge_with_outputs(&self, local_alsa_outputs: &[LocalAlsaOutputConfig]) {
+        let target_path = Self::resolve_room_cec_path(&self.shared, local_alsa_outputs);
+        let needs_reopen = self
+            .cec_bridge
+            .read()
+            .map(|b| b.device_path() != target_path.as_deref())
+            .unwrap_or(true);
+        if needs_reopen {
+            let new_bridge = HdmiCecVolumeBridge::open(target_path.as_deref());
+            if let Ok(mut w) = self.cec_bridge.write() {
+                *w = new_bridge;
+            }
+        }
+    }
+
+    pub fn cec_available(&self) -> bool {
+        self.cec_bridge
+            .read()
+            .map(|b| b.cec_available())
+            .unwrap_or(false)
+    }
+
+    fn effective_volume_control(&self, g: &RoomInner) -> VolumeControlMode {
+        let live_mode = self.live_renderer.read().0;
+        let is_bs = match live_mode {
+            Some("hdmi_bitstream") => true,
+            Some(_) => false,
+            None => g
+                .active_session
+                .as_ref()
+                .is_some_and(|s| s.bitstream_codec.is_some()),
+        };
+        if is_bs {
+            if self.cec_available() {
+                VolumeControlMode::Cec
+            } else {
+                VolumeControlMode::HardwareFixed
+            }
+        } else {
+            VolumeControlMode::Software
+        }
+    }
+
+    fn is_bitstream_active_locked(&self, g: &RoomInner) -> bool {
+        let live_mode = self.live_renderer.read().0;
+        match live_mode {
+            Some("hdmi_bitstream") => true,
+            Some(_) => false,
+            None => g
+                .active_session
+                .as_ref()
+                .is_some_and(|s| s.bitstream_codec.is_some()),
+        }
+    }
+
+    async fn dispatch_cec_step(&self, step: &str) -> Result<(), BackendError> {
+        if let Err(v) = validate_cec_step(step) {
+            return Err(BackendError::new(
+                StatusCode::BAD_REQUEST,
+                v.code,
+                v.message,
+            ));
+        }
+        let mode = {
+            let g = self.inner.lock().await;
+            self.effective_volume_control(&g)
+        };
+        if mode != VolumeControlMode::Cec {
+            return Err(BackendError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                format!(
+                    "cec_step is only valid when volume_control is 'cec' (currently '{}')",
+                    mode.as_str()
+                ),
+            ));
+        }
+        let bridge = self
+            .cec_bridge
+            .read()
+            .map(|b| b.clone())
+            .map_err(|_| {
+                BackendError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "CEC bridge lock poisoned",
+                )
+            })?;
+        match bridge.send_step(step.trim()).await {
+            Ok(CecStepOutcome::Sent) | Ok(CecStepOutcome::RateLimited) => Ok(()),
+            Err(e) => Err(BackendError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "cec_unavailable",
+                e,
+            )),
+        }
+    }
+
     pub fn from_record(
         mut record: PersistedRoomRecord,
         shared: Arc<SharedServerState>,
@@ -273,6 +422,7 @@ impl RoomBackend {
         let muted = record.muted;
         let eq_bypass = record.eq_bypass;
         let upmix_mode = sanitize_persisted_upmix_mode(&record.upmix_mode);
+        let hdmi_output_mode = HdmiOutputPolicy::from_str_name(&record.hdmi_output_mode);
         let parsed_upmix = UpmixMode::from_str_name(&upmix_mode);
         let crossovers = compute_logical_crossovers(&record.room_profile.speakers);
 
@@ -307,6 +457,8 @@ impl RoomBackend {
                 visualizer_shutdown_rx,
             );
         }
+        let cec_path = Self::resolve_room_cec_path(&shared, &record.local_alsa_outputs);
+        let cec_bridge = HdmiCecVolumeBridge::open(cec_path.as_deref());
 
         Arc::new(Self {
             room_id: record.room_id,
@@ -325,6 +477,7 @@ impl RoomBackend {
             shared_drift,
             visualizer_handle,
             visualizer_shutdown_tx,
+            cec_bridge: std::sync::RwLock::new(cec_bridge),
             inner: Arc::new(Mutex::new(RoomInner {
                 room_profile: record.room_profile,
                 ws_endpoints: record.ws_endpoints,
@@ -345,6 +498,7 @@ impl RoomBackend {
                 master_volume: hydrated_vol,
                 muted: hydrated_muted,
                 upmix_mode,
+                hdmi_output_mode,
             })),
             ws_tx,
         })
@@ -506,6 +660,7 @@ impl RoomBackend {
             muted: g.muted,
             eq_bypass: g.dsp.eq_bypass(),
             upmix_mode: g.upmix_mode.clone(),
+            hdmi_output_mode: g.hdmi_output_mode.as_str().to_string(),
         }
     }
 
@@ -825,13 +980,14 @@ impl RoomBackend {
                 g.ma_bridge.on_cinema_session_stop();
             } else if g.active_session.is_some() {
                 let layout = g.room_profile.layout.clone();
-                let dsp_group_delay_us = g.dsp.dsp_group_delay_us();
+                let dsp_delay_raw = g.dsp.dsp_group_delay_us();
                 let master_volume = g.master_volume;
                 let muted = g.muted;
                 let eq_bypass = g.dsp.eq_bypass();
                 let upmix_mode = g.upmix_mode.clone();
                 let ma_zone_state = g.ma_bridge.state.as_str().to_string();
                 let speakers = g.sendspin.speaker_telemetry();
+                let cec_avail = self.cec_available();
                 let s = g.active_session.as_mut().unwrap();
                 let is_truehd = s.source_codec.eq_ignore_ascii_case("truehd");
                 let is_eac3_joc = s.source_codec.eq_ignore_ascii_case("eac3-joc")
@@ -842,37 +998,57 @@ impl RoomBackend {
                 let (live_mode, active_oamd_objects, fallback_active, fallback_reason) =
                     self.live_renderer.read();
                 let renderer_mode = live_mode
-                    .unwrap_or(if is_truehd {
-                        "truehd_vbap"
-                    } else if is_eac3_joc {
-                        "eac3_joc"
-                    } else {
-                        "bed"
+                    .unwrap_or_else(|| {
+                        if s.bitstream_codec.is_some() {
+                            "hdmi_bitstream"
+                        } else if is_truehd {
+                            "truehd_vbap"
+                        } else if is_eac3_joc {
+                            "eac3_joc"
+                        } else {
+                            "bed"
+                        }
                     })
                     .to_string();
+                let is_bitstream_now = renderer_mode == "hdmi_bitstream";
                 let chain_renderer = match renderer_mode.as_str() {
+                    "hdmi_bitstream" => "iec61937-spdif",
                     "truehd_vbap" => "truehd+vbap",
                     "eac3_joc" => "eac3_joc+vbap",
                     _ => "ffmpeg-bed",
                 };
+                let to_chain = if is_bitstream_now {
+                    s.launched_decode_chain.clone().unwrap_or_else(|| {
+                        format!(
+                            "{} -> iec61937-spdif -> alsa-hdmi",
+                            s.bitstream_codec.as_deref().unwrap_or(&s.source_codec)
+                        )
+                    })
+                } else {
+                    format!("{} -> {}({}) -> rust-dsp -> sendspin", s.source_codec, chain_renderer, layout)
+                };
                 if fallback_active && !s.fallback_broadcast_sent {
                     s.fallback_broadcast_sent = true;
+                    if s.bitstream_codec.is_some() && !is_bitstream_now {
+                        s.bitstream_failed_for_session = true;
+                        s.bitstream_codec = None;
+                        if let Some(reason) = fallback_reason {
+                            s.hdmi_route_reason = Some(reason.to_string());
+                        }
+                    }
                     let from_renderer = if is_truehd {
                         "truehd+vbap"
                     } else {
                         "eac3_joc+vbap"
                     };
+                    let from_chain = s.fallback_from_chain.clone().unwrap_or_else(|| {
+                        format!("{} -> {}({}) -> rust-dsp -> sendspin", s.source_codec, from_renderer, layout)
+                    });
                     fallback_to_send = Some((
                         s.session_id.clone(),
                         avr_protocol::DecoderFallbackPayload {
-                            from_chain: format!(
-                                "{} -> {}({}) -> rust-dsp -> sendspin",
-                                s.source_codec, from_renderer, layout
-                            ),
-                            to_chain: format!(
-                                "{} -> ffmpeg-bed({}) -> rust-dsp -> sendspin",
-                                s.source_codec, layout
-                            ),
+                            from_chain,
+                            to_chain: to_chain.clone(),
                             codec_active: s.source_codec.clone(),
                             renderer_mode: renderer_mode.clone(),
                             reason: fallback_reason
@@ -881,6 +1057,24 @@ impl RoomBackend {
                         },
                     ));
                 }
+                let bitstream_codec = if is_bitstream_now {
+                    s.bitstream_codec.clone()
+                } else {
+                    None
+                };
+                let volume_control = if is_bitstream_now {
+                    if cec_avail {
+                        VolumeControlMode::Cec
+                    } else {
+                        VolumeControlMode::HardwareFixed
+                    }
+                } else {
+                    VolumeControlMode::Software
+                }
+                .as_str()
+                .to_string();
+                let dsp_group_delay_us = if is_bitstream_now { 0 } else { dsp_delay_raw };
+                let hdmi_route_reason = s.hdmi_route_reason.clone();
                 let (drift_us, ppm) = self
                     .shared_drift
                     .lock()
@@ -892,13 +1086,13 @@ impl RoomBackend {
                         state: s.state.clone(),
                         codec_active: s.source_codec.clone(),
                         renderer_mode,
-                        active_decode_chain: format!(
-                            "{} -> {}({}) -> rust-dsp -> sendspin",
-                            s.source_codec, chain_renderer, layout
-                        ),
+                        active_decode_chain: to_chain,
                         active_oamd_objects,
                         fallback_active,
                         fallback_reason: fallback_reason.map(str::to_string),
+                        bitstream_codec,
+                        volume_control,
+                        hdmi_route_reason,
                         drift_us,
                         resampler_ppm: ppm,
                         dsp_group_delay_us,
@@ -1065,6 +1259,11 @@ impl ControlPlaneBackend for RoomBackend {
                 "local_alsa_output".to_string(),
                 json!(cfg!(feature = "alsa-native")),
             );
+            caps.insert(
+                "hdmi_bitstream".to_string(),
+                json!(cfg!(feature = "alsa-native") && cfg!(feature = "ffmpeg-native")),
+            );
+            caps.insert("hdmi_cec".to_string(), json!(self.cec_available()));
             HelloOkPayload {
                 protocol_version: PROTOCOL_VERSION,
                 server_id: self.shared.server_id.clone(),
@@ -1083,9 +1282,26 @@ impl ControlPlaneBackend for RoomBackend {
         })
     }
 
+    fn on_hello(&self, req: HelloRequest) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if let Ok(mut w) = self.shared.client_bitstream_aware.write() {
+                w.insert(req.client_id, req.hdmi_bitstream_aware);
+            }
+        })
+    }
+
     fn status(&self) -> BoxFuture<'_, AvrStatusResponse> {
         Box::pin(async move {
             let g = self.inner.lock().await;
+            let hdmi_output_mode = g.hdmi_output_mode.as_str().to_string();
+            let raw_delay = g.dsp.dsp_group_delay_us();
+            let volume_control = if g.active_session.is_some() {
+                self.effective_volume_control(&g)
+            } else {
+                VolumeControlMode::Software
+            }
+            .as_str()
+            .to_string();
             let (
                 session_id,
                 state,
@@ -1095,6 +1311,9 @@ impl ControlPlaneBackend for RoomBackend {
                 active_oamd_objects,
                 fallback_active,
                 fallback_reason,
+                bitstream_codec,
+                hdmi_route_reason,
+                dsp_group_delay_us,
             ) = if let Some(ref s) = g.active_session {
                 let is_truehd = s.source_codec.eq_ignore_ascii_case("truehd");
                 let is_eac3_joc = s.source_codec.eq_ignore_ascii_case("eac3-joc")
@@ -1104,7 +1323,9 @@ impl ControlPlaneBackend for RoomBackend {
                         .load(std::sync::atomic::Ordering::Relaxed);
                 let (live_mode, oamd_objects, fb_active, fb_reason) = self.live_renderer.read();
                 let mode_str = live_mode
-                    .unwrap_or(if is_truehd {
+                    .unwrap_or(if s.bitstream_codec.is_some() {
+                        "hdmi_bitstream"
+                    } else if is_truehd {
                         "truehd_vbap"
                     } else if is_eac3_joc {
                         "eac3_joc"
@@ -1112,26 +1333,52 @@ impl ControlPlaneBackend for RoomBackend {
                         "bed"
                     })
                     .to_string();
-                let chain_renderer = match mode_str.as_str() {
-                    "truehd_vbap" => "truehd+vbap",
-                    "eac3_joc" => "eac3_joc+vbap",
-                    _ => "ffmpeg-bed",
+                let is_bs_now = mode_str == "hdmi_bitstream";
+                let chain_str = if is_bs_now {
+                    s.launched_decode_chain.clone().unwrap_or_else(|| {
+                        format!(
+                            "{} -> iec61937-spdif -> alsa-hdmi",
+                            s.bitstream_codec.as_deref().unwrap_or(&s.source_codec)
+                        )
+                    })
+                } else {
+                    let chain_renderer = match mode_str.as_str() {
+                        "truehd_vbap" => "truehd+vbap",
+                        "eac3_joc" => "eac3_joc+vbap",
+                        _ => "ffmpeg-bed",
+                    };
+                    format!(
+                        "{} -> {}({}) -> rust-dsp -> sendspin",
+                        s.source_codec, chain_renderer, g.room_profile.layout
+                    )
                 };
                 (
                     Some(s.session_id.clone()),
                     s.state.clone(),
                     Some(s.source_codec.clone()),
                     Some(mode_str),
-                    Some(format!(
-                        "{} -> {}({}) -> rust-dsp -> sendspin",
-                        s.source_codec, chain_renderer, g.room_profile.layout
-                    )),
+                    Some(chain_str),
                     oamd_objects,
                     Some(fb_active),
                     fb_reason.map(str::to_string),
+                    if is_bs_now { s.bitstream_codec.clone() } else { None },
+                    s.hdmi_route_reason.clone(),
+                    if is_bs_now { 0 } else { raw_delay },
                 )
             } else {
-                (None, "idle".to_string(), None, None, None, None, None, None)
+                (
+                    None,
+                    "idle".to_string(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    raw_delay,
+                )
             };
             let (drift_us, ppm) = self
                 .shared_drift
@@ -1147,9 +1394,13 @@ impl ControlPlaneBackend for RoomBackend {
                 active_oamd_objects,
                 fallback_active,
                 fallback_reason,
+                hdmi_output_mode,
+                bitstream_codec,
+                volume_control,
+                hdmi_route_reason,
                 drift_us,
                 resampler_ppm: ppm,
-                dsp_group_delay_us: g.dsp.dsp_group_delay_us(),
+                dsp_group_delay_us,
                 master_volume: g.master_volume,
                 muted: g.muted,
                 eq_bypass: g.dsp.eq_bypass(),
@@ -1365,6 +1616,13 @@ impl ControlPlaneBackend for RoomBackend {
                     .clone()
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "eac3".to_string());
+                let client_hdmi_bitstream_aware = self
+                    .shared
+                    .client_bitstream_aware
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&client_id).copied())
+                    .unwrap_or(false);
                 g.active_session = Some(ActiveCinemaSession {
                     session_id: session_id.clone(),
                     _owner_client_id: client_id,
@@ -1373,11 +1631,20 @@ impl ControlPlaneBackend for RoomBackend {
                     source_codec: codec_str.clone(),
                     audio_stream_index: req.audio_stream_index,
                     stream_url: req.stream_url.clone(),
+                    media_source_id: req.media_source_id,
                     jellyfin_token: req.jellyfin_token,
                     target_pts_us: req.target_pts_us,
                     last_heartbeat: Instant::now(),
                     paused_since: None,
                     fallback_broadcast_sent: false,
+                    client_hdmi_bitstream_aware,
+                    bitstream_codec: None,
+                    hdmi_route_reason: None,
+                    bitstream_failed_for_session: false,
+                    cached_track_probe: None,
+                    force_fallback_flag: Arc::new(AtomicBool::new(false)),
+                    launched_decode_chain: None,
+                    fallback_from_chain: None,
                 });
                 g.ma_bridge.on_cinema_session_start();
                 g.ma_bridge.record_remote_ma_paused(paused_ma_ids);
@@ -1512,6 +1779,9 @@ impl ControlPlaneBackend for RoomBackend {
             if let Some(url) = req.stream_url {
                 s.stream_url = url;
             }
+            if req.media_source_id.is_some() {
+                s.media_source_id = req.media_source_id;
+            }
             if let Some(codec) = req.source_codec {
                 s.source_codec = codec;
             }
@@ -1519,6 +1789,14 @@ impl ControlPlaneBackend for RoomBackend {
             if let Some(tok) = req.jellyfin_token {
                 s.jellyfin_token = Some(tok);
             }
+            s.bitstream_codec = None;
+            s.hdmi_route_reason = None;
+            s.bitstream_failed_for_session = false;
+            s.cached_track_probe = None;
+            s.launched_decode_chain = None;
+            s.fallback_from_chain = None;
+            s.force_fallback_flag
+                .store(false, std::sync::atomic::Ordering::Release);
             if let Some(p) = g.active_pipeline.take() {
                 p.stop();
             }
@@ -1538,84 +1816,515 @@ impl ControlPlaneBackend for RoomBackend {
         req: PlaybackReadyRequest,
     ) -> BoxFuture<'_, Result<PlaybackReadyOkPayload, BackendError>> {
         Box::pin(async move {
-            let mut g = self.inner.lock().await;
-            let dsp_delay_us = g.dsp.dsp_group_delay_us();
-            let layout = g.room_profile.layout.clone();
-            let Some(ref mut s) = g.active_session else {
-                return Err(BackendError::new(
-                    StatusCode::CONFLICT,
-                    "session_not_found",
-                    "No active theater session",
-                ));
-            };
-            if s.session_id != session_id {
-                return Err(BackendError::new(
-                    StatusCode::CONFLICT,
-                    "session_not_found",
-                    "Session ID mismatch",
-                ));
+            struct ReadySnapshot {
+                dsp_delay_raw: i64,
+                layout: String,
+                room_profile: RoomProfileResponse,
+                muted: bool,
+                eq_bypass: bool,
+                hdmi_policy: HdmiOutputPolicy,
+                has_active_non_flat_eq: bool,
+                ws_count: usize,
+                noise_count: usize,
+                local_outputs_pairs: Vec<(String, String)>,
+                speaker_client_ids: Vec<String>,
+                local_alsa_cfg: Option<LocalAlsaOutputConfig>,
+                stream_url: String,
+                audio_stream_index: i32,
+                source_codec: String,
+                jellyfin_token: Option<RedactedSecret>,
+                bitstream_failed_prev: bool,
+                client_hdmi_bitstream_aware: bool,
+                cached_probe: Option<StreamProbeResult>,
             }
-            if req.barrier_seq < s.barrier_seq {
-                return Err(BackendError::new(
-                    StatusCode::CONFLICT,
-                    "barrier_stale",
-                    "Stale barrier_seq rejected",
-                ));
-            }
-            s.barrier_seq = req.barrier_seq;
-            s.state = "playing".to_string();
-            s.last_heartbeat = Instant::now();
-            s.paused_since = None;
-            s.fallback_broadcast_sent = false;
-            let codec = s.source_codec.clone();
+
+            let cec_avail = self.cec_available();
             let disable_eac3_joc = self
                 .shared
                 .disable_eac3_joc
                 .load(std::sync::atomic::Ordering::Relaxed);
-            let is_truehd = codec.eq_ignore_ascii_case("truehd");
-            let is_eac3_joc = codec.eq_ignore_ascii_case("eac3-joc") && !disable_eac3_joc;
+            let disable_edits_spec = self
+                .shared
+                .disable_bitstream_edits
+                .read()
+                .map(|s| s.clone())
+                .unwrap_or_default();
 
-            if let Some(prev) = g.active_pipeline.take() {
-                prev.cancel();
-            }
-            let now_us = clock_boottime_us();
-            let (max_hw_delay_us, max_air_flight_us) = compute_room_timing_delays(&g.room_profile);
-            let (t_dac_0, t_play_avr_us, breakdown) = compute_causal_launch(
-                now_us,
-                40_000,
-                dsp_delay_us,
-                max_air_flight_us,
-                DEFAULT_SENDSPIN_BUFFER_US,
-                max_hw_delay_us,
-                40_000,
-            );
-            if let Ok(mut d) = self.shared_drift.lock() {
-                d.reset();
-                d.record_emitted(t_play_avr_us, req.actual_pts_us);
-            }
-            self.live_control.set_target_ppm(0.0);
-            self.live_renderer.reset();
-            let vis_roles: Vec<String> = g
-                .room_profile
-                .speakers
-                .iter()
-                .map(|sp| sp.role.clone())
-                .collect();
-            self.visualizer_handle.prepare_session(
-                session_id.clone(),
-                g.room_profile.room_profile_version,
-                vis_roles,
-            );
+            let snap = {
+                let mut g = self.inner.lock().await;
+                let inner = &mut *g;
+                let dsp_delay_raw = inner.dsp.dsp_group_delay_us();
+                let eq_bypass = inner.dsp.eq_bypass();
+                let layout = inner.room_profile.layout.clone();
+                let room_profile = inner.room_profile.clone();
+                let muted = inner.muted;
+                let hdmi_policy = inner.hdmi_output_mode;
+                let has_active_non_flat_eq = inner.active_eq_profile.has_active_filters();
+                let ws_count = inner.ws_endpoints.len();
+                let noise_count = inner.noise_client_ids.len();
+                let local_outputs_pairs: Vec<(String, String)> = inner
+                    .local_alsa_outputs
+                    .iter()
+                    .map(|l| (l.client_id.clone(), l.device_id.clone()))
+                    .collect();
+                let speaker_client_ids: Vec<String> = inner
+                    .room_profile
+                    .speakers
+                    .iter()
+                    .map(|sp| sp.client_id.clone())
+                    .collect();
+                let local_alsa_cfg = inner.local_alsa_outputs.first().cloned();
 
-            let launch_params = {
-                let Some(ref s) = g.active_session else {
+                let Some(ref mut s) = inner.active_session else {
                     return Err(BackendError::new(
                         StatusCode::CONFLICT,
                         "session_not_found",
                         "No active theater session",
                     ));
                 };
-                PipelineLaunchParams {
+                if s.session_id != session_id {
+                    return Err(BackendError::new(
+                        StatusCode::CONFLICT,
+                        "session_not_found",
+                        "Session ID mismatch",
+                    ));
+                }
+                if req.barrier_seq < s.barrier_seq {
+                    return Err(BackendError::new(
+                        StatusCode::CONFLICT,
+                        "barrier_stale",
+                        "Stale barrier_seq rejected",
+                    ));
+                }
+                s.barrier_seq = req.barrier_seq;
+                s.state = "playing".to_string();
+                s.last_heartbeat = Instant::now();
+                s.paused_since = None;
+                s.fallback_broadcast_sent = false;
+                s.force_fallback_flag
+                    .store(false, std::sync::atomic::Ordering::Release);
+
+                let track_key: TrackProbeKey = (
+                    s.stream_url.clone(),
+                    s.media_source_id.clone(),
+                    s.audio_stream_index,
+                );
+                let cached_probe = s
+                    .cached_track_probe
+                    .as_ref()
+                    .filter(|(k, _)| *k == track_key)
+                    .map(|(_, p)| p.clone());
+
+                let snap_out = ReadySnapshot {
+                    dsp_delay_raw,
+                    layout,
+                    room_profile,
+                    muted,
+                    eq_bypass,
+                    hdmi_policy,
+                    has_active_non_flat_eq,
+                    ws_count,
+                    noise_count,
+                    local_outputs_pairs,
+                    speaker_client_ids,
+                    local_alsa_cfg,
+                    stream_url: s.stream_url.clone(),
+                    audio_stream_index: s.audio_stream_index,
+                    source_codec: s.source_codec.clone(),
+                    jellyfin_token: s.jellyfin_token.clone(),
+                    bitstream_failed_prev: s.bitstream_failed_for_session,
+                    client_hdmi_bitstream_aware: s.client_hdmi_bitstream_aware,
+                    cached_probe,
+                };
+                if let Some(prev) = inner.active_pipeline.take() {
+                    prev.cancel();
+                }
+                snap_out
+            };
+
+            let single_dev_info = if snap.local_outputs_pairs.len() == 1
+                && snap.ws_count == 0
+                && snap.noise_count == 0
+            {
+                let (_alsa_sup, discovered) = discover_local_alsa_outputs().await;
+                let dev_id = &snap.local_outputs_pairs[0].1;
+                discovered
+                    .into_iter()
+                    .find(|d| d.device_id == *dev_id)
+                    .or_else(|| lookup_cached_device(dev_id))
+            } else {
+                None
+            };
+            let single_hdmi_room = is_single_hdmi_room(
+                snap.speaker_client_ids.iter().map(String::as_str),
+                snap.ws_count,
+                snap.noise_count,
+                &snap.local_outputs_pairs,
+                |dev_id| {
+                    single_dev_info
+                        .as_ref()
+                        .is_some_and(|d| d.device_id == dev_id && d.kind == "hdmi")
+                },
+            );
+            let eld_valid = single_dev_info.as_ref().is_some_and(|d| {
+                d.eld_monitor_name.is_some()
+                    || d.eld_max_lpcm_channels.is_some()
+                    || !d.supported_bitstream_codecs.is_empty()
+            });
+            let eld_supported_codecs = single_dev_info
+                .as_ref()
+                .map(|d| d.supported_bitstream_codecs.clone())
+                .unwrap_or_default();
+
+            let mut preopened_source: Option<Box<dyn AudioSourceStream>> = None;
+            let mut newly_probed: Option<StreamProbeResult> = None;
+            let track_probe: StreamProbeResult = if let Some(cached) = snap.cached_probe {
+                cached
+            } else if single_hdmi_room
+                && snap.hdmi_policy != HdmiOutputPolicy::PcmOnly
+                && !snap.bitstream_failed_prev
+            {
+                let rt_handle = tokio::runtime::Handle::current();
+                let open_cfg = RangeReaderConfig {
+                    url: snap.stream_url.clone(),
+                    jellyfin_token: snap.jellyfin_token.clone(),
+                    skip_threshold_bytes: DEFAULT_RANGE_SKIP_THRESHOLD_BYTES,
+                    ssrf_policy: self.shared.ssrf_policy.clone(),
+                };
+                let codec_hint = snap.source_codec.clone();
+                let start_pts = req.actual_pts_us;
+                let idx = snap.audio_stream_index;
+                let probe_res = tokio::task::spawn_blocking(move || {
+                    let mut src = open_audio_source_stream_blocking(
+                        open_cfg,
+                        codec_hint,
+                        idx,
+                        start_pts,
+                        rt_handle,
+                    )?;
+                    let initial_pkts = src.probe_initial_packets(128, 512 * 1024)?;
+                    let pkt_bytes: Vec<Vec<u8>> =
+                        initial_pkts.into_iter().map(|p| p.data).collect();
+                    let base_codec =
+                        normalize_stream_codec(src.codec_name(), src.codec_profile());
+                    let has_obj = detect_stream_object_audio(
+                        &base_codec,
+                        src.codec_profile(),
+                        &pkt_bytes,
+                    );
+                    let sr = src.sample_rate_hz();
+                    Ok::<_, String>((
+                        src,
+                        StreamProbeResult {
+                            base_codec,
+                            sample_rate_hz: sr,
+                            has_object_audio: has_obj,
+                        },
+                    ))
+                })
+                .await;
+                match probe_res {
+                    Ok(Ok((src, probe))) => {
+                        preopened_source = Some(src);
+                        newly_probed = Some(probe.clone());
+                        probe
+                    }
+                    Ok(Err(e)) => {
+                        warn!(
+                            "HDMI stream pre-probe failed ({}), defaulting to LPCM: {}",
+                            snap.stream_url, e
+                        );
+                        StreamProbeResult {
+                            base_codec: normalize_stream_codec(&snap.source_codec, -1),
+                            sample_rate_hz: BUS_SAMPLE_RATE_HZ,
+                            has_object_audio: false,
+                        }
+                    }
+                    Err(e) => {
+                        warn!("HDMI stream pre-probe join error: {}", e);
+                        StreamProbeResult {
+                            base_codec: normalize_stream_codec(&snap.source_codec, -1),
+                            sample_rate_hz: BUS_SAMPLE_RATE_HZ,
+                            has_object_audio: false,
+                        }
+                    }
+                }
+            } else {
+                StreamProbeResult {
+                    base_codec: normalize_stream_codec(&snap.source_codec, -1),
+                    sample_rate_hz: BUS_SAMPLE_RATE_HZ,
+                    has_object_audio: false,
+                }
+            };
+
+            let route_input = HdmiRouteInput {
+                policy: snap.hdmi_policy,
+                bitstream_failed_for_session: snap.bitstream_failed_prev,
+                single_hdmi_room,
+                has_active_non_flat_eq: snap.has_active_non_flat_eq,
+                eq_bypass: snap.eq_bypass,
+                muted: snap.muted,
+                cec_available: cec_avail,
+                client_hdmi_bitstream_aware: snap.client_hdmi_bitstream_aware,
+                eld_valid,
+                eld_supported_codecs,
+                stream: track_probe.clone(),
+            };
+            let mut decision = decide_hdmi_output_route(&route_input);
+
+            let (max_hw_delay_us, max_air_flight_us) =
+                compute_room_timing_delays(&snap.room_profile);
+            let local_alsa_handle = if let Some(ref cfg) = snap.local_alsa_cfg {
+                self.local_alsa.handle(&cfg.client_id).await
+            } else {
+                None
+            };
+            let clear_seq = self.live_hub.current_clear_seq();
+            let mut effective_bitstream_hw_delay_us = 0i64;
+            let mut actual_preroll_us = 0i64;
+            let mut initial_fallback_from_chain: Option<String> = None;
+            let mut initial_fallback_reason: Option<&'static str> = None;
+            let mut bitstream_failed_now = false;
+
+            if let HdmiRouteMode::HdmiBitstream(bs_codec) = decision.mode {
+                let bs_wire = bs_codec.as_wire_str();
+                let attempted_chain = format!("{bs_wire} -> iec61937-spdif -> alsa-hdmi");
+                if let Some(ref h) = local_alsa_handle {
+                    let base_hw_us = snap
+                        .local_alsa_cfg
+                        .as_ref()
+                        .map(|c| c.fixed_hw_delay_us)
+                        .unwrap_or(0);
+                    let offset_us = snap
+                        .local_alsa_cfg
+                        .as_ref()
+                        .map(|c| c.bitstream_hw_delay_offset_us)
+                        .unwrap_or(0);
+                    effective_bitstream_hw_delay_us = (base_hw_us + offset_us).max(0);
+                    let preroll_ms = snap
+                        .local_alsa_cfg
+                        .as_ref()
+                        .map(|c| c.bitstream_preroll_ms)
+                        .unwrap_or(0)
+                        .min(500) as i64;
+                    let burst_dur_us = bs_codec.alsa_config().pause_burst_duration_us.max(1_000);
+                    let raw_preroll_us = preroll_ms * 1_000;
+                    actual_preroll_us = if raw_preroll_us <= 0 {
+                        0
+                    } else {
+                        ((raw_preroll_us + burst_dur_us - 1) / burst_dur_us) * burst_dur_us
+                    };
+                    if let Err(e) = h
+                        .prepare_mode(
+                            LocalAlsaOutputMode::Bitstream(bs_codec.alsa_config()),
+                            clear_seq,
+                            Some(self.shared_drift.clone()),
+                            max_air_flight_us,
+                            effective_bitstream_hw_delay_us,
+                        )
+                        .await
+                    {
+                        warn!(
+                            "HDMI bitstream ALSA PrepareMode failed ({}), falling back to LPCM DSP: {}",
+                            bs_wire, e
+                        );
+                        let _ = h
+                            .prepare_mode(
+                                LocalAlsaOutputMode::Lpcm,
+                                clear_seq,
+                                None,
+                                max_air_flight_us,
+                                0,
+                            )
+                            .await;
+                        decision = HdmiRouteDecision {
+                            mode: HdmiRouteMode::LpcmDsp,
+                            reason: "alsa_bitstream_open_failed",
+                        };
+                        initial_fallback_from_chain = Some(attempted_chain);
+                        initial_fallback_reason = Some("alsa_bitstream_open_failed");
+                        bitstream_failed_now = true;
+                        effective_bitstream_hw_delay_us = 0;
+                        actual_preroll_us = 0;
+                    }
+                } else {
+                    warn!("HDMI bitstream selected without an active LocalAlsaHandle; falling back to LPCM DSP");
+                    decision = HdmiRouteDecision {
+                        mode: HdmiRouteMode::LpcmDsp,
+                        reason: "alsa_bitstream_open_failed",
+                    };
+                    initial_fallback_from_chain = Some(attempted_chain);
+                    initial_fallback_reason = Some("alsa_bitstream_open_failed");
+                    bitstream_failed_now = true;
+                }
+            } else if let Some(ref h) = local_alsa_handle {
+                let _ = h
+                    .prepare_mode(
+                        LocalAlsaOutputMode::Lpcm,
+                        clear_seq,
+                        None,
+                        max_air_flight_us,
+                        0,
+                    )
+                    .await;
+            }
+
+            let is_bitstream = matches!(decision.mode, HdmiRouteMode::HdmiBitstream(_));
+            let resolved_bs_codec = match decision.mode {
+                HdmiRouteMode::HdmiBitstream(c) => Some(c),
+                HdmiRouteMode::LpcmDsp => None,
+            };
+
+            let (
+                codec_str,
+                renderer_mode_str,
+                active_decode_chain_str,
+                t_play_avr_us,
+                breakdown,
+                fallback_broadcast_payload,
+            ) = {
+                let mut g = self.inner.lock().await;
+                let inner = &mut *g;
+                let vis_roles: Vec<String> = inner
+                    .room_profile
+                    .speakers
+                    .iter()
+                    .map(|sp| sp.role.clone())
+                    .collect();
+                let room_profile_snapshot = inner.room_profile.clone();
+                let eq_profile_snapshot = inner.active_eq_profile.clone();
+                let master_vol_snapshot = inner.master_volume;
+                let muted_snapshot = inner.muted;
+                let eq_bypass_snapshot = inner.dsp.eq_bypass();
+                let room_profile_version = inner.room_profile.room_profile_version;
+
+                let Some(ref mut s) = inner.active_session else {
+                    return Err(BackendError::new(
+                        StatusCode::CONFLICT,
+                        "session_not_found",
+                        "Theater session stopped during playback.ready",
+                    ));
+                };
+                if s.session_id != session_id {
+                    return Err(BackendError::new(
+                        StatusCode::CONFLICT,
+                        "session_not_found",
+                        "Session ID changed during playback.ready",
+                    ));
+                }
+                if s.barrier_seq != req.barrier_seq {
+                    return Err(BackendError::new(
+                        StatusCode::CONFLICT,
+                        "barrier_stale",
+                        "Superseded by newer playback.load / playback.ready barrier_seq",
+                    ));
+                }
+                if let Some(probed) = newly_probed {
+                    let track_key: TrackProbeKey = (
+                        s.stream_url.clone(),
+                        s.media_source_id.clone(),
+                        s.audio_stream_index,
+                    );
+                    s.cached_track_probe = Some((track_key, probed));
+                }
+
+                let codec = s.source_codec.clone();
+                let is_truehd = codec.eq_ignore_ascii_case("truehd");
+                let is_eac3_joc = codec.eq_ignore_ascii_case("eac3-joc") && !disable_eac3_joc;
+
+                let (dsp_delay_for_launch, sendspin_buf_us, uncomp_hw_us) = if is_bitstream {
+                    (
+                        0i64,
+                        DEFAULT_SENDSPIN_BUFFER_US.max(actual_preroll_us + 50_000),
+                        effective_bitstream_hw_delay_us,
+                    )
+                } else {
+                    (snap.dsp_delay_raw, DEFAULT_SENDSPIN_BUFFER_US, max_hw_delay_us)
+                };
+
+                let now_us = clock_boottime_us();
+                let (t_dac_0, t_play_avr_us, breakdown) = compute_causal_launch(
+                    now_us,
+                    40_000,
+                    dsp_delay_for_launch,
+                    max_air_flight_us,
+                    sendspin_buf_us,
+                    uncomp_hw_us,
+                    40_000,
+                );
+                if let Ok(mut d) = self.shared_drift.lock() {
+                    d.reset();
+                    d.set_bitstream_mode(is_bitstream);
+                    d.record_emitted(t_play_avr_us, req.actual_pts_us);
+                }
+                self.live_control.set_target_ppm(0.0);
+                self.live_renderer.reset();
+
+                self.visualizer_handle.prepare_session(
+                    session_id.clone(),
+                    room_profile_version,
+                    vis_roles,
+                );
+
+                let (renderer_mode_str, active_decode_chain_str) =
+                    if let Some(bs) = resolved_bs_codec {
+                        let wire = bs.as_wire_str();
+                        let chain = format!("{wire} -> iec61937-spdif -> alsa-hdmi");
+                        s.bitstream_codec = Some(wire.to_string());
+                        s.launched_decode_chain = Some(chain.clone());
+                        s.fallback_from_chain = Some(chain.clone());
+                        self.visualizer_handle.publish_static("hdmi_bitstream");
+                        self.live_renderer
+                            .update_metrics("hdmi_bitstream", None, false, None);
+                        ("hdmi_bitstream".to_string(), chain)
+                    } else {
+                        let r_mode = if is_truehd {
+                            "truehd_vbap"
+                        } else if is_eac3_joc {
+                            "eac3_joc"
+                        } else {
+                            "bed"
+                        };
+                        let r_chain = if is_truehd {
+                            "truehd+vbap"
+                        } else if is_eac3_joc {
+                            "eac3_joc+vbap"
+                        } else {
+                            "ffmpeg-bed"
+                        };
+                        s.bitstream_codec = None;
+                        s.launched_decode_chain = None;
+                        s.fallback_from_chain = None;
+                        if bitstream_failed_now {
+                            s.bitstream_failed_for_session = true;
+                        }
+                        (
+                            r_mode.to_string(),
+                            format!("{} -> {}({}) -> rust-dsp -> sendspin", codec, r_chain, snap.layout),
+                        )
+                    };
+                s.hdmi_route_reason = Some(decision.reason.to_string());
+
+                let fb_payload = if let (Some(from_chain), Some(reason)) =
+                    (initial_fallback_from_chain, initial_fallback_reason)
+                {
+                    s.fallback_broadcast_sent = true;
+                    Some(avr_protocol::DecoderFallbackPayload {
+                        from_chain,
+                        to_chain: active_decode_chain_str.clone(),
+                        codec_active: codec.clone(),
+                        renderer_mode: renderer_mode_str.clone(),
+                        reason: reason.to_string(),
+                    })
+                } else {
+                    None
+                };
+
+                let allow_discrete_edits = resolved_bs_codec
+                    .map(|bs| parse_allow_discrete_edits(&disable_edits_spec, bs))
+                    .unwrap_or(false);
+
+                let launch_params = PipelineLaunchParams {
                     stream_url: s.stream_url.clone(),
                     jellyfin_token: s.jellyfin_token.clone(),
                     audio_stream_index: s.audio_stream_index,
@@ -1623,13 +2332,13 @@ impl ControlPlaneBackend for RoomBackend {
                     start_pts_us: req.actual_pts_us,
                     t_dac_0_avr_us: t_dac_0,
                     t_play_avr_us,
-                    sendspin_buffer_us: DEFAULT_SENDSPIN_BUFFER_US,
-                    room_profile: g.room_profile.clone(),
-                    eq_profile: g.active_eq_profile.clone(),
+                    sendspin_buffer_us: sendspin_buf_us,
+                    room_profile: room_profile_snapshot,
+                    eq_profile: eq_profile_snapshot,
                     max_safe_volume: DEFAULT_MAX_SAFE_VOLUME,
-                    master_volume: g.master_volume,
-                    muted: g.muted,
-                    eq_bypass: g.dsp.eq_bypass(),
+                    master_volume: master_vol_snapshot,
+                    muted: muted_snapshot,
+                    eq_bypass: eq_bypass_snapshot,
                     ssrf_policy: self.shared.ssrf_policy.clone(),
                     live_hub: self.live_hub.clone(),
                     live_control: Some(self.live_control.clone()),
@@ -1637,12 +2346,45 @@ impl ControlPlaneBackend for RoomBackend {
                     shared_drift: Some(self.shared_drift.clone()),
                     visualizer_frame: Some(self.visualizer_handle.clone()),
                     disable_eac3_joc,
-                }
+                    preopened_source,
+                    hdmi_route: decision.mode.clone(),
+                    effective_bitstream_hw_delay_us,
+                    actual_preroll_us,
+                    max_air_flight_us,
+                    allow_discrete_edits,
+                    force_fallback_flag: Some(s.force_fallback_flag.clone()),
+                    local_alsa_handle,
+                };
+                inner.active_pipeline = Some(spawn_session_pipeline(launch_params));
+                (
+                    codec,
+                    renderer_mode_str,
+                    active_decode_chain_str,
+                    t_play_avr_us,
+                    breakdown,
+                    fb_payload,
+                )
             };
-            g.active_pipeline = Some(spawn_session_pipeline(launch_params));
+
+            if let Some(fb) = fallback_broadcast_payload {
+                self.broadcast(
+                    "decoder.fallback",
+                    Some(session_id.clone()),
+                    serde_json::to_value(fb).unwrap_or_else(|_| json!({})),
+                );
+            }
+
             info!(
-                "playback.ready room={} session_id={} barrier_seq={} actual_pts_us={} t_play_avr_us={} codec={} layout={}",
-                self.room_id, session_id, req.barrier_seq, req.actual_pts_us, t_play_avr_us, codec, layout
+                "playback.ready room={} session_id={} barrier_seq={} actual_pts_us={} t_play_avr_us={} codec={} renderer={} reason={} layout={}",
+                self.room_id,
+                session_id,
+                req.barrier_seq,
+                req.actual_pts_us,
+                t_play_avr_us,
+                codec_str,
+                renderer_mode_str,
+                decision.reason,
+                snap.layout
             );
 
             Ok(PlaybackReadyOkPayload {
@@ -1650,27 +2392,9 @@ impl ControlPlaneBackend for RoomBackend {
                 actual_pts_us: req.actual_pts_us,
                 t_play_avr_us,
                 lead_breakdown_us: breakdown,
-                codec_active: codec.clone(),
-                renderer_mode: if is_truehd {
-                    "truehd_vbap"
-                } else if is_eac3_joc {
-                    "eac3_joc"
-                } else {
-                    "bed"
-                }
-                .to_string(),
-                active_decode_chain: format!(
-                    "{} -> {}({}) -> rust-dsp -> sendspin",
-                    codec,
-                    if is_truehd {
-                        "truehd+vbap"
-                    } else if is_eac3_joc {
-                        "eac3_joc+vbap"
-                    } else {
-                        "ffmpeg-bed"
-                    },
-                    layout
-                ),
+                codec_active: codec_str,
+                renderer_mode: renderer_mode_str,
+                active_decode_chain: active_decode_chain_str,
             })
         })
     }
@@ -1788,15 +2512,40 @@ impl ControlPlaneBackend for RoomBackend {
         req: RoomSetVolumeRequest,
     ) -> BoxFuture<'_, Result<RoomSetVolumeOkPayload, BackendError>> {
         Box::pin(async move {
-            let (vol, muted, eq_bypass, upmix, muted_changed, record) = {
+            if let Some(ref step) = req.cec_step {
+                self.dispatch_cec_step(step).await?;
+                let g = self.inner.lock().await;
+                return Ok(RoomSetVolumeOkPayload {
+                    master_volume: g.master_volume,
+                    muted: g.muted,
+                });
+            }
+            let (vol, muted, eq_bypass, upmix, hdmi_mode_str, muted_changed, record) = {
                 let mut g = self.inner.lock().await;
                 let prev_muted = g.muted;
                 let (v, m) = g.dsp.set_volume(req.volume, req.muted);
                 g.master_volume = v;
                 g.muted = m;
                 self.live_control.set_volume(v, m);
+                if m
+                    && self.effective_volume_control(&g) == VolumeControlMode::HardwareFixed
+                    && self.is_bitstream_active_locked(&g)
+                {
+                    if let Some(ref s) = g.active_session {
+                        s.force_fallback_flag
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
                 let rec = self.snapshot_record(&g);
-                (v, m, g.dsp.eq_bypass(), g.upmix_mode.clone(), m != prev_muted, rec)
+                (
+                    v,
+                    m,
+                    g.dsp.eq_bypass(),
+                    g.upmix_mode.clone(),
+                    g.hdmi_output_mode.as_str().to_string(),
+                    m != prev_muted,
+                    rec,
+                )
             };
             if muted_changed {
                 self.persist_room_record(record).await;
@@ -1811,6 +2560,7 @@ impl ControlPlaneBackend for RoomBackend {
                     muted,
                     eq_bypass,
                     upmix_mode: upmix,
+                    hdmi_output_mode: hdmi_mode_str,
                 })
                 .unwrap_or_else(|_| json!({})),
             );
@@ -1826,12 +2576,24 @@ impl ControlPlaneBackend for RoomBackend {
         req: RoomSetEqBypassRequest,
     ) -> BoxFuture<'_, Result<RoomSetEqBypassOkPayload, BackendError>> {
         Box::pin(async move {
-            let (delay_us, vol, muted, upmix, record) = {
+            let (delay_us, vol, muted, upmix, hdmi_mode_str, record) = {
                 let mut g = self.inner.lock().await;
-                let d = g.dsp.set_eq_bypass(req.bypass);
+                let raw_delay = g.dsp.set_eq_bypass(req.bypass);
                 self.live_control.set_eq_bypass(req.bypass);
+                let d = if self.is_bitstream_active_locked(&g) {
+                    0
+                } else {
+                    raw_delay
+                };
                 let rec = self.snapshot_record(&g);
-                (d, g.master_volume, g.muted, g.upmix_mode.clone(), rec)
+                (
+                    d,
+                    g.master_volume,
+                    g.muted,
+                    g.upmix_mode.clone(),
+                    g.hdmi_output_mode.as_str().to_string(),
+                    rec,
+                )
             };
             self.persist_room_record(record).await;
             self.broadcast(
@@ -1842,6 +2604,7 @@ impl ControlPlaneBackend for RoomBackend {
                     muted,
                     eq_bypass: req.bypass,
                     upmix_mode: upmix,
+                    hdmi_output_mode: hdmi_mode_str,
                 })
                 .unwrap_or_else(|_| json!({})),
             );
@@ -1868,14 +2631,20 @@ impl ControlPlaneBackend for RoomBackend {
                     format!("Unsupported upmix_mode '{}'", req.mode),
                 ));
             }
-            let (vol, muted, eq_bypass, record) = {
+            let (vol, muted, eq_bypass, hdmi_mode_str, record) = {
                 let mut g = self.inner.lock().await;
                 g.upmix_mode = req.mode.clone();
                 let parsed = UpmixMode::from_str_name(&req.mode);
                 g.dsp.set_upmix_mode(parsed);
                 self.live_control.set_upmix_mode(parsed);
                 let rec = self.snapshot_record(&g);
-                (g.master_volume, g.muted, g.dsp.eq_bypass(), rec)
+                (
+                    g.master_volume,
+                    g.muted,
+                    g.dsp.eq_bypass(),
+                    g.hdmi_output_mode.as_str().to_string(),
+                    rec,
+                )
             };
             self.persist_room_record(record).await;
             self.broadcast(
@@ -1886,6 +2655,7 @@ impl ControlPlaneBackend for RoomBackend {
                     muted,
                     eq_bypass,
                     upmix_mode: req.mode.clone(),
+                    hdmi_output_mode: hdmi_mode_str,
                 })
                 .unwrap_or_else(|_| json!({})),
             );
@@ -1922,13 +2692,27 @@ impl ControlPlaneBackend for RoomBackend {
                     ));
                 }
             }
+            if let Some(ref hdmi_mode) = req.hdmi_output_mode {
+                if let Err(v) = validate_hdmi_output_mode(hdmi_mode) {
+                    return Err(BackendError::new(
+                        StatusCode::BAD_REQUEST,
+                        v.code,
+                        v.message,
+                    ));
+                }
+            }
+            if let Some(ref step) = req.cec_step {
+                self.dispatch_cec_step(step).await?;
+            }
 
-            let has_discrete_change =
-                req.muted.is_some() || req.eq_bypass.is_some() || req.upmix_mode.is_some();
+            let has_discrete_change = req.muted.is_some()
+                || req.eq_bypass.is_some()
+                || req.upmix_mode.is_some()
+                || req.hdmi_output_mode.is_some();
             let has_any_change = has_discrete_change || req.master_volume.is_some();
 
             if has_any_change {
-                let (vol, muted, eq_bypass, upmix, record) = {
+                let (vol, muted, eq_bypass, upmix, hdmi_mode_str, record) = {
                     let mut g = self.inner.lock().await;
                     if req.master_volume.is_some() || req.muted.is_some() {
                         let target_vol = req.master_volume.unwrap_or(g.master_volume);
@@ -1937,6 +2721,15 @@ impl ControlPlaneBackend for RoomBackend {
                         g.master_volume = v;
                         g.muted = m;
                         self.live_control.set_volume(v, m);
+                        if m
+                            && self.effective_volume_control(&g) == VolumeControlMode::HardwareFixed
+                            && self.is_bitstream_active_locked(&g)
+                        {
+                            if let Some(ref s) = g.active_session {
+                                s.force_fallback_flag
+                                    .store(true, std::sync::atomic::Ordering::Release);
+                            }
+                        }
                     }
                     if let Some(bypass) = req.eq_bypass {
                         g.dsp.set_eq_bypass(bypass);
@@ -1948,8 +2741,18 @@ impl ControlPlaneBackend for RoomBackend {
                         g.dsp.set_upmix_mode(parsed);
                         self.live_control.set_upmix_mode(parsed);
                     }
+                    if let Some(ref hdmi_mode) = req.hdmi_output_mode {
+                        g.hdmi_output_mode = HdmiOutputPolicy::from_str_name(hdmi_mode);
+                    }
                     let rec = self.snapshot_record(&g);
-                    (g.master_volume, g.muted, g.dsp.eq_bypass(), g.upmix_mode.clone(), rec)
+                    (
+                        g.master_volume,
+                        g.muted,
+                        g.dsp.eq_bypass(),
+                        g.upmix_mode.clone(),
+                        g.hdmi_output_mode.as_str().to_string(),
+                        rec,
+                    )
                 };
 
                 if has_discrete_change {
@@ -1966,6 +2769,7 @@ impl ControlPlaneBackend for RoomBackend {
                         muted,
                         eq_bypass,
                         upmix_mode: upmix,
+                        hdmi_output_mode: hdmi_mode_str,
                     })
                     .unwrap_or_else(|_| json!({})),
                 );
@@ -2044,6 +2848,13 @@ impl ControlPlaneBackend for RoomBackend {
         Box::pin(async move {
             let (room_profile, target_role, has_active_session) = {
                 let g = self.inner.lock().await;
+                if self.is_bitstream_active_locked(&g) {
+                    return Err(BackendError::new(
+                        StatusCode::CONFLICT,
+                        "session_busy",
+                        "Stop active HDMI bitstream playback before running speaker calibration",
+                    ));
+                }
                 let role = resolve_target_role(&g.room_profile, "FC", true)
                     .unwrap_or_else(|| "FC".to_string());
                 (g.room_profile.clone(), role, g.active_session.is_some())
@@ -2092,6 +2903,13 @@ impl ControlPlaneBackend for RoomBackend {
                         StatusCode::CONFLICT,
                         "calibration_busy",
                         "Another calibration sweep is already active",
+                    ));
+                }
+                if self.is_bitstream_active_locked(&g) {
+                    return Err(BackendError::new(
+                        StatusCode::CONFLICT,
+                        "session_busy",
+                        "Stop active HDMI bitstream playback before running lip-sync auto-calibration",
                     ));
                 }
                 if g.active_session.is_some() && req.bypass_hw_delay {
@@ -2196,6 +3014,13 @@ impl ControlPlaneBackend for RoomBackend {
 
             let (plan, resp, room_profile) = {
                 let mut g = self.inner.lock().await;
+                if self.is_bitstream_active_locked(&g) {
+                    return Err(BackendError::new(
+                        StatusCode::CONFLICT,
+                        "session_busy",
+                        "Stop active HDMI bitstream playback before starting room sweep calibration",
+                    ));
+                }
                 if g.active_sweep.is_some() {
                     return Err(BackendError::new(
                         StatusCode::CONFLICT,
@@ -2680,20 +3505,49 @@ impl ControlPlaneBackend for RoomBackend {
                 .fixed_hw_delay_us
                 .unwrap_or(DEFAULT_LOCAL_ALSA_HW_DELAY_US);
 
-            let cfg = LocalAlsaOutputConfig {
-                client_id: client_id.clone(),
-                name: name.clone(),
-                device_id: device_id.clone(),
-                roles: roles.clone(),
-                fixed_hw_delay_us,
-            };
-
             let keys_snapshot = self.shared.keys.read().await.clone();
-            let (paired_info, updated_profile, record) = {
+            let (paired_info, updated_profile, record, local_snapshot) = {
                 let mut g = self.inner.lock().await;
                 if let Some((_, cal)) = g.active_calibration_playback.take() {
                     cal.cancel();
                 }
+                let prev_loc = g
+                    .local_alsa_outputs
+                    .iter()
+                    .find(|l| l.client_id == client_id || l.device_id == device_id)
+                    .cloned();
+                let cfg = LocalAlsaOutputConfig {
+                    client_id: client_id.clone(),
+                    name: name.clone(),
+                    device_id: device_id.clone(),
+                    roles: roles.clone(),
+                    fixed_hw_delay_us,
+                    bitstream_hw_delay_offset_us: req
+                        .bitstream_hw_delay_offset_us
+                        .unwrap_or_else(|| {
+                            prev_loc
+                                .as_ref()
+                                .map(|p| p.bitstream_hw_delay_offset_us)
+                                .unwrap_or(0)
+                        }),
+                    bitstream_preroll_ms: req.bitstream_preroll_ms.unwrap_or_else(|| {
+                        prev_loc
+                            .as_ref()
+                            .map(|p| p.bitstream_preroll_ms)
+                            .unwrap_or_else(crate::local_alsa::default_bitstream_preroll_ms)
+                    }),
+                    cec_device: match req.cec_device.as_deref() {
+                        Some(raw) => {
+                            let t = raw.trim();
+                            if t.is_empty() {
+                                None
+                            } else {
+                                Some(t.to_string())
+                            }
+                        }
+                        None => prev_loc.and_then(|p| p.cec_device),
+                    },
+                };
                 g.local_alsa_outputs
                     .retain(|l| l.client_id != cfg.client_id && l.device_id != cfg.device_id);
                 g.local_alsa_outputs.push(cfg.clone());
@@ -2730,9 +3584,11 @@ impl ControlPlaneBackend for RoomBackend {
                         .unwrap_or(false),
                 };
                 let rec = self.snapshot_record(&g);
-                (paired_info, prof_clone, rec)
+                let local_snap = g.local_alsa_outputs.clone();
+                (paired_info, prof_clone, rec, local_snap)
             };
 
+            self.refresh_cec_bridge_with_outputs(&local_snapshot);
             self.persist_room_record(record).await;
             if self.inner.lock().await.active_session.is_none() {
                 self.disconnect_all_outputs().await;
@@ -2895,7 +3751,7 @@ impl ControlPlaneBackend for RoomBackend {
             }
 
             let keys_snapshot = self.shared.keys.read().await.clone();
-            let (removed, updated_profile, record) = {
+            let (removed, updated_profile, record, local_snapshot) = {
                 let mut g = self.inner.lock().await;
                 if let Some((_, cal)) = g.active_calibration_playback.take() {
                     cal.cancel();
@@ -2937,10 +3793,12 @@ impl ControlPlaneBackend for RoomBackend {
                 }
                 let prof = g.room_profile.clone();
                 let rec = self.snapshot_record(&g);
-                (removed, prof, rec)
+                let local_snap = g.local_alsa_outputs.clone();
+                (removed, prof, rec, local_snap)
             };
 
             if removed {
+                self.refresh_cec_bridge_with_outputs(&local_snapshot);
                 self.persist_room_record(record).await;
                 if let Ok(mut m) = self.shared.noise_hub_map.write() {
                     m.remove(&cid);
@@ -3106,6 +3964,7 @@ impl MultiRoomAvrBackend {
             persisted.active_room_id.clone()
         };
 
+        let total_room_count = persisted.rooms.len();
         let shared = Arc::new(SharedServerState {
             server_id: persisted.server_id.clone(),
             sendspin_port,
@@ -3118,7 +3977,11 @@ impl MultiRoomAvrBackend {
             claims: Arc::new(ResourceClaimRegistry::default()),
             noise_hub_map: Arc::new(std::sync::RwLock::new(HashMap::new())),
             music_assistant: Arc::new(RwLock::new(music_assistant)),
-            disable_eac3_joc: std::sync::atomic::AtomicBool::new(false),
+            disable_eac3_joc: AtomicBool::new(false),
+            default_cec_device: std::sync::RwLock::new(None),
+            disable_bitstream_edits: std::sync::RwLock::new(String::new()),
+            client_bitstream_aware: std::sync::RwLock::new(HashMap::new()),
+            total_room_count: std::sync::atomic::AtomicUsize::new(total_room_count),
         });
 
         let mut room_map = HashMap::new();
@@ -3165,6 +4028,34 @@ impl MultiRoomAvrBackend {
         self.shared
             .disable_eac3_joc
             .store(disable, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub async fn apply_hdmi_runtime_config(
+        &self,
+        cec_device: Option<PathBuf>,
+        disable_bitstream_edits: String,
+    ) {
+        if let Ok(mut w) = self.shared.default_cec_device.write() {
+            *w = cec_device;
+        }
+        if let Ok(mut w) = self.shared.disable_bitstream_edits.write() {
+            *w = disable_bitstream_edits;
+        }
+        self.refresh_all_room_cec_bridges().await;
+    }
+
+    async fn refresh_all_room_cec_bridges(&self) {
+        let rooms_snapshot: Vec<Arc<RoomBackend>> = {
+            let map = self.rooms.read().await;
+            map.values().cloned().collect()
+        };
+        for rb in rooms_snapshot {
+            let local_outputs = {
+                let g = rb.inner.lock().await;
+                g.local_alsa_outputs.clone()
+            };
+            rb.refresh_cec_bridge_with_outputs(&local_outputs);
+        }
     }
 
     pub async fn default_room(&self) -> Arc<RoomBackend> {
@@ -3341,6 +4232,7 @@ impl ControlPlaneBackend for MultiRoomAvrBackend {
                 muted: false,
                 eq_bypass: false,
                 upmix_mode: default_room_upmix_mode(),
+                hdmi_output_mode: avr_protocol::default_hdmi_output_mode(),
             };
             let keys_snapshot = self.shared.keys.read().await.clone();
             let rb = RoomBackend::from_record(record.clone(), self.shared.clone(), &keys_snapshot);
@@ -3348,7 +4240,11 @@ impl ControlPlaneBackend for MultiRoomAvrBackend {
             {
                 let mut map = self.rooms.write().await;
                 map.insert(room_id.clone(), rb.clone());
+                self.shared
+                    .total_room_count
+                    .store(map.len(), std::sync::atomic::Ordering::Relaxed);
             }
+            self.refresh_all_room_cec_bridges().await;
             {
                 let mut st = self.shared.persisted_state.lock().await;
                 let _ = self.shared.merge_pending_into_locked(&mut st);
@@ -3414,6 +4310,9 @@ impl ControlPlaneBackend for MultiRoomAvrBackend {
                     ));
                 }
                 map.remove(&room_id);
+                self.shared
+                    .total_room_count
+                    .store(map.len(), std::sync::atomic::Ordering::Relaxed);
                 let mut active = self.active_room_id.write().await;
                 if *active == room_id {
                     let fallback = map
@@ -3426,6 +4325,7 @@ impl ControlPlaneBackend for MultiRoomAvrBackend {
                 active.clone()
             };
             rb.shutdown_gracefully().await;
+            self.refresh_all_room_cec_bridges().await;
             {
                 let mut st = self.shared.persisted_state.lock().await;
                 let _ = self.shared.merge_pending_into_locked(&mut st);
@@ -3508,6 +4408,9 @@ impl ControlPlaneBackend for MultiRoomAvrBackend {
     // Default single-room delegation for callers without room_id
     fn info(&self) -> BoxFuture<'_, HelloOkPayload> {
         Box::pin(async move { self.default_room().await.info().await })
+    }
+    fn on_hello(&self, req: HelloRequest) -> BoxFuture<'_, ()> {
+        Box::pin(async move { self.default_room().await.on_hello(req).await })
     }
     fn status(&self) -> BoxFuture<'_, AvrStatusResponse> {
         Box::pin(async move { self.default_room().await.status().await })

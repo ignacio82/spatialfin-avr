@@ -507,6 +507,7 @@ async fn dispatch_text_frame(
             if let Err(v) = validate_hello_request(&req) {
                 return Some(rpc_err(env.id, env.session_id, v.code, v.message, false));
             }
+            backend.on_hello(req).await;
             let info = backend.info().await;
             Some(rpc_ok(
                 env.id,

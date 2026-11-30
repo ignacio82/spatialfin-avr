@@ -162,6 +162,14 @@ async fn end_to_end_jellyfin_http_through_dsp_and_noise_kkpsk2_to_sink_and_strea
         shared_drift: None,
         visualizer_frame: None,
         disable_eac3_joc: false,
+        preopened_source: None,
+        hdmi_route: spatialfin_avr::hdmi_routing::HdmiRouteMode::LpcmDsp,
+        effective_bitstream_hw_delay_us: 0,
+        actual_preroll_us: 0,
+        max_air_flight_us: 9_000,
+        allow_discrete_edits: false,
+        force_fallback_flag: None,
+        local_alsa_handle: None,
     });
 
     // Wait for decrypted 4-ch PCM frames to populate SinkJitterBuffer

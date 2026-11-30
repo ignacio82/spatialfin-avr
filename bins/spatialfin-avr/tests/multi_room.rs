@@ -203,6 +203,9 @@ async fn multi_room_migration_crud_outputs_and_http_room_header_routing() {
                 "SR".into(),
             ],
             fixed_hw_delay_us: Some(12_000),
+            bitstream_hw_delay_offset_us: None,
+            bitstream_preroll_ms: None,
+            cec_device: None,
         })
         .await
         .unwrap();
@@ -370,6 +373,8 @@ async fn phase_a_room_persistence_shutdown_flush_and_crossover_propagation() {
             muted: Some(true),
             eq_bypass: Some(true),
             upmix_mode: Some("all_channel_stereo".to_string()),
+            hdmi_output_mode: None,
+            cec_step: None,
         })
         .await
         .unwrap();
@@ -408,6 +413,7 @@ async fn phase_a_room_persistence_shutdown_flush_and_crossover_propagation() {
         .set_volume(RoomSetVolumeRequest {
             volume: 0.42,
             muted: true,
+            cec_step: None,
         })
         .await
         .unwrap();
@@ -996,6 +1002,301 @@ async fn phase2_level_match_validation_session_busy_and_unified_trim_authority()
         "expected revert_calibration to restore -6.0 dB (after_apply was {}), got {}",
         after_apply.speakers[0].trim_db,
         after_revert.speakers[0].trim_db
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn hdmi_output_mode_persists_preserves_local_output_bitstream_fields_and_gates_cec() {
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp_dir = std::env::temp_dir().join(format!("spatialfin-avr-hdmi-multi-{}", uniq));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let storage = AvrStorage::open(tmp_dir.clone()).unwrap();
+    let mut persisted = storage.load_or_init_state("HDMI Multi Room").unwrap();
+    let keys = Arc::new(RwLock::new(storage.load_or_init_sendspin_keys().unwrap()));
+    storage
+        .ensure_rooms_initialized(&mut persisted, &*keys.read().await, &[])
+        .unwrap();
+
+    let ssrf = SsrfPolicy {
+        self_listen_port: 1986,
+        allow_loopback_jellyfin: false,
+        allowed_origins: vec![],
+    };
+
+    let backend = MultiRoomAvrBackend::new(storage, persisted, keys, ssrf, 0, &[]).unwrap();
+    backend
+        .apply_hdmi_runtime_config(None, "eac3-joc".to_string())
+        .await;
+    let room = backend.default_room().await;
+    let mut rx = room.ws_tx.subscribe();
+
+    // 1. Hello propagation records client bitstream capability
+    backend
+        .on_hello(avr_protocol::HelloRequest {
+            client_id: "xr-client-1".into(),
+            client_name: "Galaxy XR".into(),
+            form_factor: "xr".into(),
+            app_version: "2.7.75".into(),
+            min_protocol_version: 1,
+            max_protocol_version: 1,
+            hdmi_bitstream_aware: true,
+        })
+        .await;
+
+    // 2. Pair a local output with explicit bitstream offset / preroll / cec_device
+    room.pair_local_output(LocalOutputPairRequest {
+        device_id: "plughw:0,3".into(),
+        client_id: Some("hdmi-main".into()),
+        name: Some("HDMI Main".into()),
+        roles: vec![
+            "FL".into(),
+            "FR".into(),
+            "FC".into(),
+            "LFE1".into(),
+            "SL".into(),
+            "SR".into(),
+        ],
+        fixed_hw_delay_us: Some(25_000),
+        bitstream_hw_delay_offset_us: Some(45_000),
+        bitstream_preroll_ms: Some(80),
+        cec_device: Some("/dev/cec-nonexistent".into()),
+    })
+    .await
+    .expect("pair_local_output must succeed");
+
+    // Re-pairing omitting optional bitstream/CEC fields must preserve them cleanly
+    room.pair_local_output(LocalOutputPairRequest {
+        device_id: "plughw:0,3".into(),
+        client_id: Some("hdmi-main".into()),
+        name: Some("HDMI Main Renamed".into()),
+        roles: vec![
+            "FL".into(),
+            "FR".into(),
+            "FC".into(),
+            "LFE1".into(),
+            "SL".into(),
+            "SR".into(),
+        ],
+        fixed_hw_delay_us: Some(28_000),
+        bitstream_hw_delay_offset_us: None,
+        bitstream_preroll_ms: None,
+        cec_device: None,
+    })
+    .await
+    .expect("re-pair preserving optional fields must succeed");
+
+    // 3. Valid & invalid hdmi_output_mode via update_room_controls + room.state_changed broadcast
+    let bad = room
+        .update_room_controls(avr_protocol::RoomControlsUpdateRequest {
+            master_volume: None,
+            muted: None,
+            eq_bypass: None,
+            upmix_mode: None,
+            hdmi_output_mode: Some("bitstream_invalid".into()),
+            cec_step: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad.code, "invalid_request");
+
+    let st = room
+        .update_room_controls(avr_protocol::RoomControlsUpdateRequest {
+            master_volume: None,
+            muted: None,
+            eq_bypass: None,
+            upmix_mode: None,
+            hdmi_output_mode: Some("prefer_bitstream".into()),
+            cec_step: None,
+        })
+        .await
+        .expect("prefer_bitstream update must succeed");
+    assert_eq!(st.hdmi_output_mode, "prefer_bitstream");
+    assert_eq!(st.volume_control, "software");
+
+    let mut saw_mode_broadcast = false;
+    while let Ok(env) = rx.try_recv() {
+        if env.msg_type == "room.state_changed" {
+            if env.payload.get("hdmi_output_mode").and_then(|v| v.as_str())
+                == Some("prefer_bitstream")
+            {
+                saw_mode_broadcast = true;
+            }
+        }
+    }
+    assert!(
+        saw_mode_broadcast,
+        "room.state_changed must carry updated hdmi_output_mode"
+    );
+
+    // 4. cec_step rejects outside active 'cec' volume_control mode (both HTTP and WS RPC paths)
+    let err_ctrl = room
+        .update_room_controls(avr_protocol::RoomControlsUpdateRequest {
+            master_volume: None,
+            muted: None,
+            eq_bypass: None,
+            upmix_mode: None,
+            hdmi_output_mode: None,
+            cec_step: Some("volume_up".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_ctrl.code, "invalid_request");
+
+    let err_vol = room
+        .set_volume(avr_protocol::RoomSetVolumeRequest {
+            volume: 0.0,
+            muted: false,
+            cec_step: Some("mute_toggle".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_vol.code, "invalid_request");
+
+    // 5. EQ bypass stays delay-invariant (0 us for IIR-only profiles)
+    let eq_before = room.status().await.dsp_group_delay_us;
+    let eq_ok = room
+        .set_eq_bypass(avr_protocol::RoomSetEqBypassRequest { bypass: true })
+        .await
+        .expect("set_eq_bypass must succeed");
+    assert_eq!(eq_ok.dsp_group_delay_us, eq_before);
+
+    // 6. Restart reload preserves hdmi_output_mode & preserved local output bitstream fields
+    backend.shutdown_all().await;
+    drop(room);
+    drop(backend);
+
+    let storage2 = AvrStorage::open(tmp_dir.clone()).unwrap();
+    let persisted2 = storage2.load_or_init_state("HDMI Multi Room").unwrap();
+    let r = &persisted2.rooms[0];
+    assert_eq!(r.hdmi_output_mode, "prefer_bitstream");
+    assert_eq!(r.local_alsa_outputs.len(), 1);
+    assert_eq!(r.local_alsa_outputs[0].fixed_hw_delay_us, 28_000);
+    assert_eq!(r.local_alsa_outputs[0].bitstream_hw_delay_offset_us, 45_000);
+    assert_eq!(r.local_alsa_outputs[0].bitstream_preroll_ms, 80);
+    assert_eq!(
+        r.local_alsa_outputs[0].cec_device.as_deref(),
+        Some("/dev/cec-nonexistent")
+    );
+
+    let keys2 = Arc::new(RwLock::new(storage2.load_or_init_sendspin_keys().unwrap()));
+    let ssrf2 = SsrfPolicy {
+        self_listen_port: 1986,
+        allow_loopback_jellyfin: false,
+        allowed_origins: vec![],
+    };
+    let backend2 = MultiRoomAvrBackend::new(storage2, persisted2, keys2, ssrf2, 0, &[]).unwrap();
+    assert_eq!(
+        backend2.default_room().await.status().await.hdmi_output_mode,
+        "prefer_bitstream"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn legacy_avr_state_json_migrates_hdmi_defaults_and_causal_launch_accounts_for_bitstream_delay() {
+    use spatialfin_avr::dsp::compute_causal_launch;
+
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp_dir = std::env::temp_dir().join(format!("spatialfin-avr-legacy-hdmi-{}", uniq));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let storage = AvrStorage::open(tmp_dir.clone()).unwrap();
+
+    // Build a realistic pre-HDMI-bitstream avr_state.json by serializing a valid state and stripping
+    // the new HDMI fields (`hdmi_output_mode`, `bitstream_hw_delay_offset_us`, `bitstream_preroll_ms`, `cec_device`).
+    let mut seed_state = storage.load_or_init_state("Living Room").unwrap();
+    seed_state.rooms[0].local_alsa_outputs.push(
+        spatialfin_avr::local_alsa::LocalAlsaOutputConfig {
+            client_id: "alsa-hdmi-0".into(),
+            name: "Soundbar".into(),
+            device_id: "plughw:0,3".into(),
+            roles: vec![
+                "FL".into(),
+                "FR".into(),
+                "FC".into(),
+                "LFE1".into(),
+                "SL".into(),
+                "SR".into(),
+            ],
+            fixed_hw_delay_us: 20_000,
+            bitstream_hw_delay_offset_us: 0,
+            bitstream_preroll_ms: 0,
+            cec_device: None,
+        },
+    );
+    let mut legacy_json = serde_json::to_value(&seed_state).unwrap();
+    let room_obj = legacy_json["rooms"][0].as_object_mut().unwrap();
+    room_obj.remove("hdmi_output_mode");
+    let out_obj = room_obj["local_alsa_outputs"][0].as_object_mut().unwrap();
+    out_obj.remove("bitstream_hw_delay_offset_us");
+    out_obj.remove("bitstream_preroll_ms");
+    out_obj.remove("cec_device");
+    std::fs::write(
+        tmp_dir.join("avr_state.json"),
+        serde_json::to_string_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+
+    let loaded = storage.load_or_init_state("Fallback").unwrap();
+    assert_eq!(loaded.server_id, seed_state.server_id);
+    assert_eq!(loaded.rooms.len(), 1);
+    let room = &loaded.rooms[0];
+    assert_eq!(room.hdmi_output_mode, "auto");
+    assert_eq!(room.local_alsa_outputs.len(), 1);
+    let out = &room.local_alsa_outputs[0];
+    assert_eq!(out.fixed_hw_delay_us, 20_000);
+    assert_eq!(out.bitstream_hw_delay_offset_us, 0);
+    assert_eq!(out.bitstream_preroll_ms, 300);
+    assert_eq!(out.cec_device, None);
+
+    // Verify 7-param compute_causal_launch() with effective_bitstream_hw_delay_us + actual_preroll_us
+    let now_us = 10_000_000_i64;
+    let effective_bitstream_hw_delay_us = 20_000 + 65_000; // fixed_hw + bitstream_offset
+    let actual_preroll_us = 120_000_i64;
+    let sendspin_buf_us = avr_protocol::DEFAULT_SENDSPIN_BUFFER_US.max(actual_preroll_us + 50_000);
+    let (t_dac_0, t_play_avr_us, breakdown) = compute_causal_launch(
+        now_us,
+        40_000,
+        0, // dsp_group_delay_us = 0 in bitstream mode
+        9_000,
+        sendspin_buf_us,
+        effective_bitstream_hw_delay_us,
+        40_000,
+    );
+    assert_eq!(
+        t_dac_0,
+        now_us + sendspin_buf_us + effective_bitstream_hw_delay_us + 40_000
+    );
+    assert_eq!(t_play_avr_us, t_dac_0 + 9_000);
+    assert_eq!(breakdown.dsp_group_delay_us, 0);
+    assert_eq!(breakdown.max_uncompensated_hw_us, effective_bitstream_hw_delay_us);
+
+    // Large preroll (> DEFAULT_SENDSPIN_BUFFER_US - 50ms) expands sendspin_buffer_us causally
+    let large_preroll_us = 700_000_i64;
+    let expanded_buf_us = avr_protocol::DEFAULT_SENDSPIN_BUFFER_US.max(large_preroll_us + 50_000);
+    assert_eq!(expanded_buf_us, 750_000);
+    let (t_dac_large, _, breakdown_large) = compute_causal_launch(
+        now_us,
+        40_000,
+        0,
+        9_000,
+        expanded_buf_us,
+        effective_bitstream_hw_delay_us,
+        40_000,
+    );
+    assert_eq!(breakdown_large.sendspin_buffer_us, 750_000);
+    assert_eq!(
+        t_dac_large,
+        now_us + 750_000 + effective_bitstream_hw_delay_us + 40_000
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);

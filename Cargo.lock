@@ -2199,6 +2199,7 @@ name = "spatialfin-avr"
 version = "0.1.0"
 dependencies = [
  "alsa",
+ "alsa-sys",
  "avr-protocol",
  "axum",
  "axum-server",
@@ -2210,6 +2211,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hound",
+ "libc",
  "mdns-sd",
  "oamd",
  "qrcode",

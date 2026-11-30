@@ -49,6 +49,14 @@ impl BiquadF64 {
         }
     }
 
+    pub fn is_identity(self) -> bool {
+        (self.b0 - 1.0).abs() <= 1e-6
+            && self.b1.abs() <= 1e-6
+            && self.b2.abs() <= 1e-6
+            && self.a1.abs() <= 1e-6
+            && self.a2.abs() <= 1e-6
+    }
+
     pub fn lowpass_butterworth(fc_hz: f64, fs_hz: f64) -> Self {
         let w0 = 2.0 * PI * (fc_hz / fs_hz).clamp(0.0005, 0.45);
         let cos_w0 = w0.cos();
@@ -237,6 +245,36 @@ impl Default for RoomEqProfile {
     }
 }
 
+fn is_trivial_fir_taps(taps: &[f32]) -> bool {
+    if taps.is_empty() {
+        return true;
+    }
+    let mut seen_unit = false;
+    for &t in taps {
+        if (t - 1.0).abs() <= 1e-6 {
+            if seen_unit {
+                return false;
+            }
+            seen_unit = true;
+        } else if t.abs() > 1e-6 {
+            return false;
+        }
+    }
+    seen_unit
+}
+
+impl RoomEqProfile {
+    /// Returns `true` when at least one channel has a non-identity biquad or non-trivial FIR filter.
+    ///
+    /// Speaker alignment fields (`trim_db`, `polarity_invert`, `room_geom_delay_us`) are intentionally
+    /// excluded because they are part of basic speaker mapping, not tonal room correction.
+    pub fn has_active_filters(&self) -> bool {
+        self.channels.values().any(|ch| {
+            ch.biquads.iter().any(|bq| !bq.is_identity()) || !is_trivial_fir_taps(&ch.fir_taps)
+        })
+    }
+}
+
 /// Phase 2 static neighbor reroute table when a wireless surround/height speaker drops.
 pub fn static_neighbor_targets(role: &str) -> &'static [usize] {
     match role.to_ascii_uppercase().as_str() {
@@ -259,6 +297,13 @@ struct EmittedPtsPoint {
     rate_ppm: f64,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BitstreamDriftSample {
+    pub drift_us: i64,
+    pub clock_uncertainty_us: i64,
+    pub last_timing_avr_us: i64,
+}
+
 /// Emitted-PTS ring map + heavily damped slow PI drift controller (`tau >= 5–10 s`, `±100 ppm`).
 #[derive(Debug, Clone)]
 pub struct VideoDriftController {
@@ -270,6 +315,9 @@ pub struct VideoDriftController {
     resync_timestamps_us: VecDeque<i64>,
     /// PI time constant tau (seconds), default `8.0 s` (`>= 5 s` per Spec 2).
     tau_s: f64,
+    bitstream_mode: bool,
+    last_clock_uncertainty_us: i64,
+    last_timing_avr_us: i64,
 }
 
 impl Default for VideoDriftController {
@@ -282,6 +330,9 @@ impl Default for VideoDriftController {
             excessive_drift_since_us: None,
             resync_timestamps_us: VecDeque::new(),
             tau_s: 8.0,
+            bitstream_mode: false,
+            last_clock_uncertainty_us: 0,
+            last_timing_avr_us: 0,
         }
     }
 }
@@ -293,6 +344,31 @@ impl VideoDriftController {
         self.current_ppm = 0.0;
         self.last_drift_us = 0;
         self.excessive_drift_since_us = None;
+        self.last_clock_uncertainty_us = 0;
+        self.last_timing_avr_us = 0;
+    }
+
+    pub fn set_bitstream_mode(&mut self, enabled: bool) {
+        self.bitstream_mode = enabled;
+        if enabled {
+            self.integral_ppm = 0.0;
+            self.current_ppm = 0.0;
+        }
+    }
+
+    pub fn bitstream_drift_sample(&self) -> BitstreamDriftSample {
+        BitstreamDriftSample {
+            drift_us: self.last_drift_us,
+            clock_uncertainty_us: self.last_clock_uncertainty_us,
+            last_timing_avr_us: self.last_timing_avr_us,
+        }
+    }
+
+    /// Clears only transient dwell / damped cached estimate after a discrete bitstream edit;
+    /// preserves persistent `record_emitted()` ring history.
+    pub fn notify_discrete_edit(&mut self) {
+        self.excessive_drift_since_us = None;
+        self.last_drift_us = 0;
     }
 
     pub fn record_emitted(&mut self, t_mlp_avr_us: i64, media_pts_us: i64) {
@@ -341,6 +417,8 @@ impl VideoDriftController {
         now_avr_us: i64,
         dt_s: f64,
     ) -> (i64, f64, bool) {
+        self.last_clock_uncertainty_us = clock_uncertainty_us;
+        self.last_timing_avr_us = now_avr_us;
         let Some(heard_pts) = self.audio_heard_pts_us(visible_avr_us) else {
             return (0, self.current_ppm, false);
         };
@@ -373,6 +451,12 @@ impl VideoDriftController {
             }
         } else {
             self.excessive_drift_since_us = None;
+        }
+
+        if self.bitstream_mode {
+            self.integral_ppm = 0.0;
+            self.current_ppm = 0.0;
+            return (drift_us, 0.0, emit_resync);
         }
 
         if (DEADBAND_NEG_US..=DEADBAND_POS_US).contains(&drift_us) {
@@ -1423,5 +1507,46 @@ impl DriftMicroResampler {
             },
             total_consumed,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_eq_profile_has_active_filters_ignores_trims_and_delays_only() {
+        let mut eq = RoomEqProfile::default();
+        assert!(!eq.has_active_filters());
+
+        eq.channels.insert(
+            "FL".to_string(),
+            ChannelEqConfig {
+                role: "FL".to_string(),
+                biquads: vec![BiquadF64::bypass()],
+                fir_taps: vec![0.0, 1.0, 0.0],
+                trim_db: -3.5,
+                polarity_invert: true,
+                room_geom_delay_us: 4_200,
+            },
+        );
+        assert!(!eq.has_active_filters());
+
+        eq.channels.get_mut("FL").unwrap().fir_taps = vec![0.0, 0.0];
+        assert!(eq.has_active_filters());
+
+        eq.channels.get_mut("FL").unwrap().fir_taps.clear();
+        assert!(!eq.has_active_filters());
+
+        eq.channels.get_mut("FL").unwrap().biquads.push(BiquadF64 {
+            b0: 1.05,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: 0.0,
+            z2: 0.0,
+        });
+        assert!(eq.has_active_filters());
     }
 }

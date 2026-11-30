@@ -72,6 +72,8 @@ async fn self_signed_tls_persists_keypair_reuses_spki_on_san_change_and_enforces
         sendspin_ws_targets: vec![],
         music_assistant: None,
         disable_eac3_joc: false,
+        cec_device: None,
+        disable_bitstream_edits: String::new(),
     };
     assert!(prepare_tls(&half_cfg).await.is_err());
 

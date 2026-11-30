@@ -185,6 +185,8 @@ pub struct HelloRequest {
     pub app_version: String,
     pub min_protocol_version: u32,
     pub max_protocol_version: u32,
+    #[serde(default)]
+    pub hdmi_bitstream_aware: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -341,10 +343,22 @@ pub struct PlaybackResyncRequiredPayload {
     pub drift_us: i64,
 }
 
+pub fn default_hdmi_output_mode() -> String {
+    "auto".to_string()
+}
+
+pub fn default_volume_control() -> String {
+    "software".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomSetVolumeRequest {
+    #[serde(default)]
     pub volume: f64,
+    #[serde(default)]
     pub muted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cec_step: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -380,6 +394,8 @@ pub struct RoomStateChangedPayload {
     pub muted: bool,
     pub eq_bypass: bool,
     pub upmix_mode: String,
+    #[serde(default = "default_hdmi_output_mode")]
+    pub hdmi_output_mode: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -573,6 +589,12 @@ pub struct TelemetrySessionPayload {
     pub fallback_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_oamd_objects: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitstream_codec: Option<String>,
+    #[serde(default = "default_volume_control")]
+    pub volume_control: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdmi_route_reason: Option<String>,
     pub drift_us: i64,
     pub resampler_ppm: f64,
     pub dsp_group_delay_us: i64,
@@ -762,6 +784,12 @@ pub struct LocalAudioOutputDevice {
     pub in_use: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eld_monitor_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eld_max_lpcm_channels: Option<u32>,
+    #[serde(default)]
+    pub supported_bitstream_codecs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -780,6 +808,12 @@ pub struct LocalOutputPairRequest {
     pub roles: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed_hw_delay_us: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitstream_hw_delay_offset_us: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitstream_preroll_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cec_device: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -829,6 +863,14 @@ pub struct AvrStatusResponse {
     pub fallback_active: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
+    #[serde(default = "default_hdmi_output_mode")]
+    pub hdmi_output_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitstream_codec: Option<String>,
+    #[serde(default = "default_volume_control")]
+    pub volume_control: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdmi_route_reason: Option<String>,
     pub drift_us: i64,
     pub resampler_ppm: f64,
     pub dsp_group_delay_us: i64,
@@ -917,6 +959,10 @@ pub struct RoomControlsUpdateRequest {
     pub eq_bypass: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upmix_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdmi_output_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cec_step: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1301,6 +1347,39 @@ pub fn validate_roles_list(roles: &[String]) -> Result<(), ProtocolValidationErr
     Ok(())
 }
 
+pub const VALID_HDMI_OUTPUT_MODES: &[&str] = &["auto", "pcm_only", "prefer_bitstream"];
+pub const VALID_CEC_STEPS: &[&str] = &["volume_up", "volume_down", "mute_toggle"];
+
+pub fn validate_hdmi_output_mode(mode: &str) -> Result<String, ProtocolValidationError> {
+    let norm = mode.trim().to_ascii_lowercase();
+    if VALID_HDMI_OUTPUT_MODES.contains(&norm.as_str()) {
+        Ok(norm)
+    } else {
+        Err(ProtocolValidationError::new(
+            "invalid_request",
+            format!(
+                "Unsupported hdmi_output_mode '{}'; expected auto, pcm_only, or prefer_bitstream",
+                mode
+            ),
+        ))
+    }
+}
+
+pub fn validate_cec_step(step: &str) -> Result<String, ProtocolValidationError> {
+    let norm = step.trim().to_ascii_lowercase();
+    if VALID_CEC_STEPS.contains(&norm.as_str()) {
+        Ok(norm)
+    } else {
+        Err(ProtocolValidationError::new(
+            "invalid_request",
+            format!(
+                "Unsupported cec_step '{}'; expected volume_up, volume_down, or mute_toggle",
+                step
+            ),
+        ))
+    }
+}
+
 pub fn validate_local_output_pair_request(
     req: &LocalOutputPairRequest,
 ) -> Result<(), ProtocolValidationError> {
@@ -1321,6 +1400,35 @@ pub fn validate_local_output_pair_request(
             return Err(ProtocolValidationError::new(
                 "invalid_request",
                 "fixed_hw_delay_us must be between 0 and 250000 us",
+            ));
+        }
+    }
+    if let Some(offset) = req.bitstream_hw_delay_offset_us {
+        if !(-250_000..=500_000).contains(&offset) {
+            return Err(ProtocolValidationError::new(
+                "invalid_request",
+                "bitstream_hw_delay_offset_us must be between -250000 and 500000 us",
+            ));
+        }
+    }
+    if let Some(preroll) = req.bitstream_preroll_ms {
+        if preroll > 5_000 {
+            return Err(ProtocolValidationError::new(
+                "invalid_request",
+                "bitstream_preroll_ms must be between 0 and 5000 ms",
+            ));
+        }
+    }
+    if let Some(ref cec) = req.cec_device {
+        let trimmed = cec.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 128
+            || trimmed.contains("..")
+            || trimmed.chars().any(|c| c.is_control())
+        {
+            return Err(ProtocolValidationError::new(
+                "invalid_request",
+                "cec_device must be a non-empty safe device path (e.g. /dev/cec0)",
             ));
         }
     }
@@ -1390,4 +1498,39 @@ pub fn validate_noise_provision_request(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_hdmi_output_mode_accepts_canonical_and_rejects_unknown() {
+        assert_eq!(validate_hdmi_output_mode("auto").unwrap(), "auto");
+        assert_eq!(validate_hdmi_output_mode(" pcm_only ").unwrap(), "pcm_only");
+        assert_eq!(
+            validate_hdmi_output_mode("PREFER_BITSTREAM").unwrap(),
+            "prefer_bitstream"
+        );
+        let err = validate_hdmi_output_mode("dolby_only").unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+    }
+
+    #[test]
+    fn validate_cec_step_accepts_canonical_and_rejects_unknown() {
+        assert_eq!(validate_cec_step("volume_up").unwrap(), "volume_up");
+        assert_eq!(validate_cec_step("Volume_Down").unwrap(), "volume_down");
+        assert_eq!(validate_cec_step(" mute_toggle ").unwrap(), "mute_toggle");
+        let err = validate_cec_step("volume_max").unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+    }
+
+    #[test]
+    fn room_set_volume_request_defaults_when_only_cec_step_is_provided() {
+        let req: RoomSetVolumeRequest =
+            serde_json::from_str(r#"{"cec_step":"volume_up"}"#).unwrap();
+        assert_eq!(req.volume, 0.0);
+        assert!(!req.muted);
+        assert_eq!(req.cec_step.as_deref(), Some("volume_up"));
+    }
 }

@@ -160,6 +160,55 @@ impl VisualizerHandle {
     pub fn snapshot(&self) -> Option<VisualizerFrame> {
         self.frame.lock().ok().map(|g| g.clone())
     }
+
+    /// Publishes an immediate static visualizer state (e.g. `"hdmi_bitstream"`) directly into the
+    /// watch channel even when no `?visualizer=true` client is currently subscribed, so newly
+    /// opened visualizer views receive the mode immediately.
+    pub fn publish_static(&self, renderer_mode_str: &str) {
+        let mode_code = LiveRendererModeCode::from_mode_str(renderer_mode_str) as u8;
+        let frame_snapshot = {
+            let Ok(mut guard) = self.frame.lock() else {
+                return;
+            };
+            guard.renderer_mode = mode_code;
+            guard.object_count = 0;
+            guard.objects = [VisualizerObjectSlot::default(); 16];
+            guard.speakers = [VisualizerSpeakerSlot::default(); MAX_SPEAKER_SLOTS];
+            guard.clone()
+        };
+        let spk_count = (frame_snapshot.speaker_count as usize)
+            .min(frame_snapshot.speaker_roles.len())
+            .min(MAX_SPEAKER_SLOTS);
+        let speakers: Vec<VisualizerSpeakerTelemetry> = (0..spk_count)
+            .map(|i| VisualizerSpeakerTelemetry {
+                role: frame_snapshot.speaker_roles[i].clone(),
+                rms_dbfs: VISUALIZER_SILENCE_FLOOR_DBFS,
+                peak_dbfs: VISUALIZER_SILENCE_FLOOR_DBFS,
+                clipped: false,
+            })
+            .collect();
+        let payload = TelemetryVisualizerPayload {
+            renderer_mode: renderer_mode_str.to_string(),
+            room_profile_version: frame_snapshot.room_profile_version,
+            drift_us: 0,
+            resampler_ppm: 0.0,
+            objects: Vec::new(),
+            speakers,
+        };
+        if let Ok(payload_val) = serde_json::to_value(payload) {
+            let env = WsEnvelope {
+                v: PROTOCOL_VERSION,
+                msg_type: "telemetry.visualizer".to_string(),
+                id: None,
+                session_id: frame_snapshot.session_id,
+                ts_us: clock_boottime_us(),
+                payload: payload_val,
+            };
+            if let Ok(json_str) = serde_json::to_string(&env) {
+                self.send_replace(Some(Arc::new(json_str)));
+            }
+        }
+    }
 }
 
 /// Stack-allocated 10-block (100 ms) RMS, peak, and pre-limiter clip accumulator for `spatialfin-dsp-rt`.

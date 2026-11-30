@@ -385,3 +385,306 @@ async fn phase_0c_jellyfin_range_seek_and_oamd_gate() {
         mid_chunk.len()
     );
 }
+
+#[cfg(all(feature = "ffmpeg-native", feature = "alsa-native"))]
+#[tokio::test]
+#[ignore = "Phase 0D gate: requires physical HDMI soundbar/AVR on TEST_HDMI_ALSA_DEVICE (default plughw:0,3)"]
+async fn phase_0d_hdmi_bitstream_hardware_gate() {
+    use spatialfin_avr::bitstream::ffmpeg_spdif::Iec61937Packetizer;
+    use spatialfin_avr::bitstream::{build_iec61937_pause_burst, BitstreamCodecParams};
+    use spatialfin_avr::dsp::VideoDriftController;
+    use spatialfin_avr::hdmi_routing::BitstreamCodec;
+    use spatialfin_avr::local_alsa::{
+        discover_local_alsa_outputs, reset_all_fallback_iec958_pcm_mode,
+        LocalAlsaBitstreamStatus, LocalAlsaCommand, LocalAlsaOutputConfig,
+        LocalAlsaOutputManager, LocalAlsaOutputMode,
+    };
+
+    let target_dev = std::env::var("TEST_HDMI_ALSA_DEVICE").unwrap_or_else(|_| "plughw:0,3".into());
+    println!("[Gate 0D] Probing ALSA local outputs and binary CTA-861 ELD for '{}'...", target_dev);
+
+    let (alsa_supported, outputs) = discover_local_alsa_outputs().await;
+    assert!(alsa_supported, "Gate 0D: alsa_supported must be true");
+    let hdmi = outputs
+        .iter()
+        .find(|o| o.device_id == target_dev || o.device_id.ends_with(target_dev.trim_start_matches("plug")))
+        .unwrap_or_else(|| {
+            panic!(
+                "Gate 0D: target ALSA device '{}' not found in discovered outputs: {:?}",
+                target_dev,
+                outputs.iter().map(|o| &o.device_id).collect::<Vec<_>>()
+            )
+        });
+    println!(
+        "[Gate 0D] ELD discovered: device={} name='{}' monitor={:?} max_lpcm_ch={:?} codecs={:?} warn={:?}",
+        hdmi.device_id,
+        hdmi.name,
+        hdmi.eld_monitor_name,
+        hdmi.eld_max_lpcm_channels,
+        hdmi.supported_bitstream_codecs,
+        hdmi.capability_warning
+    );
+    assert!(
+        hdmi.eld_monitor_name.is_some(),
+        "Gate 0D: expected valid CTA-861 binary ELD monitor name on {}",
+        hdmi.device_id
+    );
+    assert!(
+        hdmi.eld_max_lpcm_channels.unwrap_or(0) >= 6,
+        "Gate 0D: expected >= 6-ch LPCM ELD on direct HDMI IN, got {:?}",
+        hdmi.eld_max_lpcm_channels
+    );
+    for expected in ["ac3", "eac3", "truehd", "dts", "dts-hd"] {
+        assert!(
+            hdmi.supported_bitstream_codecs.iter().any(|c| c == expected),
+            "Gate 0D: expected '{}' in ELD supported_bitstream_codecs={:?}",
+            expected,
+            hdmi.supported_bitstream_codecs
+        );
+    }
+
+    // 1. Connect LocalAlsaOutputManager in LPCM 7.1 mode
+    let hub = SendspinLiveHub::new();
+    let mgr = LocalAlsaOutputManager::new();
+    let cfg = LocalAlsaOutputConfig {
+        client_id: "phase0-hdmi-soundbar".into(),
+        name: hdmi.eld_monitor_name.clone().unwrap_or_else(|| hdmi.name.clone()),
+        device_id: hdmi.device_id.clone(),
+        roles: vec![
+            "FL".into(),
+            "FR".into(),
+            "FC".into(),
+            "LFE1".into(),
+            "SL".into(),
+            "SR".into(),
+            "BL".into(),
+            "BR".into(),
+        ],
+        fixed_hw_delay_us: 12_000,
+        bitstream_hw_delay_offset_us: 0,
+        bitstream_preroll_ms: 300,
+        cec_device: None,
+    };
+    let connected = mgr
+        .connect_all(&[cfg], &hub, Arc::new(|_, _, _| {}))
+        .await;
+    assert_eq!(connected, vec!["phase0-hdmi-soundbar".to_string()]);
+    let handle = mgr
+        .handle("phase0-hdmi-soundbar")
+        .await
+        .expect("LocalAlsaHandle expected");
+
+    // 2. Switch to E-AC-3 2-ch 192 kHz IEC 61937 bitstream (AES0=0x06, AES3=0x0E),
+    //    encode quiet -40 dBFS 5.1 E-AC-3 frames, verify PAUSE preroll + live bursts + mid-stream PAUSE + drop
+    let shared_drift = Arc::new(Mutex::new(VideoDriftController::default()));
+    {
+        let mut d = shared_drift.lock().unwrap();
+        d.set_bitstream_mode(true);
+    }
+    let eac3_cfg = BitstreamCodec::Eac3Joc.alsa_config();
+    let t0 = Instant::now();
+    handle
+        .prepare_mode(
+            LocalAlsaOutputMode::Bitstream(eac3_cfg),
+            1,
+            Some(shared_drift.clone()),
+            9_000,
+            12_000,
+        )
+        .await
+        .expect("Gate 0D: E-AC-3 2-ch 192 kHz bitstream prepare_mode failed");
+    let eac3_open_ms = t0.elapsed().as_millis();
+    assert_eq!(handle.bitstream_status(), LocalAlsaBitstreamStatus::Active);
+
+    ffmpeg_next::init().unwrap();
+    let enc_codec = ffmpeg_next::codec::encoder::find(ffmpeg_next::codec::Id::EAC3)
+        .expect("FFmpeg E-AC-3 encoder required");
+    let mut enc_ctx = ffmpeg_next::codec::context::Context::new_with_codec(enc_codec)
+        .encoder()
+        .audio()
+        .unwrap();
+    enc_ctx.set_rate(48_000);
+    enc_ctx.set_format(ffmpeg_next::format::Sample::F32(
+        ffmpeg_next::format::sample::Type::Planar,
+    ));
+    enc_ctx.set_channel_layout(ffmpeg_next::ChannelLayout::_5POINT1);
+    let mut encoder = enc_ctx.open_as(enc_codec).unwrap();
+    let frame_samples = encoder.frame_size() as usize;
+    let mut frame = ffmpeg_next::frame::Audio::new(
+        ffmpeg_next::format::Sample::F32(ffmpeg_next::format::sample::Type::Planar),
+        frame_samples,
+        ffmpeg_next::ChannelLayout::_5POINT1,
+    );
+    frame.set_rate(48_000);
+    // Very quiet -48 dBFS 440 Hz tone on FL so soundbar locks without audible loudness
+    for f in 0..frame_samples {
+        let s = 0.004_f32 * (2.0 * std::f32::consts::PI * 440.0 * f as f32 / 48_000.0).sin();
+        frame.plane_mut::<f32>(0)[f] = s;
+    }
+
+    let mut packetizer = Iec61937Packetizer::new(
+        BitstreamCodecParams {
+            codec_id_raw: 86057,
+            codec_name: "eac3".into(),
+            sample_rate_hz: 48_000,
+            channels: 6,
+            profile: -1,
+            channel_layout_u64: 0x3F,
+            extradata: Vec::new(),
+        },
+        BitstreamCodec::Eac3,
+    )
+    .expect("E-AC-3 spdif packetizer open failed");
+
+    let mut encoded_bursts: Vec<Vec<u8>> = Vec::new();
+    for idx in 0..55_i64 {
+        frame.set_pts(Some(idx * frame_samples as i64));
+        encoder.send_frame(&frame).unwrap();
+        let mut pkt = ffmpeg_next::Packet::empty();
+        while encoder.receive_packet(&mut pkt).is_ok() {
+            if let Some(data) = pkt.data() {
+                packetizer.push_packet(idx * 32_000, data).unwrap();
+                packetizer.flush().unwrap();
+                while let Some((_, burst)) = packetizer.pop_burst() {
+                    encoded_bursts.push(burst);
+                }
+            }
+        }
+    }
+    assert!(
+        encoded_bursts.len() >= 45,
+        "Expected >= 45 E-AC-3 IEC 61937 bursts, got {}",
+        encoded_bursts.len()
+    );
+
+    // 300 ms PAUSE burst preroll (10 * 32 ms = 320 ms)
+    let eac3_pause = build_iec61937_pause_burst(eac3_cfg.pause_burst_bytes);
+    let mut now_pts_us = 0_i64;
+    let start_play_us = clock_boottime_us() + 80_000;
+    for _ in 0..10 {
+        handle
+            .cmd_tx
+            .send(LocalAlsaCommand::BitstreamBurst {
+                clear_seq: 1,
+                pts_us: 0,
+                play_at_avr_us: start_play_us,
+                config: eac3_cfg,
+                iec61937_bytes: eac3_pause.clone(),
+            })
+            .await
+            .unwrap();
+    }
+    for (i, burst) in encoded_bursts.iter().enumerate() {
+        if i == 25 {
+            // Mid-stream IEC 61937-1 Type 3 PAUSE burst injection
+            handle
+                .cmd_tx
+                .send(LocalAlsaCommand::BitstreamBurst {
+                    clear_seq: 1,
+                    pts_us: now_pts_us,
+                    play_at_avr_us: 0,
+                    config: eac3_cfg,
+                    iec61937_bytes: eac3_pause.clone(),
+                })
+                .await
+                .unwrap();
+        }
+        if i == 35 {
+            // Sync-boundary access-unit drop (skip sending burst 35)
+            now_pts_us += 32_000;
+            continue;
+        }
+        handle
+            .cmd_tx
+            .send(LocalAlsaCommand::BitstreamBurst {
+                clear_seq: 1,
+                pts_us: now_pts_us,
+                play_at_avr_us: 0,
+                config: eac3_cfg,
+                iec61937_bytes: burst.clone(),
+            })
+            .await
+            .unwrap();
+        now_pts_us += 32_000;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        handle.bitstream_status(),
+        LocalAlsaBitstreamStatus::Active,
+        "Gate 0D: E-AC-3 bitstream stream failed after PAUSE burst + frame drop"
+    );
+    let eac3_heard_pts = shared_drift.lock().unwrap().audio_heard_pts_us(clock_boottime_us());
+    println!(
+        "[Gate 0D] E-AC-3 2-ch 192 kHz (AES3=0x{:02X}) OK: open={} ms, bursts={}, heard_pts_us={:?}",
+        eac3_cfg.aes3_byte,
+        eac3_open_ms,
+        encoded_bursts.len(),
+        eac3_heard_pts
+    );
+    assert!(
+        eac3_heard_pts.is_some(),
+        "Gate 0D: expected hardware-anchored snd_pcm_delay() emitted ring sample in E-AC-3 bitstream mode"
+    );
+
+    // 3. Switch to TrueHD Atmos / DTS-HD HBR 8-ch 192 kHz IEC 61937 mode (AES0=0x06, AES3=0x09)
+    let thd_cfg = BitstreamCodec::TrueHdAtmos.alsa_config();
+    {
+        let mut d = shared_drift.lock().unwrap();
+        d.reset();
+        d.set_bitstream_mode(true);
+    }
+    let t1 = Instant::now();
+    handle
+        .prepare_mode(
+            LocalAlsaOutputMode::Bitstream(thd_cfg),
+            2,
+            Some(shared_drift.clone()),
+            9_000,
+            12_000,
+        )
+        .await
+        .expect("Gate 0D: TrueHD/DTS-HD HBR 8-ch 192 kHz bitstream prepare_mode failed");
+    let hbr_open_ms = t1.elapsed().as_millis();
+    assert_eq!(handle.bitstream_status(), LocalAlsaBitstreamStatus::Active);
+
+    // Stream 15 HBR 61440-byte IEC 61937-1 Type 3 PAUSE bursts (~300 ms at 768 kHz HBR)
+    let hbr_pause = build_iec61937_pause_burst(thd_cfg.pause_burst_bytes);
+    let hbr_start_us = clock_boottime_us() + 80_000;
+    for i in 0..15_i64 {
+        handle
+            .cmd_tx
+            .send(LocalAlsaCommand::BitstreamBurst {
+                clear_seq: 2,
+                pts_us: i * thd_cfg.pause_burst_duration_us,
+                play_at_avr_us: if i == 0 { hbr_start_us } else { 0 },
+                config: thd_cfg,
+                iec61937_bytes: hbr_pause.clone(),
+            })
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        handle.bitstream_status(),
+        LocalAlsaBitstreamStatus::Active,
+        "Gate 0D: HBR 8-ch 192 kHz bitstream write failed"
+    );
+    let hbr_heard_pts = shared_drift.lock().unwrap().audio_heard_pts_us(clock_boottime_us());
+    println!(
+        "[Gate 0D] TrueHD/DTS-HD HBR 8-ch 192 kHz (AES3=0x{:02X}) OK: open={} ms, heard_pts_us={:?}",
+        thd_cfg.aes3_byte, hbr_open_ms, hbr_heard_pts
+    );
+    assert!(
+        hbr_heard_pts.is_some(),
+        "Gate 0D: expected hardware-anchored snd_pcm_delay() emitted ring sample in HBR bitstream mode"
+    );
+
+    // 4. Transition cleanly back to LPCM 7.1 and verify IEC 60958 PCM reset
+    handle
+        .prepare_mode(LocalAlsaOutputMode::Lpcm, 3, None, 9_000, 12_000)
+        .await
+        .expect("Gate 0D: transition back from HBR bitstream to LPCM failed");
+    mgr.disconnect_all().await;
+    reset_all_fallback_iec958_pcm_mode();
+    println!("[Gate 0D] Transition back to LPCM and IEC 60958 PCM reset OK");
+}

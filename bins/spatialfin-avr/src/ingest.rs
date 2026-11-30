@@ -260,6 +260,18 @@ pub mod ffmpeg_native {
     }
 }
 
+pub use crate::bitstream::BitstreamCodecParams;
+
+/// Raw demuxed compressed packet buffered for stream probing, IEC 61937 packetization,
+/// or fast mid-stream LPCM fallback without reopening the HTTP stream.
+#[derive(Debug, Clone)]
+pub struct RawCompressedPacket {
+    pub pts_us: i64,
+    pub duration_us: i64,
+    pub data: Vec<u8>,
+    pub is_major_sync: bool,
+}
+
 /// Decoded audio chunk at canonical `48 kHz` (`BUS_SAMPLE_RATE_HZ`) in interleaved `f32`,
 /// optionally carrying raw compressed TrueHD packets `(pts_us, bytes, is_major_sync)` for
 /// in-process TrueHD Atmos OAMD + 3D VBAP decoding with instant FFmpeg PCM bed fallback.
@@ -278,6 +290,26 @@ pub struct DecodedAudioChunk {
 pub trait AudioSourceStream: Send {
     fn next_chunk_48k(&mut self) -> Result<Option<DecodedAudioChunk>, String>;
     fn codec_name(&self) -> &str;
+    fn codec_profile(&self) -> i32 {
+        -1
+    }
+    fn sample_rate_hz(&self) -> u32 {
+        BUS_SAMPLE_RATE_HZ
+    }
+    fn probe_initial_packets(
+        &mut self,
+        _max_packets: usize,
+        _max_bytes: usize,
+    ) -> Result<Vec<RawCompressedPacket>, String> {
+        Ok(Vec::new())
+    }
+    fn push_front_raw_packets(&mut self, _pkts: Vec<RawCompressedPacket>) {}
+    fn next_raw_packet(&mut self) -> Result<Option<RawCompressedPacket>, String> {
+        Ok(None)
+    }
+    fn bitstream_codec_params(&self) -> Option<BitstreamCodecParams> {
+        None
+    }
 }
 
 /// Stateful streaming 48 kHz resampler handling arbitrary input frame counts without boundary clicks.
@@ -520,6 +552,10 @@ impl AudioSourceStream for WavStreamDecoder {
         &self.codec
     }
 
+    fn sample_rate_hz(&self) -> u32 {
+        self.sample_rate_hz
+    }
+
     fn next_chunk_48k(&mut self) -> Result<Option<DecodedAudioChunk>, String> {
         let bytes_per_sample = (self.bits_per_sample as usize / 8).max(1);
         let frame_bytes = bytes_per_sample * self.channels as usize;
@@ -606,11 +642,13 @@ impl AudioSourceStream for WavStreamDecoder {
 #[cfg(feature = "ffmpeg-native")]
 pub mod ffmpeg_decoder {
     use super::{
-        decide_seek_action, AudioSourceStream, DecodedAudioChunk, HttpRangeIngestClient,
-        SeekAction, StreamingResampler48k, DEFAULT_RANGE_SKIP_THRESHOLD_BYTES,
+        decide_seek_action, AudioSourceStream, BitstreamCodecParams, DecodedAudioChunk,
+        HttpRangeIngestClient, RawCompressedPacket, SeekAction, StreamingResampler48k,
+        DEFAULT_RANGE_SKIP_THRESHOLD_BYTES,
     };
     use avr_protocol::BUS_SAMPLE_RATE_HZ;
     use ffmpeg_sys_next::*;
+    use std::collections::VecDeque;
     use std::ffi::{c_char, c_int, c_void, CStr, CString};
     use std::ptr;
 
@@ -755,10 +793,15 @@ pub mod ffmpeg_decoder {
         next_pts_us: i64,
         channels: u16,
         codec_name: String,
+        codec_profile: i32,
+        source_sample_rate_hz: u32,
+        codec_params: BitstreamCodecParams,
+        replay_queue: VecDeque<RawCompressedPacket>,
         is_eac3: bool,
         resampler: Option<StreamingResampler48k>,
         pending_raw_truehd: Vec<(i64, Vec<u8>, bool)>,
         pending_raw_eac3: Vec<Vec<u8>>,
+        demux_eof: bool,
         eof_fed: bool,
         flushed: bool,
     }
@@ -966,7 +1009,32 @@ pub mod ffmpeg_decoder {
 
                 let is_eac3 = (*codecpar).codec_id == AVCodecID::AV_CODEC_ID_EAC3
                     || detected_codec.eq_ignore_ascii_case("eac3");
-                let init_channels = (*codecpar).ch_layout.nb_channels.max(1) as u16;
+                let init_channels = (*codecpar)
+                    .ch_layout
+                    .nb_channels
+                    .max((*codecpar).channels)
+                    .max(1) as u16;
+                let source_sample_rate_hz = (*codecpar).sample_rate.max(0) as u32;
+                let codec_profile = (*codecpar).profile;
+                let extradata =
+                    if !(*codecpar).extradata.is_null() && (*codecpar).extradata_size > 0 {
+                        std::slice::from_raw_parts(
+                            (*codecpar).extradata,
+                            (*codecpar).extradata_size as usize,
+                        )
+                        .to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                let codec_params = BitstreamCodecParams {
+                    codec_id_raw: (*codecpar).codec_id as u32,
+                    codec_name: detected_codec.clone(),
+                    sample_rate_hz: source_sample_rate_hz,
+                    channels: init_channels as u32,
+                    profile: codec_profile,
+                    channel_layout_u64: (*codecpar).channel_layout,
+                    extradata,
+                };
                 Ok(Self {
                     fmt_ctx,
                     avio_ctx,
@@ -981,10 +1049,15 @@ pub mod ffmpeg_decoder {
                     next_pts_us: clamped_start,
                     channels: init_channels,
                     codec_name: detected_codec,
+                    codec_profile,
+                    source_sample_rate_hz,
+                    codec_params,
+                    replay_queue: VecDeque::new(),
                     is_eac3,
                     resampler: None,
                     pending_raw_truehd: Vec::new(),
                     pending_raw_eac3: Vec::new(),
+                    demux_eof: false,
                     eof_fed: false,
                     flushed: false,
                 })
@@ -1101,11 +1174,123 @@ pub mod ffmpeg_decoder {
 
             Ok((out, ch_count as u16, sample_rate))
         }
+        unsafe fn demux_from_avformat_only(&mut self) -> Result<Option<RawCompressedPacket>, String> {
+            if self.demux_eof {
+                return Ok(None);
+            }
+            loop {
+                let rd = av_read_frame(self.fmt_ctx, self.pkt);
+                if rd == AVERROR_EOF {
+                    self.demux_eof = true;
+                    return Ok(None);
+                }
+                if rd < 0 {
+                    return Err(format!("av_read_frame error: {}", rd));
+                }
+                let is_target = (*self.pkt).stream_index == self.stream_index;
+                if !is_target {
+                    av_packet_unref(self.pkt);
+                    continue;
+                }
+                let pts_us = if (*self.pkt).pts != AV_NOPTS_VALUE {
+                    av_rescale_q(
+                        (*self.pkt).pts,
+                        self.time_base,
+                        AVRational {
+                            num: 1,
+                            den: 1_000_000,
+                        },
+                    ) - self.base_start_pts_us
+                } else if (*self.pkt).dts != AV_NOPTS_VALUE {
+                    av_rescale_q(
+                        (*self.pkt).dts,
+                        self.time_base,
+                        AVRational {
+                            num: 1,
+                            den: 1_000_000,
+                        },
+                    ) - self.base_start_pts_us
+                } else {
+                    self.next_pts_us
+                };
+                let duration_us = if (*self.pkt).duration > 0 {
+                    av_rescale_q(
+                        (*self.pkt).duration,
+                        self.time_base,
+                        AVRational {
+                            num: 1,
+                            den: 1_000_000,
+                        },
+                    )
+                } else {
+                    0
+                };
+                let data = if !(*self.pkt).data.is_null() && (*self.pkt).size > 0 {
+                    std::slice::from_raw_parts((*self.pkt).data, (*self.pkt).size as usize)
+                        .to_vec()
+                } else {
+                    Vec::new()
+                };
+                av_packet_unref(self.pkt);
+                if data.is_empty() {
+                    continue;
+                }
+                let is_major_sync = self.codec_name.eq_ignore_ascii_case("truehd")
+                    && crate::truehd_vbap::is_truehd_major_sync(&data);
+                return Ok(Some(RawCompressedPacket {
+                    pts_us,
+                    duration_us,
+                    data,
+                    is_major_sync,
+                }));
+            }
+        }
     }
 
     impl AudioSourceStream for FfmpegAudioDecoder {
         fn codec_name(&self) -> &str {
             &self.codec_name
+        }
+
+        fn codec_profile(&self) -> i32 {
+            self.codec_profile
+        }
+
+        fn sample_rate_hz(&self) -> u32 {
+            self.source_sample_rate_hz
+        }
+
+        fn bitstream_codec_params(&self) -> Option<BitstreamCodecParams> {
+            Some(self.codec_params.clone())
+        }
+
+        fn probe_initial_packets(
+            &mut self,
+            max_packets: usize,
+            max_bytes: usize,
+        ) -> Result<Vec<RawCompressedPacket>, String> {
+            let mut total_bytes: usize = self.replay_queue.iter().map(|p| p.data.len()).sum();
+            while self.replay_queue.len() < max_packets && total_bytes < max_bytes {
+                let Some(pkt) = (unsafe { self.demux_from_avformat_only()? }) else {
+                    break;
+                };
+                total_bytes = total_bytes.saturating_add(pkt.data.len());
+                self.replay_queue.push_back(pkt);
+            }
+            Ok(self.replay_queue.iter().cloned().collect())
+        }
+
+        fn push_front_raw_packets(&mut self, pkts: Vec<RawCompressedPacket>) {
+            for pkt in pkts.into_iter().rev() {
+                self.replay_queue.push_front(pkt);
+            }
+        }
+
+        fn next_raw_packet(&mut self) -> Result<Option<RawCompressedPacket>, String> {
+            if let Some(pkt) = self.replay_queue.pop_front() {
+                return Ok(Some(pkt));
+            }
+            unsafe { self.demux_from_avformat_only() }
         }
 
         fn next_chunk_48k(&mut self) -> Result<Option<DecodedAudioChunk>, String> {
@@ -1233,59 +1418,50 @@ pub mod ffmpeg_decoder {
                         return Ok(None);
                     }
 
-                    // Pull packets until one matches `stream_index` or container hits EOF
-                    loop {
-                        let rd = av_read_frame(self.fmt_ctx, self.pkt);
-                        if rd == AVERROR_EOF {
+                    match self.next_raw_packet()? {
+                        None => {
                             self.eof_fed = true;
                             let _ = avcodec_send_packet(self.codec_ctx, ptr::null());
-                            break;
                         }
-                        if rd < 0 {
-                            return Err(format!("av_read_frame error: {}", rd));
-                        }
-                        let is_target = (*self.pkt).stream_index == self.stream_index;
-                        if !is_target {
+                        Some(raw_pkt) => {
+                            if av_new_packet(self.pkt, raw_pkt.data.len() as c_int) < 0 {
+                                return Err("av_new_packet failed in next_chunk_48k".to_string());
+                            }
+                            ptr::copy_nonoverlapping(
+                                raw_pkt.data.as_ptr(),
+                                (*self.pkt).data,
+                                raw_pkt.data.len(),
+                            );
+                            (*self.pkt).stream_index = self.stream_index;
+                            let tb_pts = av_rescale_q(
+                                raw_pkt.pts_us.saturating_add(self.base_start_pts_us),
+                                AVRational {
+                                    num: 1,
+                                    den: 1_000_000,
+                                },
+                                self.time_base,
+                            );
+                            (*self.pkt).pts = tb_pts;
+                            (*self.pkt).dts = tb_pts;
+                            let tx_ret = avcodec_send_packet(self.codec_ctx, self.pkt);
                             av_packet_unref(self.pkt);
-                            continue;
-                        }
-                        if self.codec_name.eq_ignore_ascii_case("truehd")
-                            && !(*self.pkt).data.is_null()
-                            && (*self.pkt).size > 0
-                        {
-                            let raw_slice = std::slice::from_raw_parts(
-                                (*self.pkt).data,
-                                (*self.pkt).size as usize,
-                            );
-                            let pkt_pts = if (*self.pkt).pts != AV_NOPTS_VALUE {
-                                av_rescale_q(
-                                    (*self.pkt).pts,
-                                    self.time_base,
-                                    AVRational {
-                                        num: 1,
-                                        den: 1_000_000,
-                                    },
-                                ) - self.base_start_pts_us
+                            if tx_ret == eagain_neg {
+                                self.replay_queue.push_front(raw_pkt);
+                            } else if tx_ret < 0 {
+                                return Err(format!("avcodec_send_packet error: {}", tx_ret));
                             } else {
-                                self.next_pts_us
-                            };
-                            let is_major = crate::truehd_vbap::is_truehd_major_sync(raw_slice);
-                            self.pending_raw_truehd
-                                .push((pkt_pts, raw_slice.to_vec(), is_major));
+                                if self.codec_name.eq_ignore_ascii_case("truehd") {
+                                    self.pending_raw_truehd.push((
+                                        raw_pkt.pts_us,
+                                        raw_pkt.data.clone(),
+                                        raw_pkt.is_major_sync,
+                                    ));
+                                }
+                                if self.is_eac3 {
+                                    self.pending_raw_eac3.push(raw_pkt.data);
+                                }
+                            }
                         }
-                        if self.is_eac3 && !(*self.pkt).data.is_null() && (*self.pkt).size > 0 {
-                            let raw_slice = std::slice::from_raw_parts(
-                                (*self.pkt).data,
-                                (*self.pkt).size as usize,
-                            );
-                            self.pending_raw_eac3.push(raw_slice.to_vec());
-                        }
-                        let tx_ret = avcodec_send_packet(self.codec_ctx, self.pkt);
-                        av_packet_unref(self.pkt);
-                        if tx_ret < 0 && tx_ret != eagain_neg {
-                            return Err(format!("avcodec_send_packet error: {}", tx_ret));
-                        }
-                        break;
                     }
                 }
             }

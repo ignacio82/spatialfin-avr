@@ -1122,15 +1122,23 @@
               </svg>
               <span id="telemetry-ppm-readout" class="sparkline-ppm">0.0 ppm</span>
             </span>
+            <span id="telemetry-route-pill" class="pill" hidden></span>
             <span id="telemetry-fallback-pill" class="pill warn" hidden></span>
           </div>
 
           <div class="control-strip" id="room-controls-strip" aria-label="Live room controls">
-            <div class="volume-control">
+            <div class="volume-control" id="ctrl-software-volume-wrap">
               <label for="ctrl-volume" style="font-size: 12px; font-weight: 600; color: var(--text-muted);">Volume</label>
               <input id="ctrl-volume" type="range" min="0" max="100" step="1" value="75" aria-label="Master volume percentage">
               <output id="ctrl-volume-val" class="volume-readout" for="ctrl-volume">75%</output>
             </div>
+            <div class="volume-control" id="ctrl-cec-volume-wrap" hidden>
+              <span style="font-size: 12px; font-weight: 600; color: var(--text-muted);">Soundbar CEC</span>
+              <button id="ctrl-cec-down" type="button" class="btn btn-sm" aria-label="CEC volume down">Vol −</button>
+              <button id="ctrl-cec-up" type="button" class="btn btn-sm" aria-label="CEC volume up">Vol +</button>
+              <button id="ctrl-cec-mute" type="button" class="btn btn-sm" aria-label="CEC mute toggle">Mute Toggle</button>
+            </div>
+            <span id="ctrl-volume-fixed-note" class="pill" hidden>Hardware Volume (Soundbar Remote)</span>
             <button id="ctrl-mute" type="button" class="btn btn-sm" aria-pressed="false">Mute</button>
             <button id="ctrl-eq-bypass" type="button" class="btn btn-sm" aria-pressed="false">EQ Bypass</button>
             <div class="field" style="gap: 2px;">
@@ -1140,6 +1148,14 @@
                 <option value="all_channel_stereo">All-Channel Stereo</option>
                 <option value="dts_height_upmix">DTS Height Upmix</option>
                 <option value="neural_height">Neural Height</option>
+              </select>
+            </div>
+            <div class="field" style="gap: 2px;">
+              <label for="ctrl-hdmi-mode">HDMI Output Mode</label>
+              <select id="ctrl-hdmi-mode" class="input" style="min-block-size: 32px; padding: 4px 10px;">
+                <option value="auto">Auto (Atmos / DTS:X Bitstream + LPCM EQ)</option>
+                <option value="pcm_only">LPCM Only (24-bit DSP / Room EQ)</option>
+                <option value="prefer_bitstream">Prefer Bitstream (IEC 61937)</option>
               </select>
             </div>
           </div>
@@ -1179,6 +1195,7 @@
             Room profile was modified elsewhere (412 Precondition Failed).
             <button id="btn-fp-reload" type="button" class="btn btn-sm" style="margin-inline-start: 8px;">Reload Latest Profile</button>
           </div>
+          <div id="vis-bypass-note" class="warn-banner-inline" hidden>HDMI Bitstream — DSP &amp; VU Bypassed</div>
           <div id="floorplan-wrap" class="floorplan-shell"></div>
           <div id="fp-inspector" class="fp-inspector" hidden>
             <div class="field" style="grid-column: 1 / -1;">
@@ -1785,6 +1802,8 @@
         if (sparkWrap) sparkWrap.hidden = true;
         const sparkLine = $('drift-sparkline-line');
         if (sparkLine) sparkLine.setAttribute('points', '');
+        const visBypass = $('vis-bypass-note');
+        if (visBypass) visBypass.hidden = true;
       }
 
       function disconnectVisualizer(resetRetry = true) {
@@ -1952,6 +1971,9 @@
 
       function handleVisualizerPayload(payload) {
         const v = state.vis;
+        const isBsVis = payload.renderer_mode === 'hdmi_bitstream';
+        const visBypassEl = $('vis-bypass-note');
+        if (visBypassEl) visBypassEl.hidden = !isBsVis;
         // 1. Update speaker VU bars
         if (Array.isArray(payload.speakers)) {
           const byRole = new Map();
@@ -2159,15 +2181,34 @@
         const codecPill = $('telemetry-codec-pill');
         if (st.codec_active) {
           const modeLabel = st.renderer_mode || 'bed';
+          const isBitstream = modeLabel === 'hdmi_bitstream';
           const isAtmosMode = modeLabel === 'truehd_vbap' || modeLabel === 'eac3_joc';
           const objSuffix = (isAtmosMode && st.active_oamd_objects !== null && st.active_oamd_objects !== undefined)
             ? ` · ${st.active_oamd_objects} obj`
             : '';
-          codecPill.className = `pill ${isAtmosMode ? 'primary' : ''}`;
-          codecPill.textContent = `${st.codec_active.toUpperCase()} · ${modeLabel}${objSuffix}`;
+          const displayCodec = (isBitstream && st.bitstream_codec ? st.bitstream_codec : st.codec_active).toUpperCase();
+          codecPill.className = `pill ${isAtmosMode || isBitstream ? 'primary' : ''}`;
+          codecPill.textContent = `${displayCodec} · ${modeLabel}${objSuffix}`;
         } else {
           codecPill.className = 'pill';
           codecPill.textContent = 'No active stream';
+        }
+
+        const routePill = $('telemetry-route-pill');
+        if (routePill) {
+          if (st.hdmi_route_reason) {
+            routePill.textContent = `HDMI: ${st.hdmi_route_reason}`;
+            routePill.hidden = false;
+          } else {
+            routePill.hidden = true;
+          }
+        }
+
+        const visBypassEl = $('vis-bypass-note');
+        if (visBypassEl && st.renderer_mode) {
+          visBypassEl.hidden = st.renderer_mode !== 'hdmi_bitstream';
+        } else if (visBypassEl && !isActive) {
+          visBypassEl.hidden = true;
         }
 
         const driftMs = ((st.drift_us || 0) / 1000).toFixed(1);
@@ -2182,12 +2223,33 @@
           fbPill.hidden = true;
         }
 
+        const volCtrlMode = st.volume_control || 'software';
+        const swWrap = $('ctrl-software-volume-wrap');
+        const cecWrap = $('ctrl-cec-volume-wrap');
+        const fixedNote = $('ctrl-volume-fixed-note');
+        const muteBtn = $('ctrl-mute');
+        if (volCtrlMode === 'cec') {
+          if (swWrap) swWrap.hidden = true;
+          if (cecWrap) cecWrap.hidden = false;
+          if (fixedNote) fixedNote.hidden = true;
+          muteBtn.hidden = true;
+        } else if (volCtrlMode === 'hardware_fixed') {
+          if (swWrap) swWrap.hidden = true;
+          if (cecWrap) cecWrap.hidden = true;
+          if (fixedNote) fixedNote.hidden = false;
+          muteBtn.hidden = false;
+        } else {
+          if (swWrap) swWrap.hidden = false;
+          if (cecWrap) cecWrap.hidden = true;
+          if (fixedNote) fixedNote.hidden = true;
+          muteBtn.hidden = false;
+        }
+
         if (!state.volumeDragging) {
           const volPct = Math.round(Math.max(0, Math.min(1, Number(st.master_volume ?? 0.75))) * 100);
           $('ctrl-volume').value = String(volPct);
           $('ctrl-volume-val').textContent = `${volPct}%`;
         }
-        const muteBtn = $('ctrl-mute');
         muteBtn.setAttribute('aria-pressed', st.muted ? 'true' : 'false');
         muteBtn.textContent = st.muted ? 'Muted' : 'Mute';
 
@@ -2197,6 +2259,9 @@
 
         if (st.upmix_mode) {
           $('ctrl-upmix').value = st.upmix_mode;
+        }
+        if (st.hdmi_output_mode) {
+          $('ctrl-hdmi-mode').value = st.hdmi_output_mode;
         }
 
         const eps = st.connected_endpoints || [];
@@ -2891,6 +2956,23 @@
             chPill.textContent = `Channels: ${dev.supported_channel_counts.join('/')} ch`;
             capsRow.append(chPill);
           }
+          if (dev.eld_monitor_name || dev.eld_max_lpcm_channels) {
+            const eldPill = document.createElement('span');
+            eldPill.className = 'pill primary';
+            const mon = dev.eld_monitor_name ? dev.eld_monitor_name : 'HDMI Sink';
+            const lpcmCh = dev.eld_max_lpcm_channels ? ` · ${dev.eld_max_lpcm_channels}ch LPCM` : '';
+            eldPill.textContent = `ELD: ${mon}${lpcmCh}`;
+            capsRow.append(eldPill);
+          }
+          const CODEC_LABELS = { ac3: 'AC-3', eac3: 'E-AC-3', truehd: 'TrueHD', dts: 'DTS', 'dts-hd': 'DTS-HD' };
+          if (Array.isArray(dev.supported_bitstream_codecs)) {
+            dev.supported_bitstream_codecs.forEach((c) => {
+              const cp = document.createElement('span');
+              cp.className = 'pill primary';
+              cp.textContent = CODEC_LABELS[String(c).toLowerCase()] || String(c).toUpperCase();
+              capsRow.append(cp);
+            });
+          }
           if (capsRow.childElementCount > 0) {
             info.append(capsRow);
           }
@@ -2958,6 +3040,53 @@
           delayInput.value = '12';
           delayField.append(delayLbl, delayInput);
 
+          const bsOffsetField = document.createElement('div');
+          bsOffsetField.className = 'field';
+          bsOffsetField.style.maxInlineSize = '150px';
+          const bsOffsetLbl = document.createElement('label');
+          const bsOffsetId = `alsa_bs_offset_${idx}`;
+          bsOffsetLbl.setAttribute('for', bsOffsetId);
+          bsOffsetLbl.textContent = 'Bitstream Offset (ms)';
+          const bsOffsetInput = document.createElement('input');
+          bsOffsetInput.id = bsOffsetId;
+          bsOffsetInput.className = 'input';
+          bsOffsetInput.type = 'text';
+          bsOffsetInput.inputMode = 'numeric';
+          bsOffsetInput.value = '0';
+          bsOffsetField.append(bsOffsetLbl, bsOffsetInput);
+
+          const prerollField = document.createElement('div');
+          prerollField.className = 'field';
+          prerollField.style.maxInlineSize = '150px';
+          const prerollLbl = document.createElement('label');
+          const prerollId = `alsa_preroll_${idx}`;
+          prerollLbl.setAttribute('for', prerollId);
+          prerollLbl.textContent = 'Pre-roll (ms)';
+          const prerollInput = document.createElement('input');
+          prerollInput.id = prerollId;
+          prerollInput.className = 'input';
+          prerollInput.type = 'text';
+          prerollInput.inputMode = 'numeric';
+          prerollInput.value = '50';
+          prerollField.append(prerollLbl, prerollInput);
+
+          const cecField = document.createElement('div');
+          cecField.className = 'field';
+          cecField.style.maxInlineSize = '170px';
+          const cecLbl = document.createElement('label');
+          const cecId = `alsa_cec_${idx}`;
+          cecLbl.setAttribute('for', cecId);
+          cecLbl.textContent = 'CEC Device (opt)';
+          const cecInput = document.createElement('input');
+          cecInput.id = cecId;
+          cecInput.className = 'input';
+          cecInput.type = 'text';
+          cecInput.placeholder = '/dev/cec0';
+          cecInput.autocapitalize = 'none';
+          cecInput.autocorrect = 'off';
+          cecInput.spellcheck = false;
+          cecField.append(cecLbl, cecInput);
+
           const assignBtn = document.createElement('button');
           assignBtn.type = 'button';
           assignBtn.className = 'btn btn-primary';
@@ -2965,17 +3094,29 @@
           assignBtn.addEventListener('click', async () => {
             const chosenRadio = card.querySelector(`input[name="${radioName}"]:checked`);
             const preset = LOCAL_LAYOUT_PRESETS[Number(chosenRadio ? chosenRadio.value : 0)];
-            const delayUs = (parseInt(delayInput.value, 10) || 12) * 1000;
+            const parsedDelay = parseInt(delayInput.value, 10);
+            const delayUs = (Number.isFinite(parsedDelay) ? parsedDelay : 12) * 1000;
+            const parsedBsOffset = parseInt(bsOffsetInput.value, 10);
+            const bsOffsetUs = (Number.isFinite(parsedBsOffset) ? parsedBsOffset : 0) * 1000;
+            const parsedPreroll = parseInt(prerollInput.value, 10);
+            const prerollMs = Number.isFinite(parsedPreroll) ? parsedPreroll : 50;
+            const cecVal = cecInput.value.trim();
+            const pairPayload = {
+              device_id: dev.device_id,
+              name: dev.name,
+              roles: preset.roles,
+              fixed_hw_delay_us: delayUs,
+              bitstream_hw_delay_offset_us: bsOffsetUs,
+              bitstream_preroll_ms: prerollMs,
+            };
+            if (cecVal) {
+              pairPayload.cec_device = cecVal;
+            }
             try {
               await api('/api/v1/outputs/local/pair', {
                 method: 'POST',
                 roomId: state.selectedRoomId,
-                json: {
-                  device_id: dev.device_id,
-                  name: dev.name,
-                  roles: preset.roles,
-                  fixed_hw_delay_us: delayUs,
-                },
+                json: pairPayload,
               });
               showBanner(`Assigned ${dev.name} (${preset.label}) to room.`, 'success');
               await refreshAll(true);
@@ -2985,7 +3126,7 @@
             }
           });
 
-          bottom.append(delayField, assignBtn);
+          bottom.append(delayField, bsOffsetField, prerollField, cecField, assignBtn);
           if (dev.capability_warning) {
             const warnBox = document.createElement('div');
             warnBox.className = 'warn-banner-inline';
@@ -3198,6 +3339,20 @@
 
       $('ctrl-upmix').addEventListener('change', (e) => {
         sendRoomControls({ upmix_mode: e.target.value });
+      });
+
+      $('ctrl-hdmi-mode').addEventListener('change', (e) => {
+        sendRoomControls({ hdmi_output_mode: e.target.value });
+      });
+
+      $('ctrl-cec-down').addEventListener('click', () => {
+        sendRoomControls({ cec_step: 'volume_down' });
+      });
+      $('ctrl-cec-up').addEventListener('click', () => {
+        sendRoomControls({ cec_step: 'volume_up' });
+      });
+      $('ctrl-cec-mute').addEventListener('click', () => {
+        sendRoomControls({ cec_step: 'mute_toggle' });
       });
 
       // Interactive Floorplan Controls

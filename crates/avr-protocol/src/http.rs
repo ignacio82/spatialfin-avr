@@ -10,7 +10,7 @@ use crate::{
     CalibrationLipSyncChirpPayload, CalibrationRevertResponse, CalibrationSweepAbortResponse,
     CalibrationSweepStartRequest, CalibrationSweepStartResponse, CalibrationSweepUploadMetadata,
     CalibrationSweepUploadResponse, ClientRevokeResponse, CreateRoomRequest, DeleteRoomResponse,
-    HealthResponse, HelloOkPayload, HttpErrorResponse, LocalOutputPairRequest,
+    HealthResponse, HelloOkPayload, HelloRequest, HttpErrorResponse, LocalOutputPairRequest,
     LocalOutputProbeChimeRequest, LocalOutputsDiscoverResponse, MusicAssistantSettingsRequest,
     MusicAssistantSettingsResponse, NoiseEndpointProvisionRequest, NoiseEndpointProvisionResponse,
     PairClaimRequest, PairClaimResponse, PairPinResponse, PairedClientsResponse,
@@ -100,6 +100,9 @@ pub struct UploadedBundleFiles {
 /// Core server backend implemented by `bins/spatialfin-avr` (or mocks in unit tests).
 pub trait ControlPlaneBackend: Send + Sync {
     fn info(&self) -> BoxFuture<'_, HelloOkPayload>;
+    fn on_hello(&self, _req: HelloRequest) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
     fn status(&self) -> BoxFuture<'_, AvrStatusResponse>;
     fn get_room_profile(&self) -> BoxFuture<'_, (RoomProfileResponse, String)>;
     fn put_room_profile(
