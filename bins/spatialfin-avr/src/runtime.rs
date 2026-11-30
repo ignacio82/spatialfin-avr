@@ -623,6 +623,10 @@ fn run_bitstream_loop(
                 ) {
                     BitstreamDriftAction::Hold => {}
                     BitstreamDriftAction::InsertPauseBurst => {
+                        info!(
+                            "Bitstream drift edit: InsertPauseBurst drift_us={} uncertainty_us={}",
+                            sample.drift_us, sample.clock_uncertainty_us
+                        );
                         if let Err(err) = send_bitstream_cmd_blocking(
                             alsa_handle,
                             stop,
@@ -691,6 +695,10 @@ fn run_bitstream_loop(
                             lookahead.pop_front().is_some()
                         };
                         if dropped {
+                            info!(
+                                "Bitstream drift edit: DropAccessUnit drift_us={} uncertainty_us={}",
+                                sample.drift_us, sample.clock_uncertainty_us
+                            );
                             if let Some(ref sd) = params.shared_drift {
                                 if let Ok(mut d) = sd.lock() {
                                     d.notify_discrete_edit();
@@ -718,6 +726,7 @@ fn run_bitstream_loop(
             }
 
             while let Some((burst_pts_us, iec61937_bytes)) = packetizer.pop_burst() {
+                let burst_bytes_len = iec61937_bytes.len();
                 if let Err(err) = send_bitstream_cmd_blocking(
                     alsa_handle,
                     stop,
@@ -740,14 +749,9 @@ fn run_bitstream_loop(
                         }
                     };
                 }
-                let step_us = if matches!(
-                    bs_codec,
-                    BitstreamCodec::TrueHd
-                        | BitstreamCodec::TrueHdAtmos
-                        | BitstreamCodec::Eac3
-                        | BitstreamCodec::Eac3Joc
-                ) {
-                    burst_dur_us
+                let step_us = if burst_bytes_len > 0 && cfg.sample_rate_hz > 0 && cfg.channels > 0 {
+                    ((burst_bytes_len as i64) * 1_000_000)
+                        / ((cfg.channels as i64) * 2 * (cfg.sample_rate_hz as i64))
                 } else if pkt_dur_us > 0 {
                     pkt_dur_us
                 } else {

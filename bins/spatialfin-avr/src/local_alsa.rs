@@ -703,9 +703,19 @@ fn probe_local_alsa_chime_blocking(
     samples.extend_from_slice(&chime);
     samples.resize(samples.len() + tail_frames, 0.0_f32);
 
+    let prefer_s16 = resolve_prefer_s16(is_hdmi, device_id, 2);
     let pcm = PCM::new(device_id, Direction::Playback, false)
         .map_err(|e| format!("Failed opening ALSA device '{device_id}': {e}"))?;
-    let use_s32 = configure_alsa_pcm(&pcm, 2)?;
+    let use_s32 = configure_alsa_pcm(&pcm, 2, prefer_s16)?;
+    info!(
+        "Local ALSA probe chime opened {} (hdmi={} fmt={} signal={} gain={}dBFS dur={}ms)",
+        device_id,
+        is_hdmi,
+        if use_s32 { "S32_LE" } else { "S16_LE" },
+        signal,
+        gain_dbfs,
+        duration_ms
+    );
 
     if use_s32 {
         let io = pcm
@@ -719,8 +729,11 @@ fn probe_local_alsa_chime_blocking(
         }
         for chunk in stereo.chunks(480 * 2) {
             if let Err(e) = io.writei(chunk) {
+                warn!("Local ALSA probe chime writei(s32) error on '{}': {}", device_id, e);
                 let _ = pcm.try_recover(e, true);
-                let _ = io.writei(chunk);
+                if let Err(e2) = io.writei(chunk) {
+                    warn!("Local ALSA probe chime retry(s32) failed on '{}': {}", device_id, e2);
+                }
             }
         }
     } else {
@@ -735,8 +748,11 @@ fn probe_local_alsa_chime_blocking(
         }
         for chunk in stereo.chunks(480 * 2) {
             if let Err(e) = io.writei(chunk) {
+                warn!("Local ALSA probe chime writei(s16) error on '{}': {}", device_id, e);
                 let _ = pcm.try_recover(e, true);
-                let _ = io.writei(chunk);
+                if let Err(e2) = io.writei(chunk) {
+                    warn!("Local ALSA probe chime retry(s16) failed on '{}': {}", device_id, e2);
+                }
             }
         }
     }
@@ -881,8 +897,91 @@ pub fn parse_alsa_card_dev(device_id: &str) -> Option<(i32, i32)> {
     }
 }
 
+/// Probes whether opening `device_id` with `S32_LE` negotiates `sbits > 24` (e.g., 32-bit on
+/// AMD/ATI R6xx HDMI codecs whose ELD/HDMI LPCM spec only accepts 16/20/24-bit and which
+/// silently mute 32-bit LPCM streams).
 #[cfg(feature = "alsa-native")]
-fn configure_alsa_pcm(pcm: &alsa::pcm::PCM, channels: u32) -> Result<bool, String> {
+fn alsa_s32_exceeds_24bit(device_id: &str, channels: u32) -> bool {
+    use std::ffi::CString;
+
+    let Ok(dev_c) = CString::new(device_id) else {
+        return false;
+    };
+    let mut pcm: *mut alsa_sys::snd_pcm_t = std::ptr::null_mut();
+    let rc = unsafe {
+        alsa_sys::snd_pcm_open(
+            &mut pcm,
+            dev_c.as_ptr(),
+            alsa_sys::SND_PCM_STREAM_PLAYBACK,
+            alsa_sys::SND_PCM_NONBLOCK,
+        )
+    };
+    if rc < 0 || pcm.is_null() {
+        return false;
+    }
+    let mut hwp: *mut alsa_sys::snd_pcm_hw_params_t = std::ptr::null_mut();
+    let exceeds = unsafe {
+        let mut result = false;
+        if alsa_sys::snd_pcm_hw_params_malloc(&mut hwp) == 0 && !hwp.is_null() {
+            if alsa_sys::snd_pcm_hw_params_any(pcm, hwp) >= 0
+                && alsa_sys::snd_pcm_hw_params_set_access(
+                    pcm,
+                    hwp,
+                    alsa_sys::SND_PCM_ACCESS_RW_INTERLEAVED,
+                ) == 0
+                && alsa_sys::snd_pcm_hw_params_set_format(
+                    pcm,
+                    hwp,
+                    alsa_sys::SND_PCM_FORMAT_S32_LE,
+                ) == 0
+                && alsa_sys::snd_pcm_hw_params_set_channels(pcm, hwp, channels.max(2)) == 0
+            {
+                let mut rate = BUS_SAMPLE_RATE_HZ;
+                let _ = alsa_sys::snd_pcm_hw_params_set_rate_near(
+                    pcm,
+                    hwp,
+                    &mut rate,
+                    std::ptr::null_mut(),
+                );
+                if alsa_sys::snd_pcm_hw_params(pcm, hwp) == 0 {
+                    let sbits = alsa_sys::snd_pcm_hw_params_get_sbits(hwp);
+                    result = sbits > 24;
+                }
+            }
+            alsa_sys::snd_pcm_hw_params_free(hwp);
+        }
+        let _ = alsa_sys::snd_pcm_close(pcm);
+        result
+    };
+    exceeds
+}
+
+#[cfg(feature = "alsa-native")]
+fn resolve_prefer_s16(is_hdmi: bool, device_id: &str, channels: u32) -> bool {
+    if let Ok(v) = std::env::var("SPATIALFIN_AVR_ALSA_LPCM_FORMAT") {
+        let trimmed = v.trim().to_ascii_lowercase();
+        if trimmed == "s16" || trimmed == "s16le" || trimmed == "16" {
+            return true;
+        }
+        if trimmed == "s32" || trimmed == "s32le" || trimmed == "32" || trimmed == "24" {
+            return false;
+        }
+    }
+    if is_hdmi {
+        let hw_probe = parse_alsa_card_dev(device_id)
+            .map(|(c, d)| format!("hw:{c},{d}"))
+            .unwrap_or_else(|| device_id.to_string());
+        return alsa_s32_exceeds_24bit(&hw_probe, channels);
+    }
+    false
+}
+
+#[cfg(feature = "alsa-native")]
+fn configure_alsa_pcm(
+    pcm: &alsa::pcm::PCM,
+    channels: u32,
+    prefer_s16: bool,
+) -> Result<bool, String> {
     use alsa::pcm::{Access, Format, HwParams};
     use alsa::ValueOr;
 
@@ -896,7 +995,7 @@ fn configure_alsa_pcm(pcm: &alsa::pcm::PCM, channels: u32) -> Result<bool, Strin
             .map_err(|e| format!("ALSA set_format({fmt:?}) failed: {e}"))?;
         hwp.set_access(Access::RWInterleaved)
             .map_err(|e| format!("ALSA set_access failed: {e}"))?;
-        hwp.set_buffer_time_near(60_000, ValueOr::Nearest)
+        hwp.set_buffer_time_near(160_000, ValueOr::Nearest)
             .map_err(|e| format!("ALSA set_buffer_time failed: {e}"))?;
         hwp.set_period_time_near(10_000, ValueOr::Nearest)
             .map_err(|e| format!("ALSA set_period_time failed: {e}"))?;
@@ -913,6 +1012,14 @@ fn configure_alsa_pcm(pcm: &alsa::pcm::PCM, channels: u32) -> Result<bool, Strin
             .map_err(|e| format!("ALSA prepare failed: {e}"))?;
         Ok(())
     };
+
+    if prefer_s16 {
+        if try_format(Format::s16()).is_ok() {
+            return Ok(false);
+        }
+        try_format(Format::s32())?;
+        return Ok(true);
+    }
 
     if try_format(Format::s32()).is_ok() {
         return Ok(true);
@@ -947,6 +1054,7 @@ fn open_lpcm_alsa_pcm(cfg: &LocalAlsaOutputConfig) -> Result<(alsa::pcm::PCM, bo
     use alsa::ctl::Ctl;
 
     // Guarantee HDMI outputs are back in PCM audio mode (`AES0=0x04, AES3=0x02`) before opening LPCM.
+    let mut is_hdmi = cfg.device_id.to_ascii_lowercase().contains("hdmi");
     if let Some((card_idx, dev_idx)) = parse_alsa_card_dev(&cfg.device_id) {
         if let Ok(ctl) = Ctl::new(&format!("hw:{card_idx}"), false) {
             let card_name = ctl
@@ -955,6 +1063,7 @@ fn open_lpcm_alsa_pcm(cfg: &LocalAlsaOutputConfig) -> Result<(alsa::pcm::PCM, bo
                 .and_then(|ci| ci.get_name().ok().map(str::to_string))
                 .unwrap_or_default();
             if let Some(ord) = find_hdmi_ordinal(&ctl, dev_idx, &card_name) {
+                is_hdmi = true;
                 let _ = set_iec958_channel_status(card_idx, dev_idx, Some(ord), false, 0x02);
             }
         }
@@ -965,24 +1074,41 @@ fn open_lpcm_alsa_pcm(cfg: &LocalAlsaOutputConfig) -> Result<(alsa::pcm::PCM, bo
         3..=6 => 6,
         _ => 8,
     };
+    let prefer_s16 = resolve_prefer_s16(is_hdmi, &cfg.device_id, dst_channels);
     let pcm = open_alsa_pcm_with_ebusy_retry(&cfg.device_id)?;
-    let use_s32 = match configure_alsa_pcm(&pcm, dst_channels) {
+    let use_s32 = match configure_alsa_pcm(&pcm, dst_channels, prefer_s16) {
         Ok(s32) => s32,
         Err(e) => {
             if dst_channels > 2 {
-                configure_alsa_pcm(&pcm, 2)
+                let prefer_s16_2ch = resolve_prefer_s16(is_hdmi, &cfg.device_id, 2);
+                configure_alsa_pcm(&pcm, 2, prefer_s16_2ch)
                     .map_err(|e2| format!("ALSA configure failed ({dst_channels}ch: {e}, 2ch: {e2})"))?
             } else {
                 return Err(format!("ALSA configure failed on '{}': {e}", cfg.device_id));
             }
         }
     };
-    let actual_ch = pcm
-        .hw_params_current()
-        .ok()
-        .and_then(|p| p.get_channels().ok())
-        .unwrap_or(dst_channels) as usize;
+    let (actual_ch, actual_rate, actual_period, actual_buf) = match pcm.hw_params_current() {
+        Ok(p) => (
+            p.get_channels().unwrap_or(dst_channels) as usize,
+            p.get_rate().unwrap_or(BUS_SAMPLE_RATE_HZ),
+            p.get_period_size().unwrap_or(0),
+            p.get_buffer_size().unwrap_or(0),
+        ),
+        Err(_) => (dst_channels as usize, BUS_SAMPLE_RATE_HZ, 0, 0),
+    };
     let remap = compute_alsa_channel_remap(&cfg.roles, actual_ch);
+    info!(
+        "Local ALSA LPCM opened: device={} hdmi={} fmt={} ch={} rate={} period={} buf={} remap={:?}",
+        cfg.device_id,
+        is_hdmi,
+        if use_s32 { "S32_LE" } else { "S16_LE" },
+        actual_ch,
+        actual_rate,
+        actual_period,
+        actual_buf,
+        remap
+    );
     Ok((pcm, use_s32, remap))
 }
 
@@ -1023,7 +1149,7 @@ fn open_bitstream_alsa_pcm(
         hwp.set_rate(bs_cfg.sample_rate_hz, ValueOr::Nearest)
             .map_err(|e| format!("ALSA bitstream set_rate({}) failed: {e}", bs_cfg.sample_rate_hz))?;
         let period_us = (bs_cfg.pause_burst_duration_us.max(10_000) as u32).min(64_000);
-        let buffer_us = (period_us * 4).max(160_000);
+        let buffer_us = (period_us * 12).max(240_000);
         let _ = hwp.set_buffer_time_near(buffer_us, ValueOr::Nearest);
         let _ = hwp.set_period_time_near(period_us, ValueOr::Nearest);
         pcm.hw_params(&hwp)
@@ -1038,8 +1164,19 @@ fn open_bitstream_alsa_pcm(
                 bs_cfg.sample_rate_hz, negotiated_rate
             ));
         }
+        let period_frames = cur.get_period_size().unwrap_or(3_840).max(1);
+        let buf_frames = cur.get_buffer_size().unwrap_or(period_frames * 8).max(period_frames);
+        let start_thresh = (period_frames * 2).min(buf_frames);
+        if let Ok(swp) = pcm.sw_params_current() {
+            let _ = swp.set_start_threshold(start_thresh);
+            let _ = pcm.sw_params(&swp);
+        }
         pcm.prepare()
             .map_err(|e| format!("ALSA bitstream prepare failed: {e}"))?;
+        info!(
+            "Local ALSA bitstream opened: device={} codec={:?} ch={} rate={} period={} buf={} start_thresh={}",
+            hw_name, bs_cfg.codec, bs_cfg.channels, negotiated_rate, period_frames, buf_frames, start_thresh
+        );
         Ok(())
     };
 
@@ -1217,6 +1354,7 @@ fn run_local_alsa_thread(
             pcm: PCM,
             use_s32: bool,
             remap: Vec<Option<usize>>,
+            logged_first_nonzero: bool,
         },
         Bitstream {
             pcm: PCM,
@@ -1320,11 +1458,17 @@ fn run_local_alsa_thread(
                             let _ = reply.send(Ok(()));
                         }
                         LocalAlsaOutputMode::Lpcm => {
-                            if let ActivePcm::Lpcm { ref pcm, .. } = active_pcm {
+                            if let ActivePcm::Lpcm {
+                                ref pcm,
+                                ref mut logged_first_nonzero,
+                                ..
+                            } = active_pcm
+                            {
                                 let _ = pcm.drop();
                                 let res = pcm
                                     .prepare()
                                     .map_err(|e| format!("ALSA LPCM prepare failed: {e}"));
+                                *logged_first_nonzero = false;
                                 bitstream_status
                                     .store(LocalAlsaBitstreamStatus::Idle as u8, Ordering::Release);
                                 let _ = reply.send(res);
@@ -1336,6 +1480,7 @@ fn run_local_alsa_thread(
                                             pcm,
                                             use_s32,
                                             remap,
+                                            logged_first_nonzero: false,
                                         };
                                         let _ = reply.send(Ok(()));
                                     }
@@ -1471,10 +1616,24 @@ fn run_local_alsa_thread(
             }
         }
         if cleared {
-            match &active_pcm {
-                ActivePcm::Lpcm { pcm, .. } | ActivePcm::Bitstream { pcm, .. } => {
-                    let _ = pcm.drop();
+            match &mut active_pcm {
+                ActivePcm::Lpcm {
+                    pcm,
+                    logged_first_nonzero,
+                    ..
+                } => {
+                    let _ = PCM::drop(pcm);
                     let _ = pcm.prepare();
+                    *logged_first_nonzero = false;
+                }
+                ActivePcm::Bitstream {
+                    pcm,
+                    smoothed_delay_frames,
+                    ..
+                } => {
+                    let _ = PCM::drop(pcm);
+                    let _ = pcm.prepare();
+                    *smoothed_delay_frames = None;
                 }
                 ActivePcm::Closed => {}
             }
@@ -1492,7 +1651,13 @@ fn run_local_alsa_thread(
                 ..
             } => {
                 if let Some((_, play_at_us, _, _)) = bs_queue.front() {
-                    let wait_us = *play_at_us - clock_boottime_us() - 20_000;
+                    // Wait until Burst 0's scheduled playout time before starting DMA; once DMA
+                    // is primed (`Running` or already holding Burst 0), keep ~180 ms (8-9 bursts)
+                    // buffered inside ALSA's kernel DMA ring so OS jitter never causes XRUN pops.
+                    let pcm_primed = matches!(pcm.state(), alsa::pcm::State::Running)
+                        || pcm.delay().unwrap_or(0) > 0;
+                    let target_ring_lead_us: i64 = if pcm_primed { 180_000 } else { 4_000 };
+                    let wait_us = *play_at_us - clock_boottime_us() - target_ring_lead_us;
                     if wait_us > 2_000 {
                         std::thread::sleep(Duration::from_micros(wait_us.min(4_000) as u64));
                         continue;
@@ -1507,6 +1672,7 @@ fn run_local_alsa_thread(
                             continue;
                         }
                         Err(e) => {
+                            warn!("ALSA bitstream avail_update XRUN/error: {} (recovering)", e);
                             if pcm.try_recover(e, true).is_err() {
                                 warn!("ALSA bitstream avail_update recovery failed; latching Failed");
                                 close_active(&mut active_pcm, &bitstream_status);
@@ -1514,6 +1680,7 @@ fn run_local_alsa_thread(
                                     .store(LocalAlsaBitstreamStatus::Failed as u8, Ordering::Release);
                                 continue;
                             }
+                            *smoothed_delay_frames = None;
                         }
                         Ok(_) => {}
                     }
@@ -1528,7 +1695,7 @@ fn run_local_alsa_thread(
                     let now_anchor_us = clock_boottime_us();
                     let raw_delay = pcm.delay().unwrap_or(0).max(0) as f64;
                     let delay_frames = match *smoothed_delay_frames {
-                        Some(prev) => prev * 0.7 + raw_delay * 0.3,
+                        Some(prev) => prev * 0.3 + raw_delay * 0.7,
                         None => raw_delay,
                     };
                     *smoothed_delay_frames = Some(delay_frames);
@@ -1547,26 +1714,37 @@ fn run_local_alsa_thread(
                     }
 
                     let mut write_ok = false;
-                    for attempt in 0..3 {
+                    let ch_stride = (config.channels as usize).max(1);
+                    let mut frames_written = 0usize;
+                    let total_frames = s16_words.len() / ch_stride;
+                    for attempt in 0..4 {
                         match pcm.io_i16() {
-                            Ok(io) => match io.writei(&s16_words) {
-                                Ok(_) => {
-                                    write_ok = true;
-                                    break;
-                                }
-                                Err(e) => {
-                                    if attempt < 2 && pcm.try_recover(e, true).is_ok() {
-                                        continue;
+                            Ok(io) => {
+                                let slice = &s16_words[frames_written * ch_stride..];
+                                match io.writei(slice) {
+                                    Ok(n) => {
+                                        frames_written += n;
+                                        if frames_written >= total_frames {
+                                            write_ok = true;
+                                            break;
+                                        }
                                     }
-                                    warn!("ALSA bitstream writei error: {}", e);
-                                    break;
+                                    Err(e) => {
+                                        warn!("ALSA bitstream writei error (attempt {}): {}", attempt + 1, e);
+                                        if attempt < 3 && pcm.try_recover(e, true).is_ok() {
+                                            *smoothed_delay_frames = None;
+                                            continue;
+                                        }
+                                        break;
+                                    }
                                 }
-                            },
+                            }
                             Err(e) => {
-                                if attempt < 2 && pcm.try_recover(e, true).is_ok() {
+                                warn!("ALSA bitstream io_i16 error (attempt {}): {}", attempt + 1, e);
+                                if attempt < 3 && pcm.try_recover(e, true).is_ok() {
+                                    *smoothed_delay_frames = None;
                                     continue;
                                 }
-                                warn!("ALSA bitstream io_i16 error: {}", e);
                                 break;
                             }
                         }
@@ -1588,6 +1766,7 @@ fn run_local_alsa_thread(
                                 pcm,
                                 use_s32,
                                 remap,
+                                logged_first_nonzero: false,
                             };
                         }
                         Err(e) => {
@@ -1604,9 +1783,13 @@ fn run_local_alsa_thread(
                 pcm,
                 use_s32,
                 remap,
+                logged_first_nonzero,
             } => {
                 if let Some((play_at_us, src_ch, _)) = lpcm_queue.front() {
-                    let wait_us = *play_at_us - clock_boottime_us() - 40_000;
+                    let pcm_primed = matches!(pcm.state(), alsa::pcm::State::Running)
+                        || pcm.delay().unwrap_or(0) > 0;
+                    let target_ring_lead_us: i64 = if pcm_primed { 120_000 } else { 4_000 };
+                    let wait_us = *play_at_us - clock_boottime_us() - target_ring_lead_us;
                     if wait_us > 2_000 {
                         std::thread::sleep(Duration::from_micros(wait_us.min(5_000) as u64));
                         continue;
@@ -1616,27 +1799,68 @@ fn run_local_alsa_thread(
                         .front()
                         .map(|(_, c, b)| b.len() / ((*c).max(1) as usize * 3))
                         .unwrap_or(0);
-                    if let Ok(avail) = pcm.avail_update() {
-                        if (avail as usize) < frames {
+                    match pcm.avail_update() {
+                        Ok(avail) if (avail as usize) < frames => {
                             std::thread::sleep(Duration::from_millis(2));
                             continue;
                         }
+                        Err(e) => {
+                            warn!("ALSA LPCM avail_update error on '{}': {} (recovering)", cfg.device_id, e);
+                            let _ = pcm.try_recover(e, true);
+                        }
+                        Ok(_) => {}
                     }
                     let (_, _, pcm_s24le) = lpcm_queue.pop_front().unwrap();
                     if *use_s32 {
                         let s32 = pack_s24le_to_alsa_s32(&pcm_s24le, src_channels, remap);
-                        if let Ok(io) = pcm.io_i32() {
-                            if let Err(e) = io.writei(&s32) {
-                                let _ = pcm.try_recover(e, true);
-                                let _ = io.writei(&s32);
+                        if !*logged_first_nonzero {
+                            let peak = s32.iter().map(|&v| v.saturating_abs()).max().unwrap_or(0);
+                            if peak > 0 {
+                                *logged_first_nonzero = true;
+                                info!(
+                                    "Local ALSA LPCM first non-zero block (S32_LE): device={} peak={} state={:?} delay={:?}",
+                                    cfg.device_id, peak, pcm.state(), pcm.delay()
+                                );
+                            }
+                        }
+                        match pcm.io_i32() {
+                            Ok(io) => {
+                                if let Err(e) = io.writei(&s32) {
+                                    warn!("ALSA LPCM writei(s32) error on '{}': {}", cfg.device_id, e);
+                                    let _ = pcm.try_recover(e, true);
+                                    if let Err(e2) = io.writei(&s32) {
+                                        warn!("ALSA LPCM writei(s32) retry failed on '{}': {}", cfg.device_id, e2);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                warn!("ALSA LPCM io_i32 error on '{}': {}", cfg.device_id, e);
                             }
                         }
                     } else {
                         let s16 = pack_s24le_to_alsa_s16(&pcm_s24le, src_channels, remap);
-                        if let Ok(io) = pcm.io_i16() {
-                            if let Err(e) = io.writei(&s16) {
-                                let _ = pcm.try_recover(e, true);
-                                let _ = io.writei(&s16);
+                        if !*logged_first_nonzero {
+                            let peak = s16.iter().map(|&v| v.saturating_abs()).max().unwrap_or(0);
+                            if peak > 0 {
+                                *logged_first_nonzero = true;
+                                info!(
+                                    "Local ALSA LPCM first non-zero block (S16_LE): device={} peak={} state={:?} delay={:?}",
+                                    cfg.device_id, peak, pcm.state(), pcm.delay()
+                                );
+                            }
+                        }
+                        match pcm.io_i16() {
+                            Ok(io) => {
+                                if let Err(e) = io.writei(&s16) {
+                                    warn!("ALSA LPCM writei(s16) error on '{}': {}", cfg.device_id, e);
+                                    let _ = pcm.try_recover(e, true);
+                                    if let Err(e2) = io.writei(&s16) {
+                                        warn!("ALSA LPCM writei(s16) retry failed on '{}': {}", cfg.device_id, e2);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                warn!("ALSA LPCM io_i16 error on '{}': {}", cfg.device_id, e);
                             }
                         }
                     }
