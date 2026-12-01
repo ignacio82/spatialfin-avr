@@ -1,9 +1,9 @@
 use crate::bitstream::{detect_stream_object_audio, parse_allow_discrete_edits};
 use crate::calibration_audio::{
     build_sweep_signals, generate_bandlimited_pink_noise_signal, generate_chime_signal,
-    generate_hdmi_wakeup_dither, generate_lipsync_chirp_signal, generate_pink_noise_signal,
-    resolve_target_role, spawn_calibration_timeline, CalibrationPlaybackHandle, TimedRoleSignal,
-    CALIBRATION_LEAD_US,
+    generate_hdmi_wakeup_dither, generate_lfe_pink_noise_signal, generate_lipsync_chirp_signal,
+    generate_pink_noise_signal, resolve_target_role, spawn_calibration_timeline,
+    CalibrationPlaybackHandle, TimedRoleSignal, CALIBRATION_LEAD_US,
 };
 use crate::calibration_tier1::import_camilladsp_bundle;
 use crate::calibration_tier2::{
@@ -2831,7 +2831,10 @@ impl ControlPlaneBackend for RoomBackend {
 
             let freshly_connected = self.ensure_outputs_connected_for_calibration().await?;
 
-            let samples = if req.signal == "pink_noise_bandlimited" {
+            let is_lfe_target = target_role.to_ascii_uppercase().starts_with("LFE");
+            let samples = if is_lfe_target && req.signal.starts_with("pink_noise") {
+                generate_lfe_pink_noise_signal(BUS_SAMPLE_RATE_HZ, req.duration_ms, req.gain_dbfs)
+            } else if req.signal == "pink_noise_bandlimited" {
                 generate_bandlimited_pink_noise_signal(
                     BUS_SAMPLE_RATE_HZ,
                     req.duration_ms,

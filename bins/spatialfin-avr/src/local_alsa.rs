@@ -306,10 +306,12 @@ pub fn compute_alsa_channel_remap(roles: &[String], dst_channels: usize) -> Vec<
     let mut map = vec![None; dst];
 
     let find_role = |candidates: &[&str]| -> Option<usize> {
-        roles.iter().position(|r| {
-            let up = r.trim().to_ascii_uppercase();
-            candidates.iter().any(|c| *c == up)
-        })
+        for &c in candidates {
+            if let Some(idx) = roles.iter().position(|r| r.trim().eq_ignore_ascii_case(c)) {
+                return Some(idx);
+            }
+        }
+        None
     };
 
     if dst == 6 {
@@ -359,6 +361,82 @@ pub fn compute_alsa_channel_remap(roles: &[String], dst_channels: usize) -> Vec<
         }
     }
     map
+}
+
+/// Computes an output channel remap vector `out_map[alsa_ch] = Option<src_idx>` directly from
+/// ALSA's active `snd_pcm_get_chmap()` channel position tokens (e.g. CTA-861
+/// `["FL", "FR", "LFE", "FC", "RL", "RR", "RLC", "RRC"]` or standard ALSA
+/// `["FL", "FR", "RL", "RR", "FC", "LFE", "SL", "SR"]`).
+pub fn compute_alsa_channel_remap_from_chmap(
+    roles: &[String],
+    chmap_tokens: &[&str],
+) -> Option<Vec<Option<usize>>> {
+    if chmap_tokens.is_empty() {
+        return None;
+    }
+    let find_role = |candidates: &[&str]| -> Option<usize> {
+        for &c in candidates {
+            if let Some(idx) = roles.iter().position(|r| r.trim().eq_ignore_ascii_case(c)) {
+                return Some(idx);
+            }
+        }
+        None
+    };
+
+    let has_rlc = chmap_tokens
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("RLC") || t.eq_ignore_ascii_case("RRC"));
+    let has_sl = chmap_tokens
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("SL") || t.eq_ignore_ascii_case("SR"));
+
+    let mut map = Vec::with_capacity(chmap_tokens.len());
+    let mut matched_any = false;
+    for tok in chmap_tokens {
+        let up = tok.trim().to_ascii_uppercase();
+        let src = match up.as_str() {
+            "FL" => find_role(&["FL", "STEREO_L"]),
+            "FR" => find_role(&["FR", "STEREO_R"]),
+            "FC" => find_role(&["FC"]),
+            "LFE" | "LLFE" | "RLFE" => find_role(&["LFE1", "LFE", "LFE2"]),
+            "RLC" | "BLC" => find_role(&["BL", "SL"]),
+            "RRC" | "BRC" => find_role(&["BR", "SR"]),
+            "SL" => find_role(&["SL", "BL"]),
+            "SR" => find_role(&["SR", "BR"]),
+            "RL" => {
+                if has_rlc {
+                    // CTA-861 7.1 (`RL, RR, RLC, RRC`): `RL/RR` are side surrounds, `RLC/RRC` are rear backs.
+                    find_role(&["SL", "BL"])
+                } else if has_sl {
+                    // ALSA 7.1 (`RL, RR, SL, SR`): `RL/RR` are rear backs, `SL/SR` are side surrounds.
+                    find_role(&["BL", "SL"])
+                } else {
+                    find_role(&["SL", "BL"])
+                }
+            }
+            "RR" => {
+                if has_rlc {
+                    find_role(&["SR", "BR"])
+                } else if has_sl {
+                    find_role(&["BR", "SR"])
+                } else {
+                    find_role(&["SR", "BR"])
+                }
+            }
+            "MONO" => find_role(&["MONO", "FC", "FL"]),
+            _ => None,
+        };
+        if src.is_some() {
+            matched_any = true;
+        }
+        map.push(src);
+    }
+
+    if matched_any {
+        Some(map)
+    } else {
+        None
+    }
 }
 
 /// Converts packed 24-bit interleaved `s24le` frames into ALSA interleaved `i32` (`S32_LE`)
@@ -1098,9 +1176,47 @@ fn open_lpcm_alsa_pcm(cfg: &LocalAlsaOutputConfig) -> Result<(alsa::pcm::PCM, bo
         ),
         Err(_) => (dst_channels as usize, BUS_SAMPLE_RATE_HZ, 0, 0),
     };
-    let remap = compute_alsa_channel_remap(&cfg.roles, actual_ch);
+
+    // On HDMI multi-channel outputs (5.1/7.1), explicitly select the hardware's native CTA-861
+    // wire channel map (`FL FR LFE FC RL RR [RLC RRC]`) so AMD/ATI R6xx HDA codecs run in 1:1
+    // identity slot mode instead of triggering paired-slot FC/LFE swap quirks.
+    if is_hdmi && (actual_ch == 6 || actual_ch == 8) {
+        let wanted_cta = if actual_ch == 8 {
+            "FL FR LFE FC RL RR RLC RRC"
+        } else {
+            "FL FR LFE FC RL RR"
+        };
+        for (_ctype, candidate) in pcm.query_chmaps() {
+            let norm: String = candidate
+                .to_string()
+                .replace(',', " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if norm.eq_ignore_ascii_case(wanted_cta) {
+                if let Err(e) = pcm.set_chmap(&candidate) {
+                    warn!("ALSA set_chmap('{}') failed on '{}': {}", wanted_cta, cfg.device_id, e);
+                }
+                break;
+            }
+        }
+    }
+
+    let active_chmap_str = pcm.get_chmap().ok().map(|c| c.to_string());
+    let remap = active_chmap_str
+        .as_deref()
+        .and_then(|s| {
+            let norm = s.replace(',', " ");
+            let tokens: Vec<&str> = norm.split_whitespace().collect();
+            if tokens.len() == actual_ch {
+                compute_alsa_channel_remap_from_chmap(&cfg.roles, &tokens)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| compute_alsa_channel_remap(&cfg.roles, actual_ch));
     info!(
-        "Local ALSA LPCM opened: device={} hdmi={} fmt={} ch={} rate={} period={} buf={} remap={:?}",
+        "Local ALSA LPCM opened: device={} hdmi={} fmt={} ch={} rate={} period={} buf={} chmap={:?} remap={:?}",
         cfg.device_id,
         is_hdmi,
         if use_s32 { "S32_LE" } else { "S16_LE" },
@@ -1108,6 +1224,7 @@ fn open_lpcm_alsa_pcm(cfg: &LocalAlsaOutputConfig) -> Result<(alsa::pcm::PCM, bo
         actual_rate,
         actual_period,
         actual_buf,
+        active_chmap_str.as_deref().unwrap_or("none"),
         remap
     );
     Ok((pcm, use_s32, remap))
@@ -1994,5 +2111,64 @@ mod tests {
             compute_alsa_capability_warning_with_eld("hdmi", 2, true, Some(&arc_ddp))
                 .expect("2ch LPCM still notes ARC limit");
         assert!(warn_ddp.contains("compressed bitstream passthrough is supported"));
+    }
+
+    #[test]
+    fn chmap_remap_supports_cta861_and_alsa_7_1_and_5_1() {
+        let roles_71: Vec<String> = ["FL", "FR", "FC", "LFE1", "SL", "SR", "BL", "BR"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        // Native HDMI CTA-861 CA=0x13: FL FR LFE FC RL RR RLC RRC
+        let cta71 = compute_alsa_channel_remap_from_chmap(
+            &roles_71,
+            &["FL", "FR", "LFE", "FC", "RL", "RR", "RLC", "RRC"],
+        )
+        .unwrap();
+        assert_eq!(
+            cta71,
+            vec![
+                Some(0), // FL
+                Some(1), // FR
+                Some(3), // LFE1
+                Some(2), // FC
+                Some(4), // SL -> RL
+                Some(5), // SR -> RR
+                Some(6), // BL -> RLC
+                Some(7), // BR -> RRC
+            ]
+        );
+
+        // Standard ALSA 7.1: FL FR RL RR FC LFE SL SR
+        let alsa71 = compute_alsa_channel_remap_from_chmap(
+            &roles_71,
+            &["FL", "FR", "RL", "RR", "FC", "LFE", "SL", "SR"],
+        )
+        .unwrap();
+        assert_eq!(
+            alsa71,
+            vec![
+                Some(0), // FL
+                Some(1), // FR
+                Some(6), // BL -> RL
+                Some(7), // BR -> RR
+                Some(2), // FC
+                Some(3), // LFE1
+                Some(4), // SL
+                Some(5), // SR
+            ]
+        );
+
+        // Native HDMI CTA-861 5.1: FL FR LFE FC RL RR
+        let roles_51: Vec<String> = ["FL", "FR", "FC", "LFE1", "SL", "SR"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let cta51 = compute_alsa_channel_remap_from_chmap(
+            &roles_51,
+            &["FL", "FR", "LFE", "FC", "RL", "RR"],
+        )
+        .unwrap();
+        assert_eq!(cta51, vec![Some(0), Some(1), Some(3), Some(2), Some(4), Some(5)]);
     }
 }
