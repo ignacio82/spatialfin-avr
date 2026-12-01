@@ -5,8 +5,9 @@ use avr_protocol::{
 };
 use spatialfin_avr::calibration_audio::{
     build_sweep_signals, dbfs_to_safe_linear, generate_bandlimited_pink_noise_signal,
-    generate_chime_signal, generate_lipsync_chirp_signal, generate_pink_noise_signal,
-    pack_role_audio_for_hub, resolve_target_role, spawn_calibration_timeline, TimedRoleSignal,
+    generate_chime_signal, generate_lfe_chime_signal, generate_lipsync_chirp_signal,
+    generate_pink_noise_signal, pack_role_audio_for_hub, resolve_target_role,
+    spawn_calibration_timeline, TimedRoleSignal,
 };
 use spatialfin_avr::calibration_tier2::{
     build_sweep_plan, deconvolve_sweep_to_ir, generate_log_sweep, generate_reference_chirp,
@@ -143,6 +144,11 @@ fn calibration_signal_generators_enforce_safe_amplitude_duration_and_role_routin
     assert_eq!(chime.len(), (BUS_SAMPLE_RATE_HZ as usize * 400) / 1000);
     let chime_peak = chime.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
     assert!(chime_peak > 0.05 && chime_peak <= max_safe_amp + 1e-4);
+
+    let lfe_chime = generate_lfe_chime_signal(BUS_SAMPLE_RATE_HZ, 1200, -18.0);
+    assert_eq!(lfe_chime.len(), (BUS_SAMPLE_RATE_HZ as usize * 1200) / 1000);
+    let lfe_peak = lfe_chime.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+    assert!((lfe_peak - dbfs_to_safe_linear(-18.0)).abs() < 1e-3);
 
     let pink = generate_pink_noise_signal(BUS_SAMPLE_RATE_HZ, 500, -24.0);
     assert_eq!(pink.len(), (BUS_SAMPLE_RATE_HZ as usize * 500) / 1000);

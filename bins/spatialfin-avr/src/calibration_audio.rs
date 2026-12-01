@@ -69,6 +69,56 @@ pub fn generate_chime_signal(sample_rate_hz: u32, duration_ms: u32, gain_dbfs: f
     out
 }
 
+/// Generates a two-note subwoofer bass chime (`55.0 Hz` A1 -> `73.42 Hz` D2) within a standard
+/// LFE passband (`40–100 Hz`) so clicking **Chime** on `LFE1`/`LFE2` is clearly audible/felt
+/// through subwoofer low-pass crossovers.
+pub fn generate_lfe_chime_signal(
+    sample_rate_hz: u32,
+    duration_ms: u32,
+    gain_dbfs: f64,
+) -> Vec<f32> {
+    let fs = sample_rate_hz.max(1) as f64;
+    let total_samples = ((fs * duration_ms as f64) / 1_000.0).round().max(1.0) as usize;
+    let amp = dbfs_to_safe_linear(gain_dbfs);
+    let fade_samples = ((fs * 0.025).round() as usize).clamp(1, total_samples / 2 + 1);
+    let split = total_samples / 2;
+    let mut out = Vec::with_capacity(total_samples);
+    let mut peak = 0.0_f32;
+
+    for i in 0..total_samples {
+        let freq = if i < split { 55.0 } else { 73.42 };
+        let local_i = if i < split { i } else { i - split };
+        let local_t = local_i as f64 / fs;
+        let t = i as f64 / fs;
+
+        let tone = (2.0 * PI * freq * t).sin();
+        let note_decay = (-1.4 * local_t).exp();
+        let attack = if local_i < fade_samples {
+            0.5 * (1.0 - (PI * local_i as f64 / fade_samples as f64).cos())
+        } else {
+            1.0
+        };
+        let release = if i + fade_samples > total_samples {
+            let rem = total_samples.saturating_sub(i);
+            0.5 * (1.0 - (PI * rem as f64 / fade_samples as f64).cos())
+        } else {
+            1.0
+        };
+
+        let sample = (tone * note_decay * attack * release) as f32;
+        peak = peak.max(sample.abs());
+        out.push(sample);
+    }
+
+    if peak > 1e-6 {
+        let scale = amp / peak;
+        for s in &mut out {
+            *s *= scale;
+        }
+    }
+    out
+}
+
 /// Generates deterministic pink noise (xorshift64 + Paul Kellet 7-pole filter) with 20 ms fades.
 pub fn generate_pink_noise_signal(
     sample_rate_hz: u32,
