@@ -692,14 +692,15 @@ fn probe_local_alsa_chime_blocking(
     } else {
         generate_chime_signal(BUS_SAMPLE_RATE_HZ, duration_ms, gain_dbfs)
     };
-    let lead_in_frames = if is_hdmi {
-        (BUS_SAMPLE_RATE_HZ as usize * 3) / 2 // 1.5 s HDMI sink wake-up silence
+    let lead_in_ms = if is_hdmi { 2_000 } else { 100 };
+    let lead_in = if is_hdmi {
+        crate::calibration_audio::generate_hdmi_wakeup_dither(BUS_SAMPLE_RATE_HZ, lead_in_ms)
     } else {
-        (BUS_SAMPLE_RATE_HZ as usize) / 10 // 100 ms ramp silence
+        vec![0.0_f32; (BUS_SAMPLE_RATE_HZ as usize) / 10]
     };
     let tail_frames = (BUS_SAMPLE_RATE_HZ as usize) / 5; // 200 ms tail silence
-    let mut samples = Vec::with_capacity(lead_in_frames + chime.len() + tail_frames);
-    samples.resize(lead_in_frames, 0.0_f32);
+    let mut samples = Vec::with_capacity(lead_in.len() + chime.len() + tail_frames);
+    samples.extend_from_slice(&lead_in);
     samples.extend_from_slice(&chime);
     samples.resize(samples.len() + tail_frames, 0.0_f32);
 
@@ -1354,6 +1355,8 @@ fn run_local_alsa_thread(
             pcm: PCM,
             use_s32: bool,
             remap: Vec<Option<usize>>,
+            buf_frames: usize,
+            keepalive_phase: bool,
             logged_first_nonzero: bool,
         },
         Bitstream {
@@ -1476,10 +1479,17 @@ fn run_local_alsa_thread(
                                 close_active(&mut active_pcm, &bitstream_status);
                                 match open_lpcm_alsa_pcm(&cfg) {
                                     Ok((pcm, use_s32, remap)) => {
+                                        let buf_frames = pcm
+                                            .hw_params_current()
+                                            .ok()
+                                            .and_then(|h| h.get_buffer_size().ok())
+                                            .unwrap_or(7_680) as usize;
                                         active_pcm = ActivePcm::Lpcm {
                                             pcm,
                                             use_s32,
                                             remap,
+                                            buf_frames,
+                                            keepalive_phase: false,
                                             logged_first_nonzero: false,
                                         };
                                         let _ = reply.send(Ok(()));
@@ -1622,8 +1632,15 @@ fn run_local_alsa_thread(
                     logged_first_nonzero,
                     ..
                 } => {
-                    let _ = PCM::drop(pcm);
-                    let _ = pcm.prepare();
+                    // Keep an already-running HDMI LPCM link continuously clocked across
+                    // back-to-back calibration clicks so the soundbar does not re-mute (~2s).
+                    // Only drop/prepare if the ring buffer is not running or holds > 140 ms.
+                    let keep_running = matches!(pcm.state(), alsa::pcm::State::Running)
+                        && pcm.delay().unwrap_or(0) <= 6_720;
+                    if !keep_running {
+                        let _ = PCM::drop(pcm);
+                        let _ = pcm.prepare();
+                    }
                     *logged_first_nonzero = false;
                 }
                 ActivePcm::Bitstream {
@@ -1762,10 +1779,17 @@ fn run_local_alsa_thread(
                 if !lpcm_queue.is_empty() {
                     match open_lpcm_alsa_pcm(&cfg) {
                         Ok((pcm, use_s32, remap)) => {
+                            let buf_frames = pcm
+                                .hw_params_current()
+                                .ok()
+                                .and_then(|h| h.get_buffer_size().ok())
+                                .unwrap_or(7_680) as usize;
                             active_pcm = ActivePcm::Lpcm {
                                 pcm,
                                 use_s32,
                                 remap,
+                                buf_frames,
+                                keepalive_phase: false,
                                 logged_first_nonzero: false,
                             };
                         }
@@ -1783,6 +1807,8 @@ fn run_local_alsa_thread(
                 pcm,
                 use_s32,
                 remap,
+                buf_frames,
+                keepalive_phase,
                 logged_first_nonzero,
             } => {
                 if let Some((play_at_us, src_ch, _)) = lpcm_queue.front() {
@@ -1791,6 +1817,38 @@ fn run_local_alsa_thread(
                     let target_ring_lead_us: i64 = if pcm_primed { 120_000 } else { 4_000 };
                     let wait_us = *play_at_us - clock_boottime_us() - target_ring_lead_us;
                     if wait_us > 2_000 {
+                        // If DMA is already running while waiting for a future scheduled block,
+                        // keep the HDMI ring topped up with inaudible 1-LSB keep-alive dither so
+                        // it never XRUNs or lets the soundbar re-mute before the tone starts.
+                        if matches!(pcm.state(), alsa::pcm::State::Running) {
+                            if let Ok(avail) = pcm.avail_update() {
+                                let buffered = buf_frames.saturating_sub(avail as usize);
+                                if buffered < 960 && (avail as usize) >= 480 {
+                                    let ch = remap.len().max(1);
+                                    *keepalive_phase = !*keepalive_phase;
+                                    if *use_s32 {
+                                        let v = if *keepalive_phase { 256i32 } else { -256i32 };
+                                        let mut dither = vec![0i32; 480 * ch];
+                                        for f in 0..480 {
+                                            dither[f * ch] = if (f & 1) == 0 { v } else { -v };
+                                        }
+                                        if let Ok(io) = pcm.io_i32() {
+                                            let _ = io.writei(&dither);
+                                        }
+                                    } else {
+                                        let v = if *keepalive_phase { 1i16 } else { -1i16 };
+                                        let mut dither = vec![0i16; 480 * ch];
+                                        for f in 0..480 {
+                                            dither[f * ch] = if (f & 1) == 0 { v } else { -v };
+                                        }
+                                        if let Ok(io) = pcm.io_i16() {
+                                            let _ = io.writei(&dither);
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         std::thread::sleep(Duration::from_micros(wait_us.min(5_000) as u64));
                         continue;
                     }
@@ -1815,7 +1873,7 @@ fn run_local_alsa_thread(
                         let s32 = pack_s24le_to_alsa_s32(&pcm_s24le, src_channels, remap);
                         if !*logged_first_nonzero {
                             let peak = s32.iter().map(|&v| v.saturating_abs()).max().unwrap_or(0);
-                            if peak > 0 {
+                            if peak > 256_000 {
                                 *logged_first_nonzero = true;
                                 info!(
                                     "Local ALSA LPCM first non-zero block (S32_LE): device={} peak={} state={:?} delay={:?}",
@@ -1841,7 +1899,7 @@ fn run_local_alsa_thread(
                         let s16 = pack_s24le_to_alsa_s16(&pcm_s24le, src_channels, remap);
                         if !*logged_first_nonzero {
                             let peak = s16.iter().map(|&v| v.saturating_abs()).max().unwrap_or(0);
-                            if peak > 0 {
+                            if peak > 32 {
                                 *logged_first_nonzero = true;
                                 info!(
                                     "Local ALSA LPCM first non-zero block (S16_LE): device={} peak={} state={:?} delay={:?}",
@@ -1865,6 +1923,38 @@ fn run_local_alsa_thread(
                         }
                     }
                 } else {
+                    // Queue is empty (e.g. during 12s post-chime HDMI warm window): feed 10 ms
+                    // inaudible 1-LSB keep-alive dither whenever buffered frames dip below 20 ms
+                    // so ALSA stays smoothly `Running` and the soundbar never re-mutes.
+                    if matches!(pcm.state(), alsa::pcm::State::Running) {
+                        if let Ok(avail) = pcm.avail_update() {
+                            let buffered = buf_frames.saturating_sub(avail as usize);
+                            if buffered < 960 && (avail as usize) >= 480 {
+                                let ch = remap.len().max(1);
+                                *keepalive_phase = !*keepalive_phase;
+                                if *use_s32 {
+                                    let v = if *keepalive_phase { 256i32 } else { -256i32 };
+                                    let mut dither = vec![0i32; 480 * ch];
+                                    for f in 0..480 {
+                                        dither[f * ch] = if (f & 1) == 0 { v } else { -v };
+                                    }
+                                    if let Ok(io) = pcm.io_i32() {
+                                        let _ = io.writei(&dither);
+                                    }
+                                } else {
+                                    let v = if *keepalive_phase { 1i16 } else { -1i16 };
+                                    let mut dither = vec![0i16; 480 * ch];
+                                    for f in 0..480 {
+                                        dither[f * ch] = if (f & 1) == 0 { v } else { -v };
+                                    }
+                                    if let Ok(io) = pcm.io_i16() {
+                                        let _ = io.writei(&dither);
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     std::thread::sleep(Duration::from_millis(4));
                 }
             }

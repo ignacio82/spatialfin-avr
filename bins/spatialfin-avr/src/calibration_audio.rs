@@ -42,7 +42,7 @@ pub fn generate_chime_signal(sample_rate_hz: u32, duration_ms: u32, gain_dbfs: f
         let t = i as f64 / fs;
 
         let tone = (2.0 * PI * freq * t).sin() + 0.22 * (4.0 * PI * freq * t).sin();
-        let note_decay = (-4.5 * local_t).exp();
+        let note_decay = (-2.2 * local_t).exp();
         let attack = if local_i < fade_samples {
             0.5 * (1.0 - (PI * local_i as f64 / fade_samples as f64).cos())
         } else {
@@ -192,6 +192,24 @@ pub fn generate_bandlimited_pink_noise_signal(
         for s in &mut out {
             *s *= scale;
         }
+    }
+    out
+}
+
+/// Generates an inaudible `-72 dBFS` deterministic dither carrier to wake HDMI soundbar/AVR
+/// digital zero-detect mute circuits before a calibration tone begins.
+pub fn generate_hdmi_wakeup_dither(sample_rate_hz: u32, duration_ms: u32) -> Vec<f32> {
+    let fs = sample_rate_hz.max(1) as f64;
+    let total_samples = ((fs * duration_ms as f64) / 1_000.0).round().max(1.0) as usize;
+    let amp = dbfs_to_safe_linear(-60.0) * 0.25; // ~-72 dBFS (~8 LSB in S16_LE, inaudible)
+    let mut rng: u64 = 0xD174_E900_CAFE_BABE;
+    let mut out = Vec::with_capacity(total_samples);
+    for _ in 0..total_samples {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let white = ((rng as f64) / (u64::MAX as f64)) * 2.0 - 1.0;
+        out.push((white as f32) * amp);
     }
     out
 }

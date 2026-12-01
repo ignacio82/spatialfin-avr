@@ -1,8 +1,9 @@
 use crate::bitstream::{detect_stream_object_audio, parse_allow_discrete_edits};
 use crate::calibration_audio::{
     build_sweep_signals, generate_bandlimited_pink_noise_signal, generate_chime_signal,
-    generate_lipsync_chirp_signal, generate_pink_noise_signal, resolve_target_role,
-    spawn_calibration_timeline, CalibrationPlaybackHandle, TimedRoleSignal, CALIBRATION_LEAD_US,
+    generate_hdmi_wakeup_dither, generate_lipsync_chirp_signal, generate_pink_noise_signal,
+    resolve_target_role, spawn_calibration_timeline, CalibrationPlaybackHandle, TimedRoleSignal,
+    CALIBRATION_LEAD_US,
 };
 use crate::calibration_tier1::import_camilladsp_bundle;
 use crate::calibration_tier2::{
@@ -865,17 +866,33 @@ impl RoomBackend {
             DEFAULT_SENDSPIN_BUFFER_US,
             move |completed_naturally| {
                 tokio::spawn(async move {
-                    let should_disconnect = {
+                    let (should_disconnect, keep_warm_alsa) = {
                         let mut g = inner_ref.lock().await;
                         if g.calibration_playback_seq == my_seq {
                             g.active_calibration_playback = None;
                         }
-                        completed_naturally
+                        let disc = completed_naturally
                             && release_on_complete
                             && g.calibration_playback_seq == my_seq
-                            && g.active_session.is_none()
+                            && g.active_session.is_none();
+                        (disc, !g.local_alsa_outputs.is_empty())
                     };
                     if should_disconnect {
+                        if keep_warm_alsa {
+                            // Keep local HDMI/ALSA outputs warm with inaudible 1-LSB keep-alive
+                            // for 12 seconds so consecutive speaker test chimes/sweeps play
+                            // instantly without triggering a ~2 s soundbar HDMI re-mute.
+                            tokio::time::sleep(Duration::from_secs(12)).await;
+                            let still_idle = {
+                                let g = inner_ref.lock().await;
+                                g.calibration_playback_seq == my_seq
+                                    && g.active_session.is_none()
+                                    && g.active_sweep.is_none()
+                            };
+                            if !still_idle {
+                                return;
+                            }
+                        }
                         ws_mgr.disconnect_all().await;
                         alsa_mgr.disconnect_all().await;
                         claims.release_room(&rid);
@@ -2781,7 +2798,7 @@ impl ControlPlaneBackend for RoomBackend {
 
     fn play_chime(&self, req: CalibrationChimeRequest) -> BoxFuture<'_, Result<(), BackendError>> {
         Box::pin(async move {
-            let (room_profile, target_role, has_local_alsa) = {
+            let (room_profile, target_role, has_local_alsa, has_network_speakers) = {
                 let g = self.inner.lock().await;
                 if g.active_session.is_some() {
                     return Err(BackendError::new(
@@ -2808,6 +2825,7 @@ impl ControlPlaneBackend for RoomBackend {
                     g.room_profile.clone(),
                     role,
                     !g.local_alsa_outputs.is_empty(),
+                    !g.ws_endpoints.is_empty() || !g.noise_client_ids.is_empty(),
                 )
             };
 
@@ -2824,24 +2842,58 @@ impl ControlPlaneBackend for RoomBackend {
             } else {
                 generate_chime_signal(BUS_SAMPLE_RATE_HZ, req.duration_ms, req.gain_dbfs)
             };
-            // Cold HDMI soundbars/AVRs require ~1.0-1.5 s of active LPCM clocking to unmute.
+            // Cold HDMI soundbars/AVRs require ~2.0 s of active non-zero LPCM clocking to unmute
+            // their digital zero-detect noise gate; once warm, play immediately (~60 ms for local).
             let default_lead_in_ms = if freshly_connected && has_local_alsa {
-                1_500
+                2_000
             } else {
                 0
             };
-            let lead_in_us =
-                (req.lead_in_ms.unwrap_or(default_lead_in_ms).min(5_000) as i64) * 1_000;
-            let timeline_start_us = clock_boottime_us() + CALIBRATION_LEAD_US;
+            let lead_in_ms = req.lead_in_ms.unwrap_or(default_lead_in_ms).min(5_000);
+            let lead_in_us = (lead_in_ms as i64) * 1_000;
+            let base_lead_us = if has_network_speakers {
+                CALIBRATION_LEAD_US
+            } else {
+                60_000
+            };
+            let timeline_start_us = clock_boottime_us() + base_lead_us;
             let start_us = timeline_start_us.saturating_add(lead_in_us);
             let end_us = start_us + (req.duration_ms as i64) * 1_000;
+
+            let mut signals = Vec::with_capacity(3);
+            if lead_in_ms > 0 && has_local_alsa {
+                let dither = generate_hdmi_wakeup_dither(BUS_SAMPLE_RATE_HZ, lead_in_ms);
+                let wake_fl = resolve_target_role(&room_profile, "FL", false);
+                let wake_fr = resolve_target_role(&room_profile, "FR", false);
+                if let Some(fl) = wake_fl {
+                    signals.push(TimedRoleSignal {
+                        role: fl,
+                        start_avr_us: timeline_start_us,
+                        samples: dither.clone(),
+                    });
+                    if let Some(fr) = wake_fr {
+                        signals.push(TimedRoleSignal {
+                            role: fr,
+                            start_avr_us: timeline_start_us,
+                            samples: dither,
+                        });
+                    }
+                } else {
+                    signals.push(TimedRoleSignal {
+                        role: target_role.clone(),
+                        start_avr_us: timeline_start_us,
+                        samples: dither,
+                    });
+                }
+            }
+            signals.push(TimedRoleSignal {
+                role: target_role,
+                start_avr_us: start_us,
+                samples,
+            });
             self.spawn_calibration_audio(
                 room_profile,
-                vec![TimedRoleSignal {
-                    role: target_role,
-                    start_avr_us: start_us,
-                    samples,
-                }],
+                signals,
                 timeline_start_us,
                 end_us,
                 true,

@@ -1164,10 +1164,10 @@
             <fieldset style="flex: 1 1 260px;">
               <legend>Test Chime / Noise Gain</legend>
               <div class="chip-group" id="gain-presets">
-                <label class="chip-option"><input type="radio" name="chime_gain" value="-30"> -30 dBFS</label>
-                <label class="chip-option"><input type="radio" name="chime_gain" value="-24"> -24 dBFS</label>
-                <label class="chip-option"><input type="radio" name="chime_gain" value="-18" checked> -18 dBFS</label>
-                <label class="chip-option"><input type="radio" name="chime_gain" value="-12"> -12 dBFS</label>
+                <label class="chip-option"><input type="radio" name="chime_gain" value="-30" autocomplete="off"> -30 dBFS</label>
+                <label class="chip-option"><input type="radio" name="chime_gain" value="-24" autocomplete="off"> -24 dBFS</label>
+                <label class="chip-option"><input type="radio" name="chime_gain" value="-18" autocomplete="off" checked> -18 dBFS</label>
+                <label class="chip-option"><input type="radio" name="chime_gain" value="-12" autocomplete="off"> -12 dBFS</label>
               </div>
             </fieldset>
             <div id="connected-endpoints-summary" class="muted" style="flex: 1 1 240px;"></div>
@@ -1349,15 +1349,51 @@
           </div>
         </section>
 
-        <!-- Card 3: Tier 1 Calibration Bundle Upload & Rollback -->
+        <!-- Card 3: Room Calibration (Phone-Mic Level Match, Channel Test & Tier 1 EQ Bundle) -->
         <section class="card" aria-labelledby="cal-heading">
           <div class="card-header">
             <div>
-              <h2 id="cal-heading">3. Room EQ Calibration (Tier 1 REW / Cavern Bundle)</h2>
-              <p class="muted">Upload a CamillaDSP <code>config.yml</code> and optional FIR <code>.wav</code> files for this room, or revert to the previous backup EQ.</p>
+              <h2 id="cal-heading">3. Room Calibration &amp; Phone-Mic Level Match</h2>
+              <p class="muted">Play test tones through every speaker channel, level-match speakers with your phone&rsquo;s microphone, or upload a CamillaDSP EQ bundle.</p>
             </div>
             <button id="btn-revert-eq" type="button" class="btn btn-sm">Revert to Backup EQ</button>
           </div>
+
+          <div class="item-card" style="margin-bottom: 16px;">
+            <div class="item-top" style="flex-wrap: wrap; gap: 10px;">
+              <div>
+                <div class="item-title">
+                  <span>Guided Per-Channel Calibration</span>
+                  <span id="mic-cal-status-pill" class="pill">Idle</span>
+                </div>
+                <p class="muted" style="margin-top: 4px;">Hold your phone at the main listening position. Plays 500 Hz&ndash;2 kHz pink noise on each speaker and measures relative loudness.</p>
+              </div>
+              <div class="item-actions" style="flex-wrap: wrap;">
+                <button id="btn-mic-calibrate" type="button" class="btn btn-primary btn-sm">Auto-Calibrate All Channels (Phone Mic)</button>
+                <button id="btn-test-all-channels" type="button" class="btn btn-sm">Test All Channels</button>
+                <button id="btn-mic-cal-stop" type="button" class="btn btn-danger btn-sm" hidden>Stop</button>
+              </div>
+            </div>
+            <div id="mic-cal-https-hint" class="warn-banner-inline" hidden>
+              Microphone access requires HTTPS in mobile browsers (current page is plain HTTP). Enable TLS on <code>spatialfin-avr</code> (<code>--tls</code> / <code>SPATIALFIN_AVR_TLS=true</code>) to record with your phone mic here, use the SpatialFin Android app&rsquo;s built-in Auto Level-Match, or click <strong>Test All Channels</strong> to verify each speaker by ear.
+            </div>
+            <div id="mic-cal-progress-box" hidden style="margin-top: 10px; display: flex; flex-direction: column; gap: 8px;">
+              <div id="mic-cal-progress-text" class="muted">Preparing...</div>
+              <div class="vu-row" id="mic-cal-meter-row" hidden>
+                <span class="muted" style="min-width: 44px; font-size: 0.78rem;">Mic</span>
+                <div class="vu-track"><div id="mic-cal-meter-fill" class="vu-fill"></div></div>
+                <span id="mic-cal-meter-db" class="vu-readout">-60 dB</span>
+              </div>
+            </div>
+            <div id="mic-cal-results-box" hidden style="margin-top: 12px;">
+              <div id="mic-cal-results-list" class="item-list"></div>
+              <div class="item-actions" style="margin-top: 10px; justify-content: flex-end;">
+                <button id="btn-apply-mic-trims" type="button" class="btn btn-primary btn-sm">Apply Measured Trims to Room</button>
+              </div>
+            </div>
+          </div>
+
+          <h3 style="margin: 0 0 8px; font-size: 0.95rem;">Tier 1 REW / Cavern EQ Bundle Upload</h3>
           <form id="form-upload-bundle" class="form-row">
             <div class="field">
               <label for="input-bundle-yaml">CamillaDSP config.yml <span aria-hidden="true">*</span></label>
@@ -2713,13 +2749,13 @@
           chimeBtn.type = 'button';
           chimeBtn.className = 'btn btn-sm';
           chimeBtn.textContent = 'Chime';
-          chimeBtn.addEventListener('click', () => playRoomSignal(sp.role, 'chime', 800));
+          chimeBtn.addEventListener('click', () => playRoomSignal(sp.role, 'chime', 1200));
 
           const noiseBtn = document.createElement('button');
           noiseBtn.type = 'button';
           noiseBtn.className = 'btn btn-sm';
           noiseBtn.textContent = 'Pink Noise';
-          noiseBtn.addEventListener('click', () => playRoomSignal(sp.role, 'pink_noise', 2000));
+          noiseBtn.addEventListener('click', () => playRoomSignal(sp.role, 'pink_noise_bandlimited', 3000));
 
           const editBtn = document.createElement('button');
           editBtn.type = 'button';
@@ -2776,12 +2812,13 @@
 
       async function playRoomSignal(role, signal, durationMs) {
         try {
+          const label = signal === 'pink_noise_bandlimited' ? 'pink noise' : signal;
+          showBanner(`Playing ${label} on ${role} at ${selectedGainDbfs()} dBFS...`, 'info');
           await api('/api/v1/calibration/chime', {
             method: 'POST',
             roomId: state.selectedRoomId,
             json: { role, signal, gain_dbfs: selectedGainDbfs(), duration_ms: durationMs },
           });
-          showBanner(`Played ${signal} on ${role} at ${selectedGainDbfs()} dBFS.`, 'info');
         } catch (e) {
           showBanner(e.message, 'error');
         }
@@ -3851,6 +3888,320 @@
         URL.revokeObjectURL(a.href);
       });
 
+      // Guided Phone-Mic Per-Channel Calibration & Sequential Channel Test
+      const micCalState = {
+        running: false,
+        abortRequested: false,
+        results: [],
+      };
+
+      function updateMicCalHttpsHint() {
+        const supported = Boolean(
+          window.isSecureContext && navigator.mediaDevices && navigator.mediaDevices.getUserMedia
+        );
+        $('mic-cal-https-hint').hidden = supported;
+      }
+
+      function sleepMs(ms) {
+        return new Promise((resolve) => setTimeout(resolve, ms));
+      }
+
+      function setMicCalUiBusy(running, statusText) {
+        micCalState.running = running;
+        $('btn-mic-calibrate').disabled = running;
+        $('btn-test-all-channels').disabled = running;
+        $('btn-mic-cal-stop').hidden = !running;
+        $('mic-cal-status-pill').textContent = statusText;
+        $('mic-cal-progress-box').hidden = !running && !statusText;
+      }
+
+      function renderMicCalResults() {
+        const box = $('mic-cal-results-box');
+        const list = $('mic-cal-results-list');
+        list.replaceChildren();
+        if (!micCalState.results.length) {
+          box.hidden = true;
+          return;
+        }
+        box.hidden = false;
+        const hasApplyable = micCalState.results.some((r) => typeof r.suggestedTrimDb === 'number');
+        $('btn-apply-mic-trims').hidden = !hasApplyable;
+
+        micCalState.results.forEach((r) => {
+          const row = document.createElement('div');
+          row.className = 'item-card';
+          const top = document.createElement('div');
+          top.className = 'item-top';
+          const title = document.createElement('div');
+          title.className = 'item-title';
+          const roleEl = document.createElement('strong');
+          roleEl.textContent = r.role;
+          const levelPill = document.createElement('span');
+          levelPill.className = 'pill';
+          levelPill.textContent = `${r.measuredDbfs.toFixed(1)} dBFS (SNR +${r.snrDb.toFixed(1)} dB)`;
+          title.append(roleEl, levelPill);
+
+          const right = document.createElement('span');
+          right.className = 'muted';
+          if (typeof r.suggestedTrimDb === 'number') {
+            const sign = r.suggestedTrimDb >= 0 ? '+' : '';
+            right.textContent = `Trim: ${r.currentTrimDb.toFixed(1)} dB → ${sign}${r.suggestedTrimDb.toFixed(1)} dB`;
+          } else {
+            right.textContent = r.note || 'Measured (no auto-trim)';
+          }
+          top.append(title, right);
+          row.append(top);
+          list.append(row);
+        });
+      }
+
+      async function measureMicRmsDbfs(analyser, durationMs) {
+        const buf = new Float32Array(analyser.fftSize);
+        let sumSq = 0;
+        let totalSamples = 0;
+        const endAt = performance.now() + durationMs;
+        while (performance.now() < endAt && !micCalState.abortRequested) {
+          analyser.getFloatTimeDomainData(buf);
+          let blockSq = 0;
+          for (let i = 0; i < buf.length; i++) {
+            const v = buf[i];
+            blockSq += v * v;
+          }
+          sumSq += blockSq;
+          totalSamples += buf.length;
+          const instRms = Math.sqrt(blockSq / Math.max(1, buf.length));
+          const instDb = instRms > 1e-6 ? Math.max(-60, 20 * Math.log10(instRms)) : -60;
+          const pct = Math.max(0, Math.min(100, ((instDb + 60) / 60) * 100));
+          $('mic-cal-meter-fill').style.width = `${pct.toFixed(1)}%`;
+          $('mic-cal-meter-db').textContent = `${instDb.toFixed(1)} dB`;
+          await sleepMs(45);
+        }
+        if (totalSamples === 0) return -60.0;
+        const rms = Math.sqrt(sumSq / totalSamples);
+        return rms > 1e-6 ? Math.max(-90, 20 * Math.log10(rms)) : -90.0;
+      }
+
+      $('btn-mic-cal-stop').addEventListener('click', () => {
+        micCalState.abortRequested = true;
+        $('mic-cal-progress-text').textContent = 'Stopping calibration...';
+      });
+
+      $('btn-test-all-channels').addEventListener('click', async () => {
+        if (micCalState.running) return;
+        const speakers = (state.roomProfile && state.roomProfile.speakers) || [];
+        if (!speakers.length) {
+          showBanner('No speakers configured in this room yet.', 'error');
+          return;
+        }
+        micCalState.abortRequested = false;
+        micCalState.results = [];
+        renderMicCalResults();
+        $('mic-cal-meter-row').hidden = true;
+        setMicCalUiBusy(true, 'Testing Channels');
+        try {
+          const gain = selectedGainDbfs();
+          const hasLocal = state.pairedSpeakers.some((p) => p.transport_tier === 'local_alsa_multich');
+          for (let i = 0; i < speakers.length; i++) {
+            if (micCalState.abortRequested) break;
+            const sp = speakers[i];
+            const isFirst = i === 0;
+            const durMs = sp.role.toUpperCase().startsWith('LFE') ? 2200 : 1800;
+            const signal = sp.role.toUpperCase().startsWith('LFE') ? 'pink_noise' : 'pink_noise_bandlimited';
+            $('mic-cal-progress-text').textContent =
+              `Channel ${i + 1}/${speakers.length}: Playing on ${sp.role} at ${gain} dBFS...${isFirst && hasLocal ? ' (waking HDMI)' : ''}`;
+            await api('/api/v1/calibration/chime', {
+              method: 'POST',
+              roomId: state.selectedRoomId,
+              json: { role: sp.role, signal, gain_dbfs: gain, duration_ms: durMs },
+            });
+            const waitMs = durMs + (isFirst && hasLocal ? 2300 : 350);
+            const endAt = performance.now() + waitMs;
+            while (performance.now() < endAt && !micCalState.abortRequested) {
+              await sleepMs(100);
+            }
+          }
+          $('mic-cal-progress-text').textContent = micCalState.abortRequested
+            ? 'Channel test stopped.'
+            : `Finished testing all ${speakers.length} channels.`;
+          showBanner(
+            micCalState.abortRequested ? 'Channel test stopped.' : 'Sequential channel test complete.',
+            'success'
+          );
+        } catch (err) {
+          showBanner(err.message, 'error');
+          $('mic-cal-progress-text').textContent = `Error: ${err.message}`;
+        } finally {
+          setMicCalUiBusy(false, micCalState.abortRequested ? 'Stopped' : 'Complete');
+        }
+      });
+
+      $('btn-mic-calibrate').addEventListener('click', async () => {
+        if (micCalState.running) return;
+        const speakers = (state.roomProfile && state.roomProfile.speakers) || [];
+        if (!speakers.length) {
+          showBanner('No speakers configured in this room yet.', 'error');
+          return;
+        }
+        if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          $('mic-cal-https-hint').hidden = false;
+          showBanner(
+            'Browser microphone capture requires HTTPS. Enable TLS on spatialfin-avr or use the SpatialFin Android app.',
+            'error'
+          );
+          return;
+        }
+
+        micCalState.abortRequested = false;
+        micCalState.results = [];
+        renderMicCalResults();
+        setMicCalUiBusy(true, 'Requesting Mic');
+        $('mic-cal-progress-text').textContent = 'Requesting microphone permission...';
+
+        let stream = null;
+        let audioCtx = null;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false,
+            },
+          });
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          audioCtx = new AudioCtx();
+          if (audioCtx.state === 'suspended') {
+            await audioCtx.resume();
+          }
+          const src = audioCtx.createMediaStreamSource(stream);
+          const analyser = audioCtx.createAnalyser();
+          analyser.fftSize = 2048;
+          src.connect(analyser);
+          $('mic-cal-meter-row').hidden = false;
+
+          setMicCalUiBusy(true, 'Measuring Floor');
+          $('mic-cal-progress-text').textContent = 'Stay quiet: measuring ambient room noise floor (1.0 s)...';
+          const floorDb = await measureMicRmsDbfs(analyser, 1000);
+          if (micCalState.abortRequested) return;
+
+          const gain = selectedGainDbfs();
+          const hasLocal = state.pairedSpeakers.some((p) => p.transport_tier === 'local_alsa_multich');
+          const measured = [];
+
+          for (let i = 0; i < speakers.length; i++) {
+            if (micCalState.abortRequested) break;
+            const sp = speakers[i];
+            const isFirst = i === 0;
+            const isLfe = sp.role.toUpperCase().startsWith('LFE');
+            const durMs = 2500;
+            const signal = isLfe ? 'pink_noise' : 'pink_noise_bandlimited';
+            setMicCalUiBusy(true, `Measuring ${i + 1}/${speakers.length}: ${sp.role}`);
+            $('mic-cal-progress-text').textContent =
+              `Channel ${i + 1}/${speakers.length}: Playing pink noise on ${sp.role} at ${gain} dBFS...${isFirst && hasLocal ? ' (waking HDMI)' : ''}`;
+            await api('/api/v1/calibration/chime', {
+              method: 'POST',
+              roomId: state.selectedRoomId,
+              json: { role: sp.role, signal, gain_dbfs: gain, duration_ms: durMs },
+            });
+            const settleMs = isFirst && hasLocal ? 2350 : 450;
+            const settleEnd = performance.now() + settleMs;
+            while (performance.now() < settleEnd && !micCalState.abortRequested) {
+              await measureMicRmsDbfs(analyser, 100);
+            }
+            if (micCalState.abortRequested) break;
+
+            $('mic-cal-progress-text').textContent =
+              `Recording ${sp.role} (${i + 1}/${speakers.length})... keep phone steady`;
+            const levelDb = await measureMicRmsDbfs(analyser, 1800);
+            const snrDb = Math.max(0, levelDb - floorDb);
+            measured.push({
+              role: sp.role,
+              isLfe,
+              currentTrimDb: Number(sp.trim_db || 0),
+              measuredDbfs: levelDb,
+              snrDb,
+              suggestedTrimDb: null,
+              note: isLfe ? 'Subwoofer (adjust LFE trim by ear/SPL)' : '',
+            });
+            await sleepMs(350);
+          }
+
+          if (!micCalState.abortRequested && measured.length) {
+            const ref =
+              measured.find((m) => !m.isLfe && m.role.toUpperCase() === 'FL') ||
+              measured.find((m) => !m.isLfe && m.role.toUpperCase() === 'FC') ||
+              measured.find((m) => !m.isLfe);
+            if (ref) {
+              measured.forEach((m) => {
+                if (m.isLfe) return;
+                if (m.snrDb < 6.0) {
+                  m.note = 'Low SNR (< +6 dB above floor) — skipped';
+                  return;
+                }
+                const delta = ref.measuredDbfs - m.measuredDbfs;
+                const target = Math.max(-12.0, Math.min(6.0, m.currentTrimDb + delta));
+                m.suggestedTrimDb = Math.round(target * 2) / 2; // 0.5 dB steps
+              });
+            }
+            micCalState.results = measured;
+            renderMicCalResults();
+            $('mic-cal-progress-text').textContent =
+              `Measured ${measured.length} channels (noise floor ${floorDb.toFixed(1)} dBFS). Review and click Apply Measured Trims.`;
+            showBanner('Phone-mic calibration complete! Review measured trims below.', 'success');
+          } else if (micCalState.abortRequested) {
+            $('mic-cal-progress-text').textContent = 'Calibration stopped.';
+          }
+        } catch (err) {
+          showBanner(`Microphone calibration failed: ${err.message}`, 'error');
+          $('mic-cal-progress-text').textContent = `Error: ${err.message}`;
+        } finally {
+          if (stream) {
+            stream.getTracks().forEach((t) => t.stop());
+          }
+          if (audioCtx) {
+            try {
+              await audioCtx.close();
+            } catch (_) {}
+          }
+          $('mic-cal-meter-row').hidden = true;
+          setMicCalUiBusy(
+            false,
+            micCalState.abortRequested ? 'Stopped' : micCalState.results.length ? 'Measured' : 'Idle'
+          );
+        }
+      });
+
+      $('btn-apply-mic-trims').addEventListener('click', async () => {
+        if (!state.roomProfile || !micCalState.results.length) return;
+        const trimByRole = new Map();
+        micCalState.results.forEach((r) => {
+          if (typeof r.suggestedTrimDb === 'number') {
+            trimByRole.set(r.role.toUpperCase(), r.suggestedTrimDb);
+          }
+        });
+        if (!trimByRole.size) return;
+        const updated = structuredClone(state.roomProfile);
+        updated.speakers = updated.speakers.map((sp) => {
+          const nextTrim = trimByRole.get(String(sp.role || '').toUpperCase());
+          return nextTrim !== undefined ? { ...sp, trim_db: nextTrim } : sp;
+        });
+        const headers = state.roomProfileEtag ? { 'If-Match': state.roomProfileEtag } : {};
+        try {
+          const { data, etag } = await api('/api/v1/room/profile', {
+            method: 'PUT',
+            roomId: state.selectedRoomId,
+            headers,
+            json: updated,
+          });
+          state.roomProfile = data;
+          state.roomProfileEtag = etag;
+          syncFloorplanDraftFromProfile();
+          renderSpeakers();
+          showBanner(`Applied measured level trims to ${trimByRole.size} speaker(s).`, 'success');
+        } catch (err) {
+          showBanner(`Failed applying trims: ${err.message}`, 'error');
+        }
+      });
+
       // Tier 1 Calibration Bundle Upload & Apply/Revert
       $('form-upload-bundle').addEventListener('submit', async (e) => {
         e.preventDefault();
@@ -3913,6 +4264,7 @@
 
       // Boot
       applyThemeMode(state.themeMode, false);
+      updateMicCalHttpsHint();
       populateStaticRoleSelectors();
       renderDiscoveredWs();
       renderLocalAlsa();
