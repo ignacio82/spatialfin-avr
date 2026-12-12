@@ -104,7 +104,7 @@ mod linux_cec {
     const CEC_TRANSMIT: libc::c_ulong = 0xc038_6105;
 
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Default)]
     pub struct CecMsg {
         pub tx_ts: u64,
         pub rx_ts: u64,
@@ -120,27 +120,6 @@ mod linux_cec {
         pub tx_nack_cnt: u8,
         pub tx_low_drive_cnt: u8,
         pub tx_error_cnt: u8,
-    }
-
-    impl Default for CecMsg {
-        fn default() -> Self {
-            Self {
-                tx_ts: 0,
-                rx_ts: 0,
-                len: 0,
-                timeout: 0,
-                sequence: 0,
-                flags: 0,
-                msg: [0u8; 16],
-                reply: 0,
-                rx_status: 0,
-                tx_status: 0,
-                tx_arb_lost_cnt: 0,
-                tx_nack_cnt: 0,
-                tx_low_drive_cnt: 0,
-                tx_error_cnt: 0,
-            }
-        }
     }
 
     #[repr(C)]
@@ -228,10 +207,12 @@ mod linux_cec {
             }
 
             // Strictly claim Playback logical address without unregistered 0x0F fallback.
-            let mut req = CecLogAddrs::default();
-            req.cec_version = CEC_OP_CEC_VERSION_1_4;
-            req.num_log_addrs = 1;
-            req.flags = 0;
+            let mut req = CecLogAddrs {
+                cec_version: CEC_OP_CEC_VERSION_1_4,
+                num_log_addrs: 1,
+                flags: 0,
+                ..Default::default()
+            };
             let name = b"SpatialFin";
             req.osd_name[..name.len()].copy_from_slice(name);
             req.primary_device_type[0] = CEC_OP_PRIM_DEVTYPE_PLAYBACK;
@@ -282,9 +263,11 @@ mod linux_cec {
                 CEC_LOG_ADDR_AUDIOSYSTEM,
                 ui_cmd,
             );
-            let mut tx_press = CecMsg::default();
-            tx_press.len = pressed.len() as u32;
-            tx_press.timeout = 200;
+            let mut tx_press = CecMsg {
+                len: pressed.len() as u32,
+                timeout: 200,
+                ..Default::default()
+            };
             tx_press.msg[..pressed.len()].copy_from_slice(&pressed);
             let rc1 =
                 unsafe { libc::ioctl(fd, CEC_TRANSMIT as _, &mut tx_press as *mut CecMsg) };
@@ -303,9 +286,11 @@ mod linux_cec {
 
             let released =
                 encode_cec_user_control_released(self.initiator_la, CEC_LOG_ADDR_AUDIOSYSTEM);
-            let mut tx_rel = CecMsg::default();
-            tx_rel.len = released.len() as u32;
-            tx_rel.timeout = 200;
+            let mut tx_rel = CecMsg {
+                len: released.len() as u32,
+                timeout: 200,
+                ..Default::default()
+            };
             tx_rel.msg[..released.len()].copy_from_slice(&released);
             let rc2 =
                 unsafe { libc::ioctl(fd, CEC_TRANSMIT as _, &mut tx_rel as *mut CecMsg) };

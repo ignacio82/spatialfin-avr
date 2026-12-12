@@ -132,7 +132,7 @@ mod tests {
 
     fn build_eld(monitor: &[u8], sads: &[[u8; 3]]) -> Vec<u8> {
         let total = 20 + monitor.len() + sads.len() * 3;
-        let padded_payload = ((total - 4) + 3) / 4 * 4;
+        let padded_payload = (total - 4).div_ceil(4) * 4;
         let mut buf = vec![0u8; 4 + padded_payload];
         buf[0] = 2 << 3; // eld_ver = 2
         buf[2] = (padded_payload / 4) as u8; // baseline_eld_len in DWORDs

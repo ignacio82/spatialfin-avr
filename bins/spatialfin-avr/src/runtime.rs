@@ -1,3 +1,6 @@
+use crate::auto_sync_ref::{
+    downmix_processed_block_to_mono_i16, AutoSyncReferenceTap, BitstreamCodecParamsSnapshot,
+};
 #[allow(unused_imports)]
 use crate::bitstream::{
     build_iec61937_pause_burst, is_eac3_dependent_packet, BitstreamDriftAction,
@@ -10,8 +13,8 @@ use crate::dsp::{
 use crate::eac3_joc::Eac3JocAtmosRenderer;
 use crate::hdmi_routing::{BitstreamCodec, HdmiRouteMode};
 use crate::ingest::{
-    open_audio_source_stream_blocking, AudioSourceStream, IngestPacket, RangeReaderConfig,
-    RawCompressedPacket, DEFAULT_RANGE_SKIP_THRESHOLD_BYTES,
+    open_audio_source_stream_blocking_with_health, AudioSourceStream, IngestPacket,
+    RangeReaderConfig, RawCompressedPacket, DEFAULT_RANGE_SKIP_THRESHOLD_BYTES,
 };
 use crate::local_alsa::{
     LocalAlsaBitstreamStatus, LocalAlsaCommand, LocalAlsaHandle, LocalAlsaOutputMode,
@@ -25,16 +28,16 @@ use crate::truehd_vbap::TrueHdAtmosRenderer;
 use crate::visualizer::{RtVisualizerAccumulator, VisualizerHandle};
 use avr_protocol::ssrf::SsrfPolicy;
 use avr_protocol::{
-    clock_boottime_us, RedactedSecret, RoomProfileResponse, RoomSpeakerConfig, BUS_SAMPLE_RATE_HZ,
-    DEFAULT_SENDSPIN_BUFFER_US,
+    clock_boottime_us, PipelineRecoveryCounters, RedactedSecret, RoomProfileResponse,
+    RoomSpeakerConfig, BUS_SAMPLE_RATE_HZ, DEFAULT_SENDSPIN_BUFFER_US,
 };
 #[allow(unused_imports)]
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::{info, info_span, warn};
 
 const FADE_IN_FRAMES: usize = 1_440; // 30 ms at 48 kHz
 const OAMD_NONE_SENTINEL: u16 = u16::MAX;
@@ -299,6 +302,192 @@ impl LiveRuntimeControl {
     }
 }
 
+/// Generation-fenced pipeline health state reported from `spatialfin-dsp-rt` and background ingest
+/// workers to `RoomBackend`'s watchdog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PipelineHealthState {
+    Starting,
+    Streaming,
+    Recovering {
+        stage: String,
+        code: String,
+    },
+    Stalled {
+        stage: String,
+        code: String,
+    },
+    Failed {
+        stage: String,
+        code: String,
+        retryable: bool,
+    },
+    CleanEof,
+}
+
+impl PipelineHealthState {
+    pub fn as_label(&self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Streaming => "streaming",
+            Self::Recovering { .. } => "recovering",
+            Self::Stalled { .. } => "stalled",
+            Self::Failed { .. } => "failed",
+            Self::CleanEof => "clean_eof",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PipelineHealthSnapshot {
+    pub pipeline_epoch: u64,
+    pub barrier_seq: u64,
+    pub state: PipelineHealthState,
+    pub state_label: &'static str,
+    pub counters: PipelineRecoveryCounters,
+    pub last_fault: Option<(String, String, bool)>,
+    pub last_progress_avr_us: i64,
+}
+
+/// Shared, generation-fenced pipeline health and recovery counter tracker.
+pub struct PipelineHealthTracker {
+    pub pipeline_epoch: u64,
+    pub barrier_seq: u64,
+    state: Mutex<PipelineHealthState>,
+    last_fault: Mutex<Option<(String, String, bool)>>,
+    last_progress_avr_us: AtomicI64,
+    http_retries: AtomicU64,
+    decode_skips: AtomicU64,
+    alsa_xruns: AtomicU64,
+    alsa_reopens: AtomicU64,
+}
+
+impl PipelineHealthTracker {
+    pub fn new(pipeline_epoch: u64, barrier_seq: u64) -> Self {
+        Self {
+            pipeline_epoch,
+            barrier_seq,
+            state: Mutex::new(PipelineHealthState::Starting),
+            last_fault: Mutex::new(None),
+            last_progress_avr_us: AtomicI64::new(clock_boottime_us()),
+            http_retries: AtomicU64::new(0),
+            decode_skips: AtomicU64::new(0),
+            alsa_xruns: AtomicU64::new(0),
+            alsa_reopens: AtomicU64::new(0),
+        }
+    }
+
+    pub fn record_streaming(&self, now_avr_us: i64) {
+        self.last_progress_avr_us
+            .store(now_avr_us, Ordering::Release);
+        if let Ok(mut g) = self.state.lock() {
+            if !matches!(*g, PipelineHealthState::Failed { .. } | PipelineHealthState::CleanEof) {
+                *g = PipelineHealthState::Streaming;
+            }
+        }
+    }
+
+    pub fn record_progress(&self, now_avr_us: i64) {
+        self.last_progress_avr_us
+            .store(now_avr_us, Ordering::Release);
+    }
+
+    pub fn record_recovering(&self, stage: impl Into<String>, code: impl Into<String>) {
+        let stage = stage.into();
+        let code = code.into();
+        if let Ok(mut f) = self.last_fault.lock() {
+            *f = Some((stage.clone(), code.clone(), true));
+        }
+        if let Ok(mut g) = self.state.lock() {
+            if !matches!(*g, PipelineHealthState::Failed { .. } | PipelineHealthState::CleanEof) {
+                *g = PipelineHealthState::Recovering { stage, code };
+            }
+        }
+    }
+
+    pub fn record_stalled(&self, stage: impl Into<String>, code: impl Into<String>) {
+        let stage = stage.into();
+        let code = code.into();
+        if let Ok(mut f) = self.last_fault.lock() {
+            *f = Some((stage.clone(), code.clone(), true));
+        }
+        if let Ok(mut g) = self.state.lock() {
+            if !matches!(*g, PipelineHealthState::Failed { .. } | PipelineHealthState::CleanEof) {
+                *g = PipelineHealthState::Stalled { stage, code };
+            }
+        }
+    }
+
+    pub fn record_failed(&self, stage: impl Into<String>, code: impl Into<String>, retryable: bool) {
+        let stage = stage.into();
+        let code = code.into();
+        if let Ok(mut f) = self.last_fault.lock() {
+            *f = Some((stage.clone(), code.clone(), retryable));
+        }
+        if let Ok(mut g) = self.state.lock() {
+            *g = PipelineHealthState::Failed {
+                stage,
+                code,
+                retryable,
+            };
+        }
+    }
+
+    pub fn record_clean_eof(&self) {
+        if let Ok(mut g) = self.state.lock() {
+            if !matches!(*g, PipelineHealthState::Failed { .. }) {
+                *g = PipelineHealthState::CleanEof;
+            }
+        }
+    }
+
+    pub fn inc_http_retries(&self) -> u64 {
+        self.http_retries.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn inc_decode_skips(&self) -> u64 {
+        self.decode_skips.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn inc_alsa_xruns(&self) -> u64 {
+        self.alsa_xruns.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn inc_alsa_reopens(&self) -> u64 {
+        self.alsa_reopens.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn counters(&self) -> PipelineRecoveryCounters {
+        PipelineRecoveryCounters {
+            http_retries: self.http_retries.load(Ordering::Relaxed),
+            decode_skips: self.decode_skips.load(Ordering::Relaxed),
+            alsa_xruns: self.alsa_xruns.load(Ordering::Relaxed),
+            alsa_reopens: self.alsa_reopens.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn last_fault(&self) -> Option<(String, String, bool)> {
+        self.last_fault.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn snapshot(&self) -> PipelineHealthSnapshot {
+        let state = self
+            .state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(PipelineHealthState::Starting);
+        let state_label = state.as_label();
+        PipelineHealthSnapshot {
+            pipeline_epoch: self.pipeline_epoch,
+            barrier_seq: self.barrier_seq,
+            state,
+            state_label,
+            counters: self.counters(),
+            last_fault: self.last_fault(),
+            last_progress_avr_us: self.last_progress_avr_us.load(Ordering::Acquire),
+        }
+    }
+}
+
 /// Active playback pipeline handle managing the dedicated OS DSP/ingest thread for one session.
 pub struct ActivePipelineHandle {
     stop_flag: Arc<AtomicBool>,
@@ -306,6 +495,10 @@ pub struct ActivePipelineHandle {
 }
 
 impl ActivePipelineHandle {
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(|h| h.is_finished())
+    }
+
     /// Signals the pipeline thread to exit without blocking the caller (used on hot RPC paths
     /// such as `playback.ready` / `playback.pause` / `playback.stall` so `T_play` lead budgets
     /// are never stalled by an in-flight HTTP Range read).
@@ -329,6 +522,10 @@ impl Drop for ActivePipelineHandle {
 }
 
 pub struct PipelineLaunchParams {
+    pub room_id: String,
+    pub session_id: String,
+    pub barrier_seq: u64,
+    pub pipeline_epoch: u64,
     pub stream_url: String,
     pub jellyfin_token: Option<RedactedSecret>,
     pub audio_stream_index: i32,
@@ -358,6 +555,20 @@ pub struct PipelineLaunchParams {
     pub allow_discrete_edits: bool,
     pub force_fallback_flag: Option<Arc<AtomicBool>>,
     pub local_alsa_handle: Option<LocalAlsaHandle>,
+    pub rt_handle: Option<tokio::runtime::Handle>,
+    pub health_tracker: Option<Arc<PipelineHealthTracker>>,
+    pub auto_sync_tap: Option<Arc<AutoSyncReferenceTap>>,
+}
+
+/// Aligns bitstream burst 0's `play_at_avr_us` to the trimmed first packet PTS so backward-seek
+/// major-sync alignment never pulls burst 0 earlier than `t_dac_0_avr_us`.
+pub fn align_bitstream_first_burst_play_at_us(
+    t_dac_0_avr_us: i64,
+    start_pts_us: i64,
+    first_pkt_pts_us: i64,
+) -> i64 {
+    let delta = first_pkt_pts_us.saturating_sub(start_pts_us);
+    t_dac_0_avr_us.saturating_add(delta.max(0))
 }
 
 /// Spawns a dedicated named OS thread (`spatialfin-dsp-rt`) that pulls media from Jellyfin over
@@ -386,6 +597,14 @@ pub fn spawn_session_pipeline(params: PipelineLaunchParams) -> ActivePipelineHan
 enum BitstreamExit {
     Finished,
     Stopped,
+    IngestFailed {
+        stage: String,
+        code: String,
+        retryable: bool,
+    },
+    AlsaTransient {
+        code: &'static str,
+    },
     Fallback {
         reason: &'static str,
         buffered_packets: Vec<RawCompressedPacket>,
@@ -404,8 +623,10 @@ fn send_bitstream_cmd_blocking(
         if stop.load(Ordering::SeqCst) {
             return Err("stopped");
         }
-        if alsa_handle.bitstream_status() == LocalAlsaBitstreamStatus::Failed {
-            return Err("alsa_bitstream_open_failed");
+        match alsa_handle.bitstream_status() {
+            LocalAlsaBitstreamStatus::Failed => return Err("alsa_bitstream_open_failed"),
+            LocalAlsaBitstreamStatus::FailedTransient => return Err("alsa_io"),
+            LocalAlsaBitstreamStatus::Idle | LocalAlsaBitstreamStatus::Active => {}
         }
         if force_fallback.is_some_and(|f| f.load(Ordering::Acquire)) {
             return Err("room_muted_requires_lpcm");
@@ -417,7 +638,7 @@ fn send_bitstream_cmd_blocking(
                 std::thread::sleep(Duration::from_millis(2));
             }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                return Err("alsa_bitstream_open_failed");
+                return Err("alsa_io");
             }
         }
     }
@@ -444,6 +665,14 @@ fn run_bitstream_loop(
     if let Some(ref snap) = params.live_renderer {
         snap.update_metrics("hdmi_bitstream", None, false, None);
     }
+    if let Some(ref tap) = params.auto_sync_tap {
+        tap.set_bitstream_codec_params(BitstreamCodecParamsSnapshot {
+            codec_name: params.source_codec.clone(),
+            sample_rate_hz: cfg.sample_rate_hz,
+            channels: cfg.channels,
+            extradata: Vec::new(),
+        });
+    }
 
     // 1. Emit burst-quantized IEC 61937 Type 3 PAUSE pre-roll before codec-typed frame 0
     let n_preroll = if params.actual_preroll_us > 0 {
@@ -468,6 +697,8 @@ fn run_bitstream_loop(
         ) {
             return if err == "stopped" {
                 BitstreamExit::Stopped
+            } else if err == "alsa_io" {
+                BitstreamExit::AlsaTransient { code: "alsa_io" }
             } else {
                 BitstreamExit::Fallback {
                     reason: err,
@@ -537,12 +768,18 @@ fn run_bitstream_loop(
             if stop.load(Ordering::SeqCst) {
                 return BitstreamExit::Stopped;
             }
-            if alsa_handle.bitstream_status() == LocalAlsaBitstreamStatus::Failed {
-                return BitstreamExit::Fallback {
-                    reason: "alsa_bitstream_open_failed",
-                    buffered_packets: lookahead.into_iter().collect(),
-                    resume_pts_us: last_pts_us,
-                };
+            match alsa_handle.bitstream_status() {
+                LocalAlsaBitstreamStatus::Failed => {
+                    return BitstreamExit::Fallback {
+                        reason: "alsa_bitstream_open_failed",
+                        buffered_packets: lookahead.into_iter().collect(),
+                        resume_pts_us: last_pts_us,
+                    };
+                }
+                LocalAlsaBitstreamStatus::FailedTransient => {
+                    return BitstreamExit::AlsaTransient { code: "alsa_io" };
+                }
+                LocalAlsaBitstreamStatus::Idle | LocalAlsaBitstreamStatus::Active => {}
             }
             if params
                 .force_fallback_flag
@@ -557,11 +794,20 @@ fn run_bitstream_loop(
             }
 
             if let Err(e) = fill_lookahead(source, &mut lookahead, &mut demux_eof, 48) {
-                warn!("Bitstream demux error: {}", e);
-                return BitstreamExit::Fallback {
-                    reason: "bitstream_packetize_error",
-                    buffered_packets: lookahead.into_iter().collect(),
-                    resume_pts_us: last_pts_us,
+                warn!("Bitstream demux/ingest error: {}", e);
+                if let Some((stage, code, retryable)) =
+                    params.health_tracker.as_ref().and_then(|h| h.last_fault())
+                {
+                    return BitstreamExit::IngestFailed {
+                        stage,
+                        code,
+                        retryable,
+                    };
+                }
+                return BitstreamExit::IngestFailed {
+                    stage: "ingest".to_string(),
+                    code: "http_reset".to_string(),
+                    retryable: true,
                 };
             }
             if lookahead.is_empty() {
@@ -569,7 +815,7 @@ fn run_bitstream_loop(
                     warn!("Bitstream spdif flush error: {}", e);
                 }
                 while let Some((b_pts, bytes)) = packetizer.pop_burst() {
-                    if send_bitstream_cmd_blocking(
+                    if let Err(err) = send_bitstream_cmd_blocking(
                         alsa_handle,
                         stop,
                         params.force_fallback_flag.as_deref(),
@@ -580,24 +826,38 @@ fn run_bitstream_loop(
                             config: cfg,
                             iec61937_bytes: bytes,
                         },
-                    )
-                    .is_err()
-                    {
-                        return BitstreamExit::Stopped;
+                    ) {
+                        return if err == "stopped" {
+                            BitstreamExit::Stopped
+                        } else if err == "alsa_io" {
+                            BitstreamExit::AlsaTransient { code: "alsa_io" }
+                        } else {
+                            BitstreamExit::Fallback {
+                                reason: err,
+                                buffered_packets: Vec::new(),
+                                resume_pts_us: b_pts.max(0),
+                            }
+                        };
                     }
                     next_play_at_us += burst_dur_us;
                 }
                 return BitstreamExit::Finished;
             }
 
-            // Skip backward-seek pre-roll cleanly at independent/major-sync boundaries
+            // Skip backward-seek pre-roll cleanly at independent/major-sync boundaries and shift
+            // burst 0's launch time by `(first_pkt.pts_us - params.start_pts_us)` (clamped >= 0).
             if !seek_trimmed {
                 while lookahead.len() > 1 {
                     let front = lookahead.front().unwrap();
                     let next_p = lookahead.get(1).unwrap();
-                    if front.pts_us + front.duration_us <= params.start_pts_us - 15_000 {
+                    if front.pts_us + front.duration_us <= params.start_pts_us {
                         if matches!(bs_codec, BitstreamCodec::TrueHd | BitstreamCodec::TrueHdAtmos)
                             && !next_p.is_major_sync
+                        {
+                            break;
+                        }
+                        if matches!(bs_codec, BitstreamCodec::Eac3 | BitstreamCodec::Eac3Joc)
+                            && is_eac3_dependent_packet(&next_p.data)
                         {
                             break;
                         }
@@ -605,6 +865,13 @@ fn run_bitstream_loop(
                     } else {
                         break;
                     }
+                }
+                if let Some(first_pkt) = lookahead.front() {
+                    next_play_at_us = align_bitstream_first_burst_play_at_us(
+                        params.t_dac_0_avr_us,
+                        params.start_pts_us,
+                        first_pkt.pts_us,
+                    );
                 }
                 seek_trimmed = true;
             }
@@ -639,10 +906,16 @@ fn run_bitstream_loop(
                                 iec61937_bytes: pause_bytes.clone(),
                             },
                         ) {
-                            return BitstreamExit::Fallback {
-                                reason: err,
-                                buffered_packets: lookahead.into_iter().collect(),
-                                resume_pts_us: last_pts_us,
+                            return if err == "stopped" {
+                                BitstreamExit::Stopped
+                            } else if err == "alsa_io" {
+                                BitstreamExit::AlsaTransient { code: "alsa_io" }
+                            } else {
+                                BitstreamExit::Fallback {
+                                    reason: err,
+                                    buffered_packets: lookahead.into_iter().collect(),
+                                    resume_pts_us: last_pts_us,
+                                }
                             };
                         }
                         next_play_at_us += burst_dur_us;
@@ -714,6 +987,18 @@ fn run_bitstream_loop(
             let Some(pkt) = lookahead.pop_front() else {
                 continue;
             };
+            if let Some(ref tap) = params.auto_sync_tap {
+                let now_us = clock_boottime_us();
+                if tap.is_armed(now_us) {
+                    tap.push_bitstream_packet(
+                        now_us,
+                        params.barrier_seq,
+                        pkt.pts_us,
+                        pkt.is_major_sync,
+                        &pkt.data,
+                    );
+                }
+            }
             last_pts_us = pkt.pts_us;
             let pkt_dur_us = pkt.duration_us;
             if let Err(e) = packetizer.push_packet(pkt.pts_us, &pkt.data) {
@@ -741,6 +1026,8 @@ fn run_bitstream_loop(
                 ) {
                     return if err == "stopped" {
                         BitstreamExit::Stopped
+                    } else if err == "alsa_io" {
+                        BitstreamExit::AlsaTransient { code: "alsa_io" }
                     } else {
                         BitstreamExit::Fallback {
                             reason: err,
@@ -748,6 +1035,9 @@ fn run_bitstream_loop(
                             resume_pts_us: burst_pts_us.max(0),
                         }
                     };
+                }
+                if let Some(ref h) = params.health_tracker {
+                    h.record_streaming(clock_boottime_us());
                 }
                 let step_us = if burst_bytes_len > 0 && cfg.sample_rate_hz > 0 && cfg.channels > 0 {
                     ((burst_bytes_len as i64) * 1_000_000)
@@ -764,12 +1054,18 @@ fn run_bitstream_loop(
                     if stop.load(Ordering::SeqCst) {
                         return BitstreamExit::Stopped;
                     }
-                    if alsa_handle.bitstream_status() == LocalAlsaBitstreamStatus::Failed {
-                        return BitstreamExit::Fallback {
-                            reason: "alsa_bitstream_open_failed",
-                            buffered_packets: lookahead.into_iter().collect(),
-                            resume_pts_us: last_pts_us,
-                        };
+                    match alsa_handle.bitstream_status() {
+                        LocalAlsaBitstreamStatus::Failed => {
+                            return BitstreamExit::Fallback {
+                                reason: "alsa_bitstream_open_failed",
+                                buffered_packets: lookahead.into_iter().collect(),
+                                resume_pts_us: last_pts_us,
+                            };
+                        }
+                        LocalAlsaBitstreamStatus::FailedTransient => {
+                            return BitstreamExit::AlsaTransient { code: "alsa_io" };
+                        }
+                        LocalAlsaBitstreamStatus::Idle | LocalAlsaBitstreamStatus::Active => {}
                     }
                     if params
                         .force_fallback_flag
@@ -798,22 +1094,42 @@ fn run_bitstream_loop(
 }
 
 fn run_pipeline_loop(mut params: PipelineLaunchParams, stop: Arc<AtomicBool>, mut launch_clear_seq: u64) {
+    let span = info_span!(
+        "spatialfin_dsp_rt",
+        room_id = %params.room_id,
+        session_id = %params.session_id,
+        barrier_seq = params.barrier_seq,
+        pipeline_epoch = params.pipeline_epoch
+    );
+    let _entered = span.enter();
     info!("spatialfin-dsp-rt starting url={} pts={}", params.stream_url, params.start_pts_us);
     let mut owned_rt: Option<tokio::runtime::Runtime> = None;
     let mut source = if let Some(pre) = params.preopened_source.take() {
         pre
     } else {
-        let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-        else {
-            warn!("Failed to initialize pipeline ingest runtime");
-            return;
+        let rt_handle = if let Some(handle) = params
+            .rt_handle
+            .as_ref()
+            .filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        {
+            handle.clone()
+        } else {
+            let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+            else {
+                warn!("Failed to initialize pipeline ingest runtime");
+                if let Some(ref h) = params.health_tracker {
+                    h.record_failed("ingest", "http_reset", true);
+                }
+                return;
+            };
+            let h = rt.handle().clone();
+            owned_rt = Some(rt);
+            h
         };
-        let rt_handle = rt.handle().clone();
-        owned_rt = Some(rt);
-        match open_audio_source_stream_blocking(
+        match open_audio_source_stream_blocking_with_health(
             RangeReaderConfig {
                 url: params.stream_url.clone(),
                 jellyfin_token: params.jellyfin_token.clone(),
@@ -824,10 +1140,15 @@ fn run_pipeline_loop(mut params: PipelineLaunchParams, stop: Arc<AtomicBool>, mu
             params.audio_stream_index,
             params.start_pts_us,
             rt_handle,
+            params.health_tracker.clone(),
+            Some(stop.clone()),
         ) {
             Ok(src) => src,
             Err(e) => {
                 warn!("Pipeline audio stream open failed: {}", e);
+                if let Some(ref h) = params.health_tracker {
+                    h.record_failed(e.stage, e.code, e.retryable);
+                }
                 return;
             }
         }
@@ -862,7 +1183,37 @@ fn run_pipeline_loop(mut params: PipelineLaunchParams, stop: Arc<AtomicBool>, mu
                 &stop,
                 launch_clear_seq,
             ) {
-                BitstreamExit::Finished | BitstreamExit::Stopped => return,
+                BitstreamExit::Finished => {
+                    if let Some(ref h) = params.health_tracker {
+                        h.record_clean_eof();
+                    }
+                    return;
+                }
+                BitstreamExit::Stopped => return,
+                BitstreamExit::IngestFailed {
+                    stage,
+                    code,
+                    retryable,
+                } => {
+                    warn!(
+                        "HDMI bitstream halted on ingest/demux fault (stage={} code={} retryable={}); NOT latching bitstream downgrade",
+                        stage, code, retryable
+                    );
+                    if let Some(ref h) = params.health_tracker {
+                        h.record_failed(stage, code, retryable);
+                    }
+                    return;
+                }
+                BitstreamExit::AlsaTransient { code } => {
+                    warn!(
+                        "HDMI bitstream halted on transient ALSA fault (code={}); NOT latching bitstream downgrade",
+                        code
+                    );
+                    if let Some(ref h) = params.health_tracker {
+                        h.record_failed("alsa", code, true);
+                    }
+                    return;
+                }
                 BitstreamExit::Fallback {
                     reason,
                     mut buffered_packets,
@@ -876,14 +1227,30 @@ fn run_pipeline_loop(mut params: PipelineLaunchParams, stop: Arc<AtomicBool>, mu
                     // (1) Bump clear_seq & flush ALSA queue
                     params.live_hub.broadcast_stream_clear();
                     launch_clear_seq = params.live_hub.current_clear_seq();
+                    let fallback_dsp_delay_us = params.eq_profile.eq_group_delay_us.max(0)
+                        + crate::dsp::LIMITER_LOOKAHEAD_US;
+                    let fallback_hw_delay_us = params
+                        .room_profile
+                        .speakers
+                        .iter()
+                        .map(|s| s.fixed_hw_delay_us.clamp(0, crate::timing::MAX_HW_DELAY_US))
+                        .max()
+                        .unwrap_or(0);
                     // (2) Switch ALSA handle to LPCM (clears AES0 non-audio bit)
-                    let _ = alsa_handle.send_prepare_mode_blocking(
+                    if let Err(e) = alsa_handle.send_prepare_mode_blocking(
                         LocalAlsaOutputMode::Lpcm,
                         launch_clear_seq,
                         params.shared_drift.clone(),
+                        fallback_dsp_delay_us,
                         params.max_air_flight_us,
-                        0,
-                    );
+                        fallback_hw_delay_us,
+                    ) {
+                        warn!("ALSA LPCM fallback prepare_mode failed: {}", e);
+                        if let Some(ref h) = params.health_tracker {
+                            h.record_failed("alsa", "alsa_open_failed", false);
+                        }
+                        return;
+                    }
                     // (3) Disable bitstream drift mode (re-enable PI micro-resampler)
                     if let Some(ref sd) = params.shared_drift {
                         if let Ok(mut d) = sd.lock() {
@@ -902,8 +1269,20 @@ fn run_pipeline_loop(mut params: PipelineLaunchParams, stop: Arc<AtomicBool>, mu
                     }
                     fallback_override_reason = Some(reason);
                     let now_rejoin = clock_boottime_us();
-                    base_t_dac_0_avr_us = now_rejoin + 40_000;
                     effective_sendspin_buf_us = 80_000; // Local-only HDMI fast rejoin without 600 ms fill
+                    let (rejoin_t_dac_0, rejoin_t_play, _, _) =
+                        crate::timing::compute_unified_causal_launch(
+                            now_rejoin,
+                            0,
+                            fallback_dsp_delay_us,
+                            fallback_hw_delay_us,
+                            params.max_air_flight_us,
+                            effective_sendspin_buf_us,
+                            0,
+                            crate::timing::LAUNCH_MARGIN_US,
+                        );
+                    base_t_dac_0_avr_us = rejoin_t_dac_0;
+                    base_t_play_avr_us = rejoin_t_play;
                     rejoin_pts_sync = true;
                 }
             }
@@ -1070,7 +1449,24 @@ fn run_pipeline_loop(mut params: PipelineLaunchParams, stop: Arc<AtomicBool>, mu
                     break;
                 }
                 Err(e) => {
-                    warn!("spatialfin-dsp-rt decode error: {}", e);
+                    warn!("spatialfin-dsp-rt decode/ingest error: {}", e);
+                    if let Some(ref h) = params.health_tracker {
+                        if !matches!(h.snapshot().state, PipelineHealthState::Failed { .. }) {
+                            if e.starts_with("ingest/") {
+                                let code = e
+                                    .split_once(':')
+                                    .map(|(head, _)| head.trim_start_matches("ingest/"))
+                                    .unwrap_or("http_reset");
+                                let retryable = !matches!(
+                                    code,
+                                    "http_auth" | "http_not_found" | "ssrf_rejected"
+                                );
+                                h.record_failed("ingest", code, retryable);
+                            } else {
+                                h.record_failed("decode", "decode_error", false);
+                            }
+                        }
+                    }
                     return;
                 }
             }
@@ -1126,7 +1522,20 @@ fn run_pipeline_loop(mut params: PipelineLaunchParams, stop: Arc<AtomicBool>, mu
         let t_mlp_avr_us = base_t_play_avr_us + block_idx * 10_000;
         let pts_rounded = media_pts_us.round() as i64;
 
-        if block_idx % 5 == 0 {
+        if let Some(ref tap) = params.auto_sync_tap {
+            let now_us = clock_boottime_us();
+            if tap.is_armed(now_us) {
+                let mono = downmix_processed_block_to_mono_i16(&processed);
+                // Tag with actual DAC wire time `play_at_avr_us` (t_dac_avr_us), NOT +dsp_group_delay_us.
+                tap.push_lpcm_mono_48k_block(now_us, params.barrier_seq, play_at_avr_us, mono);
+            }
+        }
+
+        #[cfg(feature = "alsa-native")]
+        let alsa_owns_drift_anchor = params.local_alsa_handle.is_some();
+        #[cfg(not(feature = "alsa-native"))]
+        let alsa_owns_drift_anchor = false;
+        if !alsa_owns_drift_anchor && block_idx % 5 == 0 {
             if let Some(ref shared_drift) = params.shared_drift {
                 if let Ok(mut d) = shared_drift.lock() {
                     d.record_emitted(t_mlp_avr_us, pts_rounded);
@@ -1144,11 +1553,17 @@ fn run_pipeline_loop(mut params: PipelineLaunchParams, stop: Arc<AtomicBool>, mu
             play_at_avr_us,
             packets,
         );
+        if let Some(ref h) = params.health_tracker {
+            h.record_streaming(clock_boottime_us());
+        }
 
         media_pts_us += consumed_frames * 1_000_000.0 / BUS_SAMPLE_RATE_HZ as f64;
         block_idx += 1;
 
         if eof_reached && resampler.buffered_frames() < DSP_BLOCK_FRAMES + 6 {
+            if let Some(ref h) = params.health_tracker {
+                h.record_clean_eof();
+            }
             break;
         }
 

@@ -1,3 +1,7 @@
+use crate::auto_sync_ref::{
+    extract_8k_mono_reference, validate_sync_window, AutoSyncReferenceTap, SyncRefErrorCode,
+    TapCaptureMode, DEFAULT_ARM_DURATION_MS, SYNC_DECODE_TIMEOUT_SECS,
+};
 use crate::bitstream::{detect_stream_object_audio, parse_allow_discrete_edits};
 use crate::calibration_audio::{
     build_sweep_signals, generate_bandlimited_pink_noise_signal, generate_chime_signal,
@@ -11,8 +15,14 @@ use crate::calibration_tier2::{
     REF_CHIRP_DURATION_S,
 };
 use crate::dsp::{
-    compute_causal_launch, compute_logical_crossovers, compute_room_timing_delays, RoomEqProfile,
-    TheaterDspEngine, UpmixMode, VideoDriftController,
+    compute_logical_crossovers, compute_room_timing_delays, RoomEqProfile, TheaterDspEngine,
+    UpmixMode, VideoDriftController,
+};
+use crate::timing::{
+    canonical_codec_family, compute_unified_causal_launch, eld_monitor_matches,
+    resolve_effective_hw_delay, BITSTREAM_DECODE_PRIME_US, BITSTREAM_PREROLL_COLD_US,
+    BITSTREAM_PREROLL_WARM_US, LAUNCH_MARGIN_US, LPCM_DECODE_PRIME_US, MAX_HW_DELAY_US,
+    MAX_LEARNED_HW_DELAYS_PER_ROOM,
 };
 use crate::hdmi_cec::{CecStepOutcome, HdmiCecVolumeBridge, VolumeControlMode};
 use crate::hdmi_routing::{
@@ -20,12 +30,12 @@ use crate::hdmi_routing::{
     HdmiRouteDecision, HdmiRouteInput, HdmiRouteMode, StreamProbeResult,
 };
 use crate::ingest::{
-    open_audio_source_stream_blocking, AudioSourceStream, RangeReaderConfig,
+    open_audio_source_stream_blocking_with_health, AudioSourceStream, RangeReaderConfig,
     DEFAULT_RANGE_SKIP_THRESHOLD_BYTES,
 };
 use crate::local_alsa::{
-    discover_local_alsa_outputs, lookup_cached_device, probe_local_alsa_chime,
-    LocalAlsaOutputConfig, LocalAlsaOutputManager, LocalAlsaOutputMode,
+    discover_local_alsa_outputs, is_deterministic_alsa_capability_error, lookup_cached_device,
+    probe_local_alsa_chime, LocalAlsaOutputConfig, LocalAlsaOutputManager, LocalAlsaOutputMode,
     DEFAULT_LOCAL_ALSA_HW_DELAY_US,
 };
 use crate::ma_bridge::{
@@ -34,7 +44,7 @@ use crate::ma_bridge::{
 };
 use crate::runtime::{
     spawn_session_pipeline, ActivePipelineHandle, LiveRendererSnapshot, LiveRuntimeControl,
-    PipelineLaunchParams,
+    PipelineHealthState, PipelineHealthTracker, PipelineLaunchParams,
 };
 use crate::visualizer::{spawn_visualizer_publisher, VisualizerHandle};
 use crate::sendspin::{EndpointEvent, SendspinDownstreamBridge, SendspinLiveHub};
@@ -54,37 +64,61 @@ use avr_protocol::http::{
 use avr_protocol::ssrf::{validate_stream_url_syntax, SsrfPolicy};
 use avr_protocol::{
     advertised_codecs, clock_boottime_us, validate_cec_step, validate_hdmi_output_mode,
-    AvrStatusResponse, CalibrationApplyRequest, CalibrationApplyResponse,
+    ArmSyncReferenceOkPayload, ArmSyncReferenceRequest, AvrStatusResponse, CalibrationApplyRequest, CalibrationApplyResponse,
     CalibrationBundleResponse, CalibrationCenterSnapOkPayload, CalibrationCenterSnapPayload,
     CalibrationChimeRequest, CalibrationLipSyncChirpOkPayload, CalibrationLipSyncChirpPayload,
     CalibrationRevertResponse, CalibrationSweepAbortResponse, CalibrationSweepStartRequest,
     CalibrationSweepStartResponse, CalibrationSweepUploadResponse, CreateRoomRequest,
-    DeleteRoomResponse, HelloOkPayload, HelloRequest, LocalOutputPairRequest,
+    DeleteRoomResponse, DeleteSyncDelaysResponse, HelloOkPayload, HelloRequest,
+    LearnedHardwareDelay, LocalOutputPairRequest,
     LocalOutputProbeChimeRequest, LocalOutputsDiscoverResponse, MusicAssistantSettingsRequest,
     MusicAssistantSettingsResponse, NoiseEndpointProvisionRequest, NoiseEndpointProvisionResponse,
-    PairedSpeakerEndpointInfo, PlaybackLoadOkPayload, PlaybackLoadRequest, PlaybackPauseOkPayload,
-    PlaybackPauseRequest, PlaybackReadyOkPayload, PlaybackReadyRequest,
+    PairedSpeakerEndpointInfo, PlaybackAudioInterruptedPayload,
+    PlaybackAudioRecoveredPayload, PlaybackLoadOkPayload, PlaybackLoadRequest,
+    PlaybackPauseOkPayload, PlaybackPauseRequest, PlaybackReadyOkPayload, PlaybackReadyRequest,
     PlaybackResyncRequiredPayload, PlaybackStallRequest, PlaybackVideoTimingPayload,
-    RedactedSecret, RoomControlsUpdateRequest, RoomProfileResponse, RoomProfileUpdatedPayload,
+    RedactedSecret, RoomControlsUpdateRequest, RoomFaultEvent, RoomProfileResponse,
+    RoomProfileUpdatedPayload,
     RoomSetEqBypassOkPayload, RoomSetEqBypassRequest, RoomSetUpmixModeOkPayload,
     RoomSetUpmixModeRequest, RoomSetVolumeOkPayload, RoomSetVolumeRequest, RoomSpeakerConfig,
     RoomStateChangedPayload, RoomSummary, RoomsListResponse, SessionHeartbeatPayload,
     SessionReleasedPayload, SessionStartOkPayload, SessionStartRequest, SessionStopOkPayload,
-    SessionStopRequest, SpeakerPairRequest, SpeakerPairResponse, SpeakerProbeChimeRequest,
-    SpeakerUnpairResponse, SpeakersDiscoverResponse, SpeakersListResponse, UpdateRoomRequest,
+    SessionStopRequest, SetSyncDelayOkPayload, SetSyncDelayRequest, SpeakerPairRequest,
+    SpeakerPairResponse, SpeakerProbeChimeRequest, SpeakerUnpairResponse,
+    SpeakersDiscoverResponse, SpeakersListResponse, SyncDelayBudget, SyncReferenceRequest,
+    SyncReferenceResponse, UpdateRoomRequest,
     WsEnvelope, BUS_SAMPLE_RATE_HZ, DEFAULT_HEARTBEAT_TTL_MS, DEFAULT_MAX_SAFE_VOLUME,
     DEFAULT_PAUSE_IDLE_RELEASE_MS, DEFAULT_SENDSPIN_BUFFER_US, DEFAULT_VIDEO_TIMING_CADENCE_HZ,
     MAX_SPEAKER_SLOTS, PROTOCOL_VERSION,
 };
 use axum::http::StatusCode;
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Mutex, RwLock};
 use tracing::{info, warn};
+
+const MAX_RECENT_FAULTS: usize = 32;
+const SERVER_IN_PLACE_RECOVERY_BUDGET_MS: u32 = 4_500;
+const HARDWARE_STALL_THRESHOLD_US: i64 = 1_500_000;
+
+fn is_non_retryable_release_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "taken_over"
+            | "user_stopped"
+            | "auth_revoked"
+            | "hdmi_unplugged"
+            | "codec_unsupported"
+            | "fatal_decode_error"
+            | "http_auth"
+            | "http_not_found"
+            | "ssrf_rejected"
+    )
+}
 
 /// Tracks physical audio outputs (WS speaker `client_id`s, ALSA `device_id`s, Noise `client_id`s)
 /// currently claimed by an active cinema session or calibration run across rooms.
@@ -142,6 +176,7 @@ pub struct SharedServerState {
     pub disable_bitstream_edits: std::sync::RwLock<String>,
     pub client_bitstream_aware: std::sync::RwLock<HashMap<String, bool>>,
     pub total_room_count: std::sync::atomic::AtomicUsize,
+    pub rt_handle: std::sync::RwLock<Option<tokio::runtime::Handle>>,
 }
 
 impl SharedServerState {
@@ -209,7 +244,7 @@ type TrackProbeKey = (String, Option<String>, i32);
 
 struct ActiveCinemaSession {
     session_id: String,
-    _owner_client_id: String,
+    owner_client_id: String,
     barrier_seq: u64,
     state: String,
     source_codec: String,
@@ -229,6 +264,16 @@ struct ActiveCinemaSession {
     force_fallback_flag: Arc<AtomicBool>,
     launched_decode_chain: Option<String>,
     fallback_from_chain: Option<String>,
+    t_dac_0_avr_us: i64,
+    pipeline_health: Option<Arc<PipelineHealthTracker>>,
+    audio_interrupted_active: bool,
+    audio_interrupted_since: Option<Instant>,
+    audio_interrupted_stage: Option<String>,
+    active_delay_budget: Option<SyncDelayBudget>,
+    active_hw_delay_source: Option<String>,
+    active_delay_key: Option<String>,
+    active_eld_monitor_name: Option<String>,
+    session_hw_delay_override: Option<(String, i64, String)>,
 }
 
 struct RoomInner {
@@ -236,6 +281,7 @@ struct RoomInner {
     ws_endpoints: Vec<SendspinWsEndpointConfig>,
     local_alsa_outputs: Vec<LocalAlsaOutputConfig>,
     noise_client_ids: Vec<String>,
+    learned_hw_delays: BTreeMap<String, LearnedHardwareDelay>,
     dsp: TheaterDspEngine,
     sendspin: SendspinDownstreamBridge,
     ma_bridge: MusicAssistantHandoffAdapter,
@@ -243,6 +289,8 @@ struct RoomInner {
     active_pipeline: Option<ActivePipelineHandle>,
     active_calibration_playback: Option<(u64, CalibrationPlaybackHandle)>,
     calibration_playback_seq: u64,
+    pipeline_epoch: u64,
+    recent_faults: VecDeque<RoomFaultEvent>,
     active_eq_profile: RoomEqProfile,
     backup_eq_profile: Option<RoomEqProfile>,
     draft_eq_profile: Option<RoomEqProfile>,
@@ -254,6 +302,29 @@ struct RoomInner {
     hdmi_output_mode: HdmiOutputPolicy,
 }
 
+impl RoomInner {
+    fn push_fault(
+        &mut self,
+        barrier_seq: u64,
+        stage: impl Into<String>,
+        code: impl Into<String>,
+        retryable: bool,
+        recovered: bool,
+    ) {
+        if self.recent_faults.len() >= MAX_RECENT_FAULTS {
+            self.recent_faults.pop_front();
+        }
+        self.recent_faults.push_back(RoomFaultEvent {
+            ts_us: clock_boottime_us(),
+            barrier_seq,
+            stage: stage.into(),
+            code: code.into(),
+            retryable,
+            recovered,
+        });
+    }
+}
+
 pub struct RoomBackend {
     pub room_id: String,
     shared: Arc<SharedServerState>,
@@ -263,6 +334,7 @@ pub struct RoomBackend {
     live_control: Arc<LiveRuntimeControl>,
     live_renderer: Arc<LiveRendererSnapshot>,
     shared_drift: Arc<std::sync::Mutex<VideoDriftController>>,
+    auto_sync_tap: Arc<AutoSyncReferenceTap>,
     visualizer_handle: Arc<VisualizerHandle>,
     visualizer_shutdown_tx: tokio::sync::watch::Sender<bool>,
     cec_bridge: std::sync::RwLock<HdmiCecVolumeBridge>,
@@ -278,6 +350,14 @@ fn sanitize_persisted_upmix_mode(raw: &str) -> String {
 }
 
 impl RoomBackend {
+    pub fn auto_sync_tap(&self) -> Arc<AutoSyncReferenceTap> {
+        self.auto_sync_tap.clone()
+    }
+
+    pub fn shared_drift(&self) -> Arc<std::sync::Mutex<VideoDriftController>> {
+        self.shared_drift.clone()
+    }
+
     fn resolve_room_cec_path(
         shared: &SharedServerState,
         local_alsa_outputs: &[LocalAlsaOutputConfig],
@@ -476,6 +556,7 @@ impl RoomBackend {
             )),
             live_renderer: Arc::new(LiveRendererSnapshot::new()),
             shared_drift,
+            auto_sync_tap: Arc::new(AutoSyncReferenceTap::new()),
             visualizer_handle,
             visualizer_shutdown_tx,
             cec_bridge: std::sync::RwLock::new(cec_bridge),
@@ -484,6 +565,7 @@ impl RoomBackend {
                 ws_endpoints: record.ws_endpoints,
                 local_alsa_outputs: record.local_alsa_outputs,
                 noise_client_ids: record.noise_client_ids,
+                learned_hw_delays: record.learned_hw_delays,
                 dsp,
                 sendspin,
                 ma_bridge,
@@ -491,6 +573,8 @@ impl RoomBackend {
                 active_pipeline: None,
                 active_calibration_playback: None,
                 calibration_playback_seq: 0,
+                pipeline_epoch: 0,
+                recent_faults: VecDeque::with_capacity(MAX_RECENT_FAULTS),
                 active_eq_profile: active_eq,
                 backup_eq_profile: backup_eq,
                 draft_eq_profile: None,
@@ -662,6 +746,7 @@ impl RoomBackend {
             eq_bypass: g.dsp.eq_bypass(),
             upmix_mode: g.upmix_mode.clone(),
             hdmi_output_mode: g.hdmi_output_mode.as_str().to_string(),
+            learned_hw_delays: g.learned_hw_delays.clone(),
         }
     }
 
@@ -943,6 +1028,7 @@ impl RoomBackend {
                 Some(sid),
                 serde_json::to_value(SessionReleasedPayload {
                     reason: "server_shutdown".to_string(),
+                    retryable: Some(true),
                 })
                 .unwrap_or_else(|_| json!({})),
             );
@@ -951,10 +1037,20 @@ impl RoomBackend {
 
     pub async fn run_watchdog_tick(&self) {
         let now = Instant::now();
-        let mut released: Option<(String, &'static str)> = None;
+        let now_avr_us = clock_boottime_us();
+        let mut released: Option<(String, String, bool)> = None;
         let endpoint_events: Vec<EndpointEvent>;
         let mut telemetry_to_send: Option<(String, avr_protocol::TelemetrySessionPayload)> = None;
         let mut fallback_to_send: Option<(String, avr_protocol::DecoderFallbackPayload)> = None;
+        let mut interrupted_to_send: Option<(String, PlaybackAudioInterruptedPayload)> = None;
+        let mut recovered_to_send: Option<(String, PlaybackAudioRecoveredPayload)> = None;
+
+        // Snapshot local ALSA hardware progress before locking `RoomInner` so we never hold both locks.
+        let alsa_handles = self.local_alsa.all_handles().await;
+        let alsa_snapshots: Vec<crate::local_alsa::LocalAlsaHealthSnapshot> = alsa_handles
+            .iter()
+            .map(|h| h.health.snapshot())
+            .collect();
 
         {
             let mut g = self.inner.lock().await;
@@ -970,19 +1066,187 @@ impl RoomBackend {
                 if now.saturating_duration_since(s.last_heartbeat)
                     > Duration::from_millis(DEFAULT_HEARTBEAT_TTL_MS)
                 {
-                    released = Some((s.session_id.clone(), "heartbeat_timeout"));
+                    released = Some((s.session_id.clone(), "heartbeat_timeout".to_string(), true));
                 } else if s.paused_since.is_some_and(|p| {
                     now.saturating_duration_since(p)
                         > Duration::from_millis(DEFAULT_PAUSE_IDLE_RELEASE_MS)
                 }) {
-                    released = Some((s.session_id.clone(), "pause_idle_timeout"));
+                    released = Some((s.session_id.clone(), "pause_idle_timeout".to_string(), true));
                 }
             }
 
-            if let Some((ref sid, reason)) = released {
+            // Phase 1 pipeline/ALSA/drift/speaker health supervision while `state == "playing"`.
+            if released.is_none() && g.active_session.is_some() {
+                let critical_online = g.sendspin.critical_front_roles_online();
+                let pipeline_finished = g
+                    .active_pipeline
+                    .as_ref()
+                    .is_some_and(|p| p.is_finished());
+                let drift_stale = self
+                    .shared_drift
+                    .lock()
+                    .map(|d| d.is_emitted_stale(now_avr_us, HARDWARE_STALL_THRESHOLD_US))
+                    .unwrap_or(false);
+
+                let mut fault_to_record: Option<(u64, String, String, bool, bool)> = None;
+                {
+                    let s = g.active_session.as_mut().unwrap();
+                    let is_playing = s.state == "playing";
+                    let past_launch_grace =
+                        is_playing && s.t_dac_0_avr_us > 0 && now_avr_us > s.t_dac_0_avr_us + HARDWARE_STALL_THRESHOLD_US;
+
+                    let health_snap = s.pipeline_health.as_ref().map(|h| h.snapshot());
+
+                    // Inspect local ALSA outputs for stalls/faults once past launch grace.
+                    let alsa_fault = alsa_snapshots.iter().find_map(|st| {
+                        if !st.pcm_healthy {
+                            Some(("alsa".to_string(), "alsa_io".to_string(), true))
+                        } else if past_launch_grace
+                            && (st.last_hw_commit_us == 0
+                                || now_avr_us.saturating_sub(st.last_hw_commit_us)
+                                    > HARDWARE_STALL_THRESHOLD_US)
+                        {
+                            Some(("alsa".to_string(), "alsa_stalled".to_string(), true))
+                        } else {
+                            None
+                        }
+                    });
+
+                    let mut detected_issue: Option<(String, String, bool, bool)> = None; // (stage, code, retryable, recovering)
+
+                    if let Some(ref hs) = health_snap {
+                        match &hs.state {
+                            PipelineHealthState::Failed {
+                                stage,
+                                code,
+                                retryable,
+                            } => {
+                                detected_issue =
+                                    Some((stage.clone(), code.clone(), *retryable, false));
+                            }
+                            PipelineHealthState::Stalled { stage, code } => {
+                                detected_issue = Some((stage.clone(), code.clone(), true, true));
+                            }
+                            PipelineHealthState::Recovering { stage, code } => {
+                                // Only emit `playback.audio_interrupted` if headroom actually emptied or hardware stalled.
+                                if past_launch_grace && (drift_stale || alsa_fault.is_some()) {
+                                    detected_issue =
+                                        Some((stage.clone(), code.clone(), true, true));
+                                }
+                            }
+                            PipelineHealthState::CleanEof => {}
+                            PipelineHealthState::Starting | PipelineHealthState::Streaming => {
+                                if is_playing && pipeline_finished {
+                                    let (st, cd, ret) = hs.last_fault.clone().unwrap_or_else(|| {
+                                        ("ingest".to_string(), "http_reset".to_string(), true)
+                                    });
+                                    detected_issue = Some((st, cd, ret, false));
+                                }
+                            }
+                        }
+                    } else if is_playing && pipeline_finished {
+                        detected_issue =
+                            Some(("ingest".to_string(), "http_reset".to_string(), true, false));
+                    }
+
+                    if detected_issue.is_none() && is_playing && !critical_online {
+                        detected_issue = Some((
+                            "speaker".to_string(),
+                            "critical_speaker_offline".to_string(),
+                            true,
+                            true,
+                        ));
+                    }
+
+                    if detected_issue.is_none() {
+                        if let Some((stage, code, retryable)) = alsa_fault {
+                            detected_issue = Some((stage, code, retryable, true));
+                        } else if past_launch_grace && drift_stale {
+                            detected_issue = Some((
+                                "alsa".to_string(),
+                                "alsa_stalled".to_string(),
+                                true,
+                                true,
+                            ));
+                        }
+                    }
+
+                    if let Some((stage, code, retryable, recovering)) = detected_issue {
+                        if !retryable {
+                            let release_reason = if code == "decode_error" {
+                                "fatal_decode_error".to_string()
+                            } else {
+                                code.clone()
+                            };
+                            fault_to_record =
+                                Some((s.barrier_seq, stage.clone(), code.clone(), false, false));
+                            released = Some((s.session_id.clone(), release_reason, false));
+                        } else if !recovering {
+                            fault_to_record =
+                                Some((s.barrier_seq, stage.clone(), code.clone(), true, false));
+                            released = Some((s.session_id.clone(), code.clone(), true));
+                        } else if !s.audio_interrupted_active {
+                            s.audio_interrupted_active = true;
+                            s.audio_interrupted_since = Some(now);
+                            s.audio_interrupted_stage = Some(stage.clone());
+                            fault_to_record =
+                                Some((s.barrier_seq, stage.clone(), code.clone(), true, false));
+                            interrupted_to_send = Some((
+                                s.session_id.clone(),
+                                PlaybackAudioInterruptedPayload {
+                                    barrier_seq: s.barrier_seq,
+                                    stage,
+                                    code,
+                                    retryable: true,
+                                    recovering: true,
+                                    recovery_budget_ms: SERVER_IN_PLACE_RECOVERY_BUDGET_MS,
+                                },
+                            ));
+                        } else if s.audio_interrupted_since.is_some_and(|since| {
+                            now.saturating_duration_since(since)
+                                > Duration::from_millis(SERVER_IN_PLACE_RECOVERY_BUDGET_MS as u64)
+                        }) {
+                            fault_to_record =
+                                Some((s.barrier_seq, stage.clone(), code.clone(), true, false));
+                            released = Some((s.session_id.clone(), code, true));
+                        }
+                    } else if s.audio_interrupted_active {
+                        let elapsed_ms = s
+                            .audio_interrupted_since
+                            .map(|t| now.saturating_duration_since(t).as_millis() as u32)
+                            .unwrap_or(0);
+                        let stage = s
+                            .audio_interrupted_stage
+                            .take()
+                            .unwrap_or_else(|| "ingest".to_string());
+                        s.audio_interrupted_active = false;
+                        s.audio_interrupted_since = None;
+                        fault_to_record = Some((
+                            s.barrier_seq,
+                            stage.clone(),
+                            "recovered".to_string(),
+                            true,
+                            true,
+                        ));
+                        recovered_to_send = Some((
+                            s.session_id.clone(),
+                            PlaybackAudioRecoveredPayload {
+                                barrier_seq: s.barrier_seq,
+                                stage,
+                                elapsed_ms,
+                            },
+                        ));
+                    }
+                }
+                if let Some((bseq, stage, code, retryable, recovered)) = fault_to_record {
+                    g.push_fault(bseq, stage, code, retryable, recovered);
+                }
+            }
+
+            if let Some((ref sid, ref reason, retryable)) = released {
                 warn!(
-                    "Watchdog releasing room={} session_id={} reason={}",
-                    self.room_id, sid, reason
+                    "Watchdog releasing room={} session_id={} reason={} retryable={}",
+                    self.room_id, sid, reason, retryable
                 );
                 if let Some(p) = g.active_pipeline.take() {
                     p.stop();
@@ -1047,7 +1311,15 @@ impl RoomBackend {
                 if fallback_active && !s.fallback_broadcast_sent {
                     s.fallback_broadcast_sent = true;
                     if s.bitstream_codec.is_some() && !is_bitstream_now {
-                        s.bitstream_failed_for_session = true;
+                        // Only latch session-wide bitstream downgrade on deterministic ALSA/format rejection.
+                        if matches!(
+                            fallback_reason,
+                            Some("alsa_bitstream_open_failed")
+                                | Some("bitstream_packetize_error")
+                                | Some("room_muted_requires_lpcm")
+                        ) {
+                            s.bitstream_failed_for_session = true;
+                        }
                         s.bitstream_codec = None;
                         if let Some(reason) = fallback_reason {
                             s.hdmi_route_reason = Some(reason.to_string());
@@ -1097,6 +1369,23 @@ impl RoomBackend {
                     .lock()
                     .map(|d| (d.last_drift_us(), d.current_ppm()))
                     .unwrap_or((0, 0.0));
+                let health_snap = s.pipeline_health.as_ref().map(|h| h.snapshot());
+                let mut counters = health_snap
+                    .as_ref()
+                    .map(|h| h.counters.clone())
+                    .unwrap_or_default();
+                for st in &alsa_snapshots {
+                    counters.alsa_xruns = counters.alsa_xruns.saturating_add(st.xrun_count as u64);
+                    counters.alsa_reopens =
+                        counters.alsa_reopens.saturating_add(st.reopen_count as u64);
+                }
+                let (last_fault_stage, last_fault_code) = health_snap
+                    .as_ref()
+                    .and_then(|h| h.last_fault.as_ref())
+                    .map(|(st, cd, _)| (Some(st.clone()), Some(cd.clone())))
+                    .unwrap_or((None, None));
+                let pipeline_health = health_snap.as_ref().map(|h| h.state_label.to_string());
+
                 telemetry_to_send = Some((
                     s.session_id.clone(),
                     avr_protocol::TelemetrySessionPayload {
@@ -1119,6 +1408,13 @@ impl RoomBackend {
                         upmix_mode,
                         ma_zone_state,
                         speakers,
+                        pipeline_health,
+                        last_fault_stage,
+                        last_fault_code,
+                        recovery_counters: Some(counters),
+                        delay_budget_us: s.active_delay_budget.clone(),
+                        hw_delay_source: s.active_hw_delay_source.clone(),
+                        delay_key: s.active_delay_key.clone(),
                     },
                 ));
             }
@@ -1170,12 +1466,30 @@ impl RoomBackend {
             );
         }
 
-        if let Some((sid, reason)) = released {
+        if let Some((sid, intr)) = interrupted_to_send {
+            self.broadcast(
+                "playback.audio_interrupted",
+                Some(sid),
+                serde_json::to_value(intr).unwrap_or_else(|_| json!({})),
+            );
+        }
+
+        if let Some((sid, rec)) = recovered_to_send {
+            self.broadcast(
+                "playback.audio_recovered",
+                Some(sid),
+                serde_json::to_value(rec).unwrap_or_else(|_| json!({})),
+            );
+        }
+
+        if let Some((sid, reason, retryable)) = released {
+            let effective_retryable = retryable && !is_non_retryable_release_reason(&reason);
             self.broadcast(
                 "session.released",
                 Some(sid),
                 serde_json::to_value(SessionReleasedPayload {
-                    reason: reason.to_string(),
+                    reason,
+                    retryable: Some(effective_retryable),
                 })
                 .unwrap_or_else(|_| json!({})),
             );
@@ -1281,6 +1595,9 @@ impl ControlPlaneBackend for RoomBackend {
                 json!(cfg!(feature = "alsa-native") && cfg!(feature = "ffmpeg-native")),
             );
             caps.insert("hdmi_cec".to_string(), json!(self.cec_available()));
+            caps.insert("pipeline_health_events".to_string(), json!(true));
+            caps.insert("per_codec_delays".to_string(), json!(true));
+            caps.insert("live_auto_sync".to_string(), json!(true));
             HelloOkPayload {
                 protocol_version: PROTOCOL_VERSION,
                 server_id: self.shared.server_id.clone(),
@@ -1309,6 +1626,11 @@ impl ControlPlaneBackend for RoomBackend {
 
     fn status(&self) -> BoxFuture<'_, AvrStatusResponse> {
         Box::pin(async move {
+            let alsa_handles = self.local_alsa.all_handles().await;
+            let alsa_snapshots: Vec<crate::local_alsa::LocalAlsaHealthSnapshot> = alsa_handles
+                .iter()
+                .map(|h| h.health.snapshot())
+                .collect();
             let g = self.inner.lock().await;
             let hdmi_output_mode = g.hdmi_output_mode.as_str().to_string();
             let raw_delay = g.dsp.dsp_group_delay_us();
@@ -1331,6 +1653,8 @@ impl ControlPlaneBackend for RoomBackend {
                 bitstream_codec,
                 hdmi_route_reason,
                 dsp_group_delay_us,
+                pipeline_health,
+                recovery_counters,
             ) = if let Some(ref s) = g.active_session {
                 let is_truehd = s.source_codec.eq_ignore_ascii_case("truehd");
                 let is_eac3_joc = s.source_codec.eq_ignore_ascii_case("eac3-joc")
@@ -1369,6 +1693,16 @@ impl ControlPlaneBackend for RoomBackend {
                         s.source_codec, chain_renderer, g.room_profile.layout
                     )
                 };
+                let health_snap = s.pipeline_health.as_ref().map(|h| h.snapshot());
+                let mut counters = health_snap
+                    .as_ref()
+                    .map(|h| h.counters.clone())
+                    .unwrap_or_default();
+                for st in &alsa_snapshots {
+                    counters.alsa_xruns = counters.alsa_xruns.saturating_add(st.xrun_count as u64);
+                    counters.alsa_reopens =
+                        counters.alsa_reopens.saturating_add(st.reopen_count as u64);
+                }
                 (
                     Some(s.session_id.clone()),
                     s.state.clone(),
@@ -1381,6 +1715,8 @@ impl ControlPlaneBackend for RoomBackend {
                     if is_bs_now { s.bitstream_codec.clone() } else { None },
                     s.hdmi_route_reason.clone(),
                     if is_bs_now { 0 } else { raw_delay },
+                    health_snap.map(|h| h.state_label.to_string()),
+                    Some(counters),
                 )
             } else {
                 (
@@ -1395,6 +1731,8 @@ impl ControlPlaneBackend for RoomBackend {
                     None,
                     None,
                     raw_delay,
+                    None,
+                    None,
                 )
             };
             let (drift_us, ppm) = self
@@ -1425,6 +1763,18 @@ impl ControlPlaneBackend for RoomBackend {
                 ma_zone_state: g.ma_bridge.state.as_str().to_string(),
                 speakers: g.sendspin.speaker_telemetry(),
                 connected_endpoints: g.sendspin.connected_endpoints(),
+                pipeline_health,
+                recovery_counters,
+                recent_faults: g.recent_faults.iter().cloned().collect(),
+                delay_budget_us: g.active_session.as_ref().and_then(|s| s.active_delay_budget.clone()),
+                hw_delay_source: g.active_session.as_ref().and_then(|s| s.active_hw_delay_source.clone()),
+                delay_key: g.active_session.as_ref().and_then(|s| s.active_delay_key.clone()),
+                learned_hw_delays: g.learned_hw_delays.clone(),
+                storage_degraded: if self.shared.storage.is_storage_degraded() {
+                    Some(true)
+                } else {
+                    None
+                },
             }
         })
     }
@@ -1537,7 +1887,7 @@ impl ControlPlaneBackend for RoomBackend {
         req: SessionStartRequest,
     ) -> BoxFuture<'_, Result<SessionStartOkPayload, BackendError>> {
         Box::pin(async move {
-            let (ws_endpoints, local_outputs, room_name, resource_keys) = {
+            let (ws_endpoints, local_outputs, room_name, resource_keys, is_fast_recovery, displaced_session_id) = {
                 let mut g = self.inner.lock().await;
                 if g.active_sweep.is_some() {
                     return Err(BackendError::new(
@@ -1546,13 +1896,19 @@ impl ControlPlaneBackend for RoomBackend {
                         "Calibration sweep is currently in progress",
                     ));
                 }
+                let mut is_fast_rec = false;
+                let mut displaced_sid: Option<String> = None;
                 if let Some(ref existing) = g.active_session {
-                    if existing.session_id != session_id && !req.force_takeover {
+                    if existing.session_id == session_id {
+                        is_fast_rec = true;
+                    } else if !req.force_takeover {
                         return Err(BackendError::new(
                             StatusCode::CONFLICT,
                             "session_busy",
                             format!("Room is active with session {}", existing.session_id),
                         ));
+                    } else {
+                        displaced_sid = Some(existing.session_id.clone());
                     }
                 }
                 if let Some((_, cal)) = g.active_calibration_playback.take() {
@@ -1563,8 +1919,22 @@ impl ControlPlaneBackend for RoomBackend {
                     g.local_alsa_outputs.clone(),
                     g.room_profile.room_name.clone(),
                     Self::collect_resource_keys(&g),
+                    is_fast_rec,
+                    displaced_sid,
                 )
             };
+
+            if let Some(old_sid) = displaced_session_id {
+                self.broadcast(
+                    "session.released",
+                    Some(old_sid),
+                    serde_json::to_value(SessionReleasedPayload {
+                        reason: "taken_over".to_string(),
+                        retryable: Some(false),
+                    })
+                    .unwrap_or_else(|_| json!({})),
+                );
+            }
 
             if let Err(msg) = self
                 .shared
@@ -1578,33 +1948,49 @@ impl ControlPlaneBackend for RoomBackend {
                 ));
             }
 
+            // Skip Music Assistant handoff and healthy ALSA teardown during fast in-session recovery.
+            let reuse_healthy_outputs = is_fast_recovery
+                && ws_endpoints.is_empty()
+                && !local_outputs.is_empty()
+                && self.local_alsa.all_healthy_for_outputs(&local_outputs).await;
+
             // Best-effort Music Assistant handoff: pause any active MA players matching this
             // room's speakers before connecting WS outputs so Sendspin slots are yielded cleanly.
-            let ma_cfg_opt = self.shared.music_assistant.read().await.config.clone();
-            let paused_ma_ids = if let Some(ref ma_cfg) = ma_cfg_opt {
-                let mut hints: Vec<String> = vec![room_name.clone()];
-                for ws in &ws_endpoints {
-                    hints.push(ws.client_id.clone());
-                    hints.push(ws.name.clone());
-                }
-                for loc in &local_outputs {
-                    hints.push(loc.client_id.clone());
-                    hints.push(loc.name.clone());
-                }
-                match pause_matching_ma_players(ma_cfg, &self.shared.ssrf_policy, &hints).await {
-                    Ok(ids) => ids,
-                    Err(e) => {
-                        warn!("Music Assistant pause handoff failed (non-fatal): {}", e);
-                        Vec::new()
-                    }
-                }
-            } else {
+            let paused_ma_ids = if is_fast_recovery {
                 Vec::new()
+            } else {
+                let ma_cfg_opt = self.shared.music_assistant.read().await.config.clone();
+                if let Some(ref ma_cfg) = ma_cfg_opt {
+                    let mut hints: Vec<String> = vec![room_name.clone()];
+                    for ws in &ws_endpoints {
+                        hints.push(ws.client_id.clone());
+                        hints.push(ws.name.clone());
+                    }
+                    for loc in &local_outputs {
+                        hints.push(loc.client_id.clone());
+                        hints.push(loc.name.clone());
+                    }
+                    match pause_matching_ma_players(ma_cfg, &self.shared.ssrf_policy, &hints).await {
+                        Ok(ids) => ids,
+                        Err(e) => {
+                            warn!("Music Assistant pause handoff failed (non-fatal): {}", e);
+                            Vec::new()
+                        }
+                    }
+                } else {
+                    Vec::new()
+                }
             };
 
-            let (connected_ws, connected_alsa) = self
-                .connect_all_outputs(&ws_endpoints, &local_outputs, &room_name)
-                .await;
+            let (connected_ws, connected_alsa) = if reuse_healthy_outputs {
+                (
+                    Vec::new(),
+                    local_outputs.iter().map(|o| o.client_id.clone()).collect(),
+                )
+            } else {
+                self.connect_all_outputs(&ws_endpoints, &local_outputs, &room_name)
+                    .await
+            };
 
             let (barrier_seq, ma_state, codec_str) = {
                 let mut g = self.inner.lock().await;
@@ -1642,7 +2028,7 @@ impl ControlPlaneBackend for RoomBackend {
                     .unwrap_or(false);
                 g.active_session = Some(ActiveCinemaSession {
                     session_id: session_id.clone(),
-                    _owner_client_id: client_id,
+                    owner_client_id: client_id,
                     barrier_seq: next_barrier,
                     state: "priming".to_string(),
                     source_codec: codec_str.clone(),
@@ -1662,9 +2048,21 @@ impl ControlPlaneBackend for RoomBackend {
                     force_fallback_flag: Arc::new(AtomicBool::new(false)),
                     launched_decode_chain: None,
                     fallback_from_chain: None,
+                    t_dac_0_avr_us: 0,
+                    pipeline_health: None,
+                    audio_interrupted_active: false,
+                    audio_interrupted_since: None,
+                    audio_interrupted_stage: None,
+                    active_delay_budget: None,
+                    active_hw_delay_source: None,
+                    active_delay_key: None,
+                    active_eld_monitor_name: None,
+                    session_hw_delay_override: None,
                 });
                 g.ma_bridge.on_cinema_session_start();
-                g.ma_bridge.record_remote_ma_paused(paused_ma_ids);
+                if !paused_ma_ids.is_empty() {
+                    g.ma_bridge.record_remote_ma_paused(paused_ma_ids);
+                }
                 (next_barrier, g.ma_bridge.state.as_str().to_string(), codec_str)
             };
 
@@ -1846,6 +2244,8 @@ impl ControlPlaneBackend for RoomBackend {
                 local_outputs_pairs: Vec<(String, String)>,
                 speaker_client_ids: Vec<String>,
                 local_alsa_cfg: Option<LocalAlsaOutputConfig>,
+                learned_hw_delays: BTreeMap<String, LearnedHardwareDelay>,
+                session_hw_delay_override: Option<(String, i64, String)>,
                 stream_url: String,
                 audio_stream_index: i32,
                 source_codec: String,
@@ -1891,6 +2291,7 @@ impl ControlPlaneBackend for RoomBackend {
                     .map(|sp| sp.client_id.clone())
                     .collect();
                 let local_alsa_cfg = inner.local_alsa_outputs.first().cloned();
+                let learned_hw_delays = inner.learned_hw_delays.clone();
 
                 let Some(ref mut s) = inner.active_session else {
                     return Err(BackendError::new(
@@ -1945,6 +2346,8 @@ impl ControlPlaneBackend for RoomBackend {
                     local_outputs_pairs,
                     speaker_client_ids,
                     local_alsa_cfg,
+                    learned_hw_delays,
+                    session_hw_delay_override: s.session_hw_delay_override.clone(),
                     stream_url: s.stream_url.clone(),
                     audio_stream_index: s.audio_stream_index,
                     source_codec: s.source_codec.clone(),
@@ -1963,12 +2366,13 @@ impl ControlPlaneBackend for RoomBackend {
                 && snap.ws_count == 0
                 && snap.noise_count == 0
             {
-                let (_alsa_sup, discovered) = discover_local_alsa_outputs().await;
                 let dev_id = &snap.local_outputs_pairs[0].1;
-                discovered
-                    .into_iter()
-                    .find(|d| d.device_id == *dev_id)
-                    .or_else(|| lookup_cached_device(dev_id))
+                if let Some(cached) = lookup_cached_device(dev_id) {
+                    Some(cached)
+                } else {
+                    let (_alsa_sup, discovered) = discover_local_alsa_outputs().await;
+                    discovered.into_iter().find(|d| d.device_id == *dev_id)
+                }
             } else {
                 None
             };
@@ -1993,6 +2397,14 @@ impl ControlPlaneBackend for RoomBackend {
                 .map(|d| d.supported_bitstream_codecs.clone())
                 .unwrap_or_default();
 
+            let shared_rt_handle = self
+                .shared
+                .rt_handle
+                .read()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(tokio::runtime::Handle::current);
+
             let mut preopened_source: Option<Box<dyn AudioSourceStream>> = None;
             let mut newly_probed: Option<StreamProbeResult> = None;
             let track_probe: StreamProbeResult = if let Some(cached) = snap.cached_probe {
@@ -2001,7 +2413,7 @@ impl ControlPlaneBackend for RoomBackend {
                 && snap.hdmi_policy != HdmiOutputPolicy::PcmOnly
                 && !snap.bitstream_failed_prev
             {
-                let rt_handle = tokio::runtime::Handle::current();
+                let rt_handle = shared_rt_handle.clone();
                 let open_cfg = RangeReaderConfig {
                     url: snap.stream_url.clone(),
                     jellyfin_token: snap.jellyfin_token.clone(),
@@ -2012,14 +2424,23 @@ impl ControlPlaneBackend for RoomBackend {
                 let start_pts = req.actual_pts_us;
                 let idx = snap.audio_stream_index;
                 let probe_res = tokio::task::spawn_blocking(move || {
-                    let mut src = open_audio_source_stream_blocking(
+                    let mut src = open_audio_source_stream_blocking_with_health(
                         open_cfg,
                         codec_hint,
                         idx,
                         start_pts,
                         rt_handle,
+                        None,
+                        None,
                     )?;
-                    let initial_pkts = src.probe_initial_packets(128, 512 * 1024)?;
+                    let initial_pkts = src.probe_initial_packets(128, 512 * 1024).map_err(|msg| {
+                        crate::ingest::ClassifiedIngestError {
+                            stage: "ingest",
+                            code: "http_reset",
+                            retryable: true,
+                            message: msg,
+                        }
+                    })?;
                     let pkt_bytes: Vec<Vec<u8>> =
                         initial_pkts.into_iter().map(|p| p.data).collect();
                     let base_codec =
@@ -2030,7 +2451,7 @@ impl ControlPlaneBackend for RoomBackend {
                         &pkt_bytes,
                     );
                     let sr = src.sample_rate_hz();
-                    Ok::<_, String>((
+                    Ok::<_, crate::ingest::ClassifiedIngestError>((
                         src,
                         StreamProbeResult {
                             base_codec,
@@ -2048,9 +2469,21 @@ impl ControlPlaneBackend for RoomBackend {
                     }
                     Ok(Err(e)) => {
                         warn!(
-                            "HDMI stream pre-probe failed ({}), defaulting to LPCM: {}",
-                            snap.stream_url, e
+                            "HDMI stream pre-probe failed ({}): {} (retryable={})",
+                            snap.stream_url, e, e.retryable
                         );
+                        if !e.retryable
+                            && matches!(
+                                e.code,
+                                "http_auth" | "http_not_found" | "ssrf_rejected" | "codec_unsupported"
+                            )
+                        {
+                            return Err(BackendError::new(
+                                StatusCode::BAD_GATEWAY,
+                                e.code,
+                                e.message,
+                            ));
+                        }
                         StreamProbeResult {
                             base_codec: normalize_stream_codec(&snap.source_codec, -1),
                             sample_rate_hz: BUS_SAMPLE_RATE_HZ,
@@ -2096,76 +2529,153 @@ impl ControlPlaneBackend for RoomBackend {
             } else {
                 None
             };
+            let active_eld_monitor = single_dev_info
+                .as_ref()
+                .and_then(|d| d.eld_monitor_name.clone());
+            let legacy_eld_monitor = snap
+                .local_alsa_cfg
+                .as_ref()
+                .and_then(|c| c.last_eld_monitor_name.clone());
+            let delay_output_id = if snap.local_outputs_pairs.len() == 1
+                && snap.ws_count == 0
+                && snap.noise_count == 0
+            {
+                snap.local_outputs_pairs[0].0.clone()
+            } else {
+                "room".to_string()
+            };
             let clear_seq = self.live_hub.current_clear_seq();
-            let mut effective_bitstream_hw_delay_us = 0i64;
+            let mut effective_hw_delay_us: i64;
+            let mut hw_delay_source: String;
+            let mut delay_key: String;
             let mut actual_preroll_us = 0i64;
             let mut initial_fallback_from_chain: Option<String> = None;
             let mut initial_fallback_reason: Option<&'static str> = None;
             let mut bitstream_failed_now = false;
 
-            if let HdmiRouteMode::HdmiBitstream(bs_codec) = decision.mode {
-                let bs_wire = bs_codec.as_wire_str();
-                let attempted_chain = format!("{bs_wire} -> iec61937-spdif -> alsa-hdmi");
-                if let Some(ref h) = local_alsa_handle {
-                    let base_hw_us = snap
-                        .local_alsa_cfg
+            let resolve_delay_for_mode = |mode: &str, codec_fam: &str| -> (i64, String, String) {
+                let candidate_key =
+                    crate::timing::format_delay_key(&delay_output_id, mode, codec_fam);
+                if let Some((ref ov_key, ov_delay, ref ov_src)) = snap.session_hw_delay_override {
+                    if *ov_key == candidate_key {
+                        return (
+                            ov_delay.clamp(0, MAX_HW_DELAY_US),
+                            ov_src.clone(),
+                            candidate_key,
+                        );
+                    }
+                }
+                let legacy_fixed = if delay_output_id == "room" {
+                    max_hw_delay_us
+                } else {
+                    snap.local_alsa_cfg
                         .as_ref()
                         .map(|c| c.fixed_hw_delay_us)
-                        .unwrap_or(0);
-                    let offset_us = snap
-                        .local_alsa_cfg
-                        .as_ref()
-                        .map(|c| c.bitstream_hw_delay_offset_us)
-                        .unwrap_or(0);
-                    effective_bitstream_hw_delay_us = (base_hw_us + offset_us).max(0);
-                    let preroll_ms = snap
-                        .local_alsa_cfg
-                        .as_ref()
-                        .map(|c| c.bitstream_preroll_ms)
-                        .unwrap_or(0)
-                        .min(500) as i64;
+                        .unwrap_or(max_hw_delay_us)
+                };
+                let legacy_bs_off = snap
+                    .local_alsa_cfg
+                    .as_ref()
+                    .map(|c| c.bitstream_hw_delay_offset_us)
+                    .unwrap_or(0);
+                resolve_effective_hw_delay(
+                    &snap.learned_hw_delays,
+                    &delay_output_id,
+                    mode,
+                    codec_fam,
+                    active_eld_monitor.as_deref(),
+                    legacy_fixed,
+                    legacy_bs_off,
+                    legacy_eld_monitor.as_deref(),
+                )
+            };
+
+            if let HdmiRouteMode::HdmiBitstream(bs_codec) = decision.mode {
+                let bs_wire = bs_codec.as_wire_str();
+                let codec_fam = canonical_codec_family(bs_wire);
+                let (resolved_hw, resolved_src, resolved_key) =
+                    resolve_delay_for_mode("hdmi_bitstream", codec_fam);
+                effective_hw_delay_us = resolved_hw;
+                hw_delay_source = resolved_src;
+                delay_key = resolved_key;
+                let attempted_chain = format!("{bs_wire} -> iec61937-spdif -> alsa-hdmi");
+                if let Some(ref h) = local_alsa_handle {
                     let burst_dur_us = bs_codec.alsa_config().pause_burst_duration_us.max(1_000);
-                    let raw_preroll_us = preroll_ms * 1_000;
-                    actual_preroll_us = if raw_preroll_us <= 0 {
-                        0
-                    } else {
-                        ((raw_preroll_us + burst_dur_us - 1) / burst_dur_us) * burst_dur_us
-                    };
-                    if let Err(e) = h
+                    match h
                         .prepare_mode(
                             LocalAlsaOutputMode::Bitstream(bs_codec.alsa_config()),
                             clear_seq,
                             Some(self.shared_drift.clone()),
+                            0,
                             max_air_flight_us,
-                            effective_bitstream_hw_delay_us,
+                            effective_hw_delay_us,
                         )
                         .await
                     {
-                        warn!(
-                            "HDMI bitstream ALSA PrepareMode failed ({}), falling back to LPCM DSP: {}",
-                            bs_wire, e
-                        );
-                        let _ = h
-                            .prepare_mode(
-                                LocalAlsaOutputMode::Lpcm,
-                                clear_seq,
-                                None,
-                                max_air_flight_us,
-                                0,
-                            )
-                            .await;
-                        decision = HdmiRouteDecision {
-                            mode: HdmiRouteMode::LpcmDsp,
-                            reason: "alsa_bitstream_open_failed",
-                        };
-                        initial_fallback_from_chain = Some(attempted_chain);
-                        initial_fallback_reason = Some("alsa_bitstream_open_failed");
-                        bitstream_failed_now = true;
-                        effective_bitstream_hw_delay_us = 0;
-                        actual_preroll_us = 0;
+                        Ok(was_warm) => {
+                            let target_preroll_us = if was_warm {
+                                BITSTREAM_PREROLL_WARM_US
+                            } else {
+                                let cfg_ms = snap
+                                    .local_alsa_cfg
+                                    .as_ref()
+                                    .map(|c| c.bitstream_preroll_ms)
+                                    .unwrap_or((BITSTREAM_PREROLL_COLD_US / 1_000) as u32)
+                                    .min(500) as i64;
+                                if cfg_ms == 0 {
+                                    0
+                                } else {
+                                    (cfg_ms * 1_000).max(BITSTREAM_PREROLL_WARM_US)
+                                }
+                            };
+                            actual_preroll_us = if target_preroll_us <= 0 {
+                                0
+                            } else {
+                                ((target_preroll_us + burst_dur_us - 1) / burst_dur_us)
+                                    * burst_dur_us
+                            };
+                        }
+                        Err(e) => {
+                            warn!(
+                                "HDMI bitstream ALSA PrepareMode failed ({}), falling back to LPCM DSP: {}",
+                                bs_wire, e
+                            );
+                            let deterministic = is_deterministic_alsa_capability_error(&e);
+                            let (lpcm_hw, lpcm_src, lpcm_key) =
+                                resolve_delay_for_mode("lpcm", "lpcm");
+                            if let Err(lpcm_err) = h
+                                .prepare_mode(
+                                    LocalAlsaOutputMode::Lpcm,
+                                    clear_seq,
+                                    Some(self.shared_drift.clone()),
+                                    snap.dsp_delay_raw,
+                                    max_air_flight_us,
+                                    lpcm_hw,
+                                )
+                                .await
+                            {
+                                return Err(BackendError::new(
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    "alsa_open_failed",
+                                    format!("ALSA output unavailable: {lpcm_err}"),
+                                ));
+                            }
+                            decision = HdmiRouteDecision {
+                                mode: HdmiRouteMode::LpcmDsp,
+                                reason: "alsa_bitstream_open_failed",
+                            };
+                            initial_fallback_from_chain = Some(attempted_chain);
+                            initial_fallback_reason = Some("alsa_bitstream_open_failed");
+                            bitstream_failed_now = deterministic;
+                            effective_hw_delay_us = lpcm_hw;
+                            hw_delay_source = lpcm_src;
+                            delay_key = lpcm_key;
+                            actual_preroll_us = 0;
+                        }
                     }
                 } else {
                     warn!("HDMI bitstream selected without an active LocalAlsaHandle; falling back to LPCM DSP");
+                    let (lpcm_hw, lpcm_src, lpcm_key) = resolve_delay_for_mode("lpcm", "lpcm");
                     decision = HdmiRouteDecision {
                         mode: HdmiRouteMode::LpcmDsp,
                         reason: "alsa_bitstream_open_failed",
@@ -2173,17 +2683,36 @@ impl ControlPlaneBackend for RoomBackend {
                     initial_fallback_from_chain = Some(attempted_chain);
                     initial_fallback_reason = Some("alsa_bitstream_open_failed");
                     bitstream_failed_now = true;
+                    effective_hw_delay_us = lpcm_hw;
+                    hw_delay_source = lpcm_src;
+                    delay_key = lpcm_key;
+                    actual_preroll_us = 0;
                 }
-            } else if let Some(ref h) = local_alsa_handle {
-                let _ = h
-                    .prepare_mode(
-                        LocalAlsaOutputMode::Lpcm,
-                        clear_seq,
-                        None,
-                        max_air_flight_us,
-                        0,
-                    )
-                    .await;
+            } else {
+                let (lpcm_hw, lpcm_src, lpcm_key) = resolve_delay_for_mode("lpcm", "lpcm");
+                effective_hw_delay_us = lpcm_hw;
+                hw_delay_source = lpcm_src;
+                delay_key = lpcm_key;
+                if let Some(ref h) = local_alsa_handle {
+                    if let Err(e) = h
+                        .prepare_mode(
+                            LocalAlsaOutputMode::Lpcm,
+                            clear_seq,
+                            Some(self.shared_drift.clone()),
+                            snap.dsp_delay_raw,
+                            max_air_flight_us,
+                            effective_hw_delay_us,
+                        )
+                        .await
+                    {
+                        warn!("ALSA LPCM PrepareMode failed in playback.ready: {}", e);
+                        return Err(BackendError::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "alsa_open_failed",
+                            format!("ALSA LPCM prepare failed: {e}"),
+                        ));
+                    }
+                }
             }
 
             let is_bitstream = matches!(decision.mode, HdmiRouteMode::HdmiBitstream(_));
@@ -2198,6 +2727,7 @@ impl ControlPlaneBackend for RoomBackend {
                 active_decode_chain_str,
                 t_play_avr_us,
                 breakdown,
+                delay_budget,
                 fallback_broadcast_payload,
             ) = {
                 let mut g = self.inner.lock().await;
@@ -2249,26 +2779,29 @@ impl ControlPlaneBackend for RoomBackend {
                 let is_truehd = codec.eq_ignore_ascii_case("truehd");
                 let is_eac3_joc = codec.eq_ignore_ascii_case("eac3-joc") && !disable_eac3_joc;
 
-                let (dsp_delay_for_launch, sendspin_buf_us, uncomp_hw_us) = if is_bitstream {
-                    (
-                        0i64,
-                        DEFAULT_SENDSPIN_BUFFER_US.max(actual_preroll_us + 50_000),
-                        effective_bitstream_hw_delay_us,
-                    )
+                let (decode_prime_us, dsp_delay_for_launch) = if is_bitstream {
+                    (BITSTREAM_DECODE_PRIME_US, 0i64)
                 } else {
-                    (snap.dsp_delay_raw, DEFAULT_SENDSPIN_BUFFER_US, max_hw_delay_us)
+                    (LPCM_DECODE_PRIME_US, snap.dsp_delay_raw)
                 };
 
                 let now_us = clock_boottime_us();
-                let (t_dac_0, t_play_avr_us, breakdown) = compute_causal_launch(
-                    now_us,
-                    40_000,
-                    dsp_delay_for_launch,
-                    max_air_flight_us,
-                    sendspin_buf_us,
-                    uncomp_hw_us,
-                    40_000,
-                );
+                let (t_dac_0, t_play_avr_us, breakdown, delay_budget) =
+                    compute_unified_causal_launch(
+                        now_us,
+                        decode_prime_us,
+                        dsp_delay_for_launch,
+                        effective_hw_delay_us,
+                        max_air_flight_us,
+                        DEFAULT_SENDSPIN_BUFFER_US,
+                        actual_preroll_us,
+                        LAUNCH_MARGIN_US,
+                    );
+                let sendspin_buf_us = breakdown.sendspin_buffer_us;
+                s.active_delay_budget = Some(delay_budget.clone());
+                s.active_hw_delay_source = Some(hw_delay_source.clone());
+                s.active_delay_key = Some(delay_key.clone());
+                s.active_eld_monitor_name = active_eld_monitor.clone();
                 if let Ok(mut d) = self.shared_drift.lock() {
                     d.reset();
                     d.set_bitstream_mode(is_bitstream);
@@ -2341,7 +2874,23 @@ impl ControlPlaneBackend for RoomBackend {
                     .map(|bs| parse_allow_discrete_edits(&disable_edits_spec, bs))
                     .unwrap_or(false);
 
+                inner.pipeline_epoch = inner.pipeline_epoch.saturating_add(1);
+                let pipeline_epoch = inner.pipeline_epoch;
+                let health_tracker = Arc::new(PipelineHealthTracker::new(
+                    pipeline_epoch,
+                    req.barrier_seq,
+                ));
+                s.t_dac_0_avr_us = t_dac_0;
+                s.pipeline_health = Some(health_tracker.clone());
+                s.audio_interrupted_active = false;
+                s.audio_interrupted_since = None;
+                s.audio_interrupted_stage = None;
+
                 let launch_params = PipelineLaunchParams {
+                    room_id: self.room_id.clone(),
+                    session_id: session_id.clone(),
+                    barrier_seq: req.barrier_seq,
+                    pipeline_epoch,
                     stream_url: s.stream_url.clone(),
                     jellyfin_token: s.jellyfin_token.clone(),
                     audio_stream_index: s.audio_stream_index,
@@ -2365,13 +2914,17 @@ impl ControlPlaneBackend for RoomBackend {
                     disable_eac3_joc,
                     preopened_source,
                     hdmi_route: decision.mode.clone(),
-                    effective_bitstream_hw_delay_us,
+                    effective_bitstream_hw_delay_us: effective_hw_delay_us,
                     actual_preroll_us,
                     max_air_flight_us,
                     allow_discrete_edits,
                     force_fallback_flag: Some(s.force_fallback_flag.clone()),
                     local_alsa_handle,
+                    rt_handle: Some(shared_rt_handle),
+                    health_tracker: Some(health_tracker),
+                    auto_sync_tap: Some(self.auto_sync_tap.clone()),
                 };
+                self.auto_sync_tap.disarm_and_clear();
                 inner.active_pipeline = Some(spawn_session_pipeline(launch_params));
                 (
                     codec,
@@ -2379,6 +2932,7 @@ impl ControlPlaneBackend for RoomBackend {
                     active_decode_chain_str,
                     t_play_avr_us,
                     breakdown,
+                    delay_budget,
                     fb_payload,
                 )
             };
@@ -2392,7 +2946,7 @@ impl ControlPlaneBackend for RoomBackend {
             }
 
             info!(
-                "playback.ready room={} session_id={} barrier_seq={} actual_pts_us={} t_play_avr_us={} codec={} renderer={} reason={} layout={}",
+                "playback.ready room={} session_id={} barrier_seq={} actual_pts_us={} t_play_avr_us={} codec={} renderer={} reason={} delay_key={} hw_delay_us={} source={} layout={}",
                 self.room_id,
                 session_id,
                 req.barrier_seq,
@@ -2401,6 +2955,9 @@ impl ControlPlaneBackend for RoomBackend {
                 codec_str,
                 renderer_mode_str,
                 decision.reason,
+                delay_key,
+                effective_hw_delay_us,
+                hw_delay_source,
                 snap.layout
             );
 
@@ -2412,6 +2969,9 @@ impl ControlPlaneBackend for RoomBackend {
                 codec_active: codec_str,
                 renderer_mode: renderer_mode_str,
                 active_decode_chain: active_decode_chain_str,
+                delay_budget_us: Some(delay_budget),
+                hw_delay_source: Some(hw_delay_source),
+                delay_key: Some(delay_key),
             })
         })
     }
@@ -2678,6 +3238,463 @@ impl ControlPlaneBackend for RoomBackend {
             );
             Ok(RoomSetUpmixModeOkPayload {
                 upmix_mode: req.mode,
+            })
+        })
+    }
+
+    fn set_sync_delay(
+        &self,
+        client_id: String,
+        session_id: String,
+        req: SetSyncDelayRequest,
+    ) -> BoxFuture<'_, Result<SetSyncDelayOkPayload, BackendError>> {
+        Box::pin(async move {
+            if !(0..=MAX_HW_DELAY_US).contains(&req.delay_us) {
+                return Err(BackendError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    format!("delay_us must be in 0..={MAX_HW_DELAY_US}"),
+                ));
+            }
+            let src = req.source.trim().to_ascii_lowercase();
+            if src != "auto_sync" && src != "manual" && src != "chirp" {
+                return Err(BackendError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    format!("Unsupported sync delay source '{}'", req.source),
+                ));
+            }
+            if let Some(conf) = req.confidence {
+                if !conf.is_finite() || conf < 0.0 {
+                    return Err(BackendError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "confidence must be finite and non-negative",
+                    ));
+                }
+            }
+
+            let (delay_key, record_to_save) = {
+                let mut g = self.inner.lock().await;
+                let single_local_output = g.local_alsa_outputs.len() == 1
+                    && g.ws_endpoints.is_empty()
+                    && g.noise_client_ids.is_empty();
+                let local_client_id = g.local_alsa_outputs.first().map(|o| o.client_id.clone());
+                let local_last_eld = g
+                    .local_alsa_outputs
+                    .first()
+                    .and_then(|o| o.last_eld_monitor_name.clone());
+
+                let (key, active_eld, is_lpcm_mode) = {
+                    let Some(ref mut s) = g.active_session else {
+                        return Err(BackendError::new(
+                            StatusCode::CONFLICT,
+                            "session_not_found",
+                            "No active theater session",
+                        ));
+                    };
+                    if !session_id.is_empty() && s.session_id != session_id {
+                        return Err(BackendError::new(
+                            StatusCode::CONFLICT,
+                            "session_not_found",
+                            "Session ID mismatch",
+                        ));
+                    }
+                    if s.owner_client_id != client_id {
+                        return Err(BackendError::new(
+                            StatusCode::FORBIDDEN,
+                            "sync_not_owner",
+                            "Only the active session owner can update sync delay",
+                        ));
+                    }
+                    let key = s.active_delay_key.clone().unwrap_or_else(|| {
+                        let out_id = if single_local_output {
+                            local_client_id.as_deref().unwrap_or("room")
+                        } else {
+                            "room"
+                        };
+                        let (mode, fam) = if let Some(ref bs) = s.bitstream_codec {
+                            ("hdmi_bitstream", canonical_codec_family(bs))
+                        } else {
+                            ("lpcm", "lpcm")
+                        };
+                        crate::timing::format_delay_key(out_id, mode, fam)
+                    });
+                    let is_lpcm = s.bitstream_codec.is_none();
+                    let eld = s.active_eld_monitor_name.clone();
+                    if req.persist {
+                        s.session_hw_delay_override = None;
+                    } else {
+                        s.session_hw_delay_override =
+                            Some((key.clone(), req.delay_us, src.clone()));
+                    }
+                    s.active_hw_delay_source = Some(src.clone());
+                    s.active_delay_key = Some(key.clone());
+                    if let Some(ref mut b) = s.active_delay_budget {
+                        b.effective_hw_delay_us = req.delay_us;
+                    }
+                    (key, eld, is_lpcm)
+                };
+
+                let rec = if req.persist {
+                    if !g.learned_hw_delays.contains_key(&key)
+                        && g.learned_hw_delays.len() >= MAX_LEARNED_HW_DELAYS_PER_ROOM
+                    {
+                        return Err(BackendError::new(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request",
+                            format!(
+                                "Room learned_hw_delays limit ({MAX_LEARNED_HW_DELAYS_PER_ROOM}) reached"
+                            ),
+                        ));
+                    }
+                    let updated_at_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    g.learned_hw_delays.insert(
+                        key.clone(),
+                        LearnedHardwareDelay {
+                            delay_us: req.delay_us,
+                            eld_monitor_name: active_eld.clone(),
+                            source: src.clone(),
+                            confidence: req.confidence,
+                            updated_at_ms,
+                        },
+                    );
+                    // Minimal legacy projection: mirror ONLY single-output ALSA LPCM writes into
+                    // `fixed_hw_delay_us` when ELD matches (never mirror bitstream into
+                    // `bitstream_hw_delay_offset_us`).
+                    if single_local_output
+                        && is_lpcm_mode
+                        && eld_monitor_matches(local_last_eld.as_deref(), active_eld.as_deref())
+                    {
+                        if let Some(out) = g.local_alsa_outputs.first_mut() {
+                            out.fixed_hw_delay_us = req.delay_us;
+                            if active_eld.is_some() {
+                                out.last_eld_monitor_name = active_eld.clone();
+                            }
+                            let cid = out.client_id.clone();
+                            for sp in &mut g.room_profile.speakers {
+                                if sp.client_id == cid {
+                                    sp.fixed_hw_delay_us = req.delay_us;
+                                }
+                            }
+                        }
+                    }
+                    Some(self.snapshot_record(&g))
+                } else {
+                    None
+                };
+
+                (key, rec)
+            };
+
+            if let Some(record) = record_to_save {
+                self.persist_room_record(record).await;
+            }
+            Ok(SetSyncDelayOkPayload {
+                applied_delay_us: req.delay_us,
+                delay_key,
+                persisted: req.persist,
+            })
+        })
+    }
+
+    fn delete_sync_delays(
+        &self,
+        key: Option<String>,
+    ) -> BoxFuture<'_, Result<DeleteSyncDelaysResponse, BackendError>> {
+        Box::pin(async move {
+            let (deleted_count, record) = {
+                let mut g = self.inner.lock().await;
+                let deleted = if let Some(ref k) = key {
+                    if let Some(ref mut s) = g.active_session {
+                        if s.session_hw_delay_override
+                            .as_ref()
+                            .is_some_and(|(ov_k, _, _)| ov_k == k)
+                        {
+                            s.session_hw_delay_override = None;
+                        }
+                    }
+                    usize::from(g.learned_hw_delays.remove(k).is_some())
+                } else {
+                    if let Some(ref mut s) = g.active_session {
+                        s.session_hw_delay_override = None;
+                    }
+                    let count = g.learned_hw_delays.len();
+                    g.learned_hw_delays.clear();
+                    count
+                };
+                let rec = if deleted > 0 {
+                    Some(self.snapshot_record(&g))
+                } else {
+                    None
+                };
+                (deleted, rec)
+            };
+            if let Some(rec) = record {
+                self.persist_room_record(rec).await;
+            }
+            Ok(DeleteSyncDelaysResponse { deleted_count })
+        })
+    }
+
+    fn arm_sync_reference(
+        &self,
+        client_id: String,
+        session_id: String,
+        req: ArmSyncReferenceRequest,
+    ) -> BoxFuture<'_, Result<ArmSyncReferenceOkPayload, BackendError>> {
+        Box::pin(async move {
+            let duration_ms = req.duration_ms.unwrap_or(DEFAULT_ARM_DURATION_MS);
+            let now_us = clock_boottime_us();
+            let (sid, barrier_seq, mode, codec_family) = {
+                let g = self.inner.lock().await;
+                let Some(ref s) = g.active_session else {
+                    return Err(BackendError::new(
+                        StatusCode::CONFLICT,
+                        "session_not_found",
+                        "No active theater session",
+                    ));
+                };
+                if !session_id.is_empty() && s.session_id != session_id {
+                    return Err(BackendError::new(
+                        StatusCode::CONFLICT,
+                        "session_not_found",
+                        "Session ID mismatch",
+                    ));
+                }
+                if s.owner_client_id != client_id {
+                    return Err(BackendError::new(
+                        StatusCode::FORBIDDEN,
+                        "sync_not_owner",
+                        "Only the active session owner can arm Auto-Sync reference capture",
+                    ));
+                }
+                if s.state != "playing" {
+                    return Err(BackendError::new(
+                        StatusCode::CONFLICT,
+                        "sync_discontinuity",
+                        "Auto-Sync requires active playing audio",
+                    ));
+                }
+                let mode = if s.bitstream_codec.is_some() {
+                    TapCaptureMode::Bitstream
+                } else {
+                    TapCaptureMode::Lpcm
+                };
+                let codec_family = if let Some(ref bs) = s.bitstream_codec {
+                    canonical_codec_family(bs).to_string()
+                } else {
+                    "lpcm".to_string()
+                };
+                (s.session_id.clone(), s.barrier_seq, mode, codec_family)
+            };
+
+            let drift_edit_epoch = self
+                .shared_drift
+                .lock()
+                .map(|d| d.drift_edit_epoch())
+                .unwrap_or(0);
+            let armed_until_avr_us = self.auto_sync_tap.arm(
+                now_us,
+                duration_ms,
+                sid,
+                barrier_seq,
+                drift_edit_epoch,
+                mode,
+                codec_family.clone(),
+            );
+            Ok(ArmSyncReferenceOkPayload {
+                armed_until_avr_us,
+                barrier_seq,
+                mode: mode.as_output_mode_str().to_string(),
+                codec_family,
+            })
+        })
+    }
+
+    fn get_sync_reference(
+        &self,
+        caller_client_id: String,
+        session_id: String,
+        req: SyncReferenceRequest,
+    ) -> BoxFuture<'_, Result<SyncReferenceResponse, BackendError>> {
+        Box::pin(async move {
+            let _in_flight_guard = self.auto_sync_tap.try_acquire_in_flight().ok_or_else(|| {
+                BackendError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "sync_busy",
+                    "Auto-Sync reference extraction is already in progress for this room",
+                )
+                .retryable()
+            })?;
+
+            validate_sync_window(req.window_start_avr_us, req.window_end_avr_us).map_err(|e| {
+                BackendError::new(StatusCode::BAD_REQUEST, "invalid_sync_window", e.message)
+            })?;
+
+            let (current_barrier_seq, applied_hw_delay_us, air_flight_us) = {
+                let g = self.inner.lock().await;
+                let Some(ref s) = g.active_session else {
+                    return Err(BackendError::new(
+                        StatusCode::CONFLICT,
+                        "session_not_found",
+                        "No active theater session",
+                    ));
+                };
+                if s.session_id != session_id {
+                    return Err(BackendError::new(
+                        StatusCode::CONFLICT,
+                        "session_not_found",
+                        "Session ID mismatch",
+                    ));
+                }
+                if s.owner_client_id != caller_client_id {
+                    return Err(BackendError::new(
+                        StatusCode::FORBIDDEN,
+                        "sync_not_owner",
+                        "Only the active session owner may fetch Auto-Sync reference audio",
+                    ));
+                }
+                let budget = s.active_delay_budget.as_ref();
+                let hw_us = budget.map(|b| b.effective_hw_delay_us).unwrap_or(0);
+                let air_us = budget.map(|b| b.max_air_flight_us).unwrap_or(0);
+                (s.barrier_seq, hw_us, air_us)
+            };
+
+            let drift_snapshot = self
+                .shared_drift
+                .lock()
+                .map(|d| d.clone())
+                .map_err(|_| {
+                    BackendError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        "Drift controller lock poisoned",
+                    )
+                })?;
+
+            let now_us = clock_boottime_us();
+            let tap_snapshot = self
+                .auto_sync_tap
+                .take_snapshot_and_disarm(
+                    now_us,
+                    &session_id,
+                    req.barrier_seq,
+                    current_barrier_seq,
+                    drift_snapshot.drift_edit_epoch(),
+                )
+                .map_err(|e| match e.code {
+                    SyncRefErrorCode::NotArmed => {
+                        BackendError::new(StatusCode::CONFLICT, "sync_not_armed", e.message)
+                    }
+                    SyncRefErrorCode::Discontinuity => {
+                        BackendError::new(StatusCode::CONFLICT, "sync_discontinuity", e.message)
+                    }
+                    SyncRefErrorCode::InvalidWindow => {
+                        BackendError::new(StatusCode::BAD_REQUEST, "invalid_sync_window", e.message)
+                    }
+                    SyncRefErrorCode::Busy => {
+                        BackendError::new(StatusCode::TOO_MANY_REQUESTS, "sync_busy", e.message)
+                            .retryable()
+                    }
+                    SyncRefErrorCode::DecodeTimeout => BackendError::new(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "sync_decode_timeout",
+                        e.message,
+                    )
+                    .retryable(),
+                    SyncRefErrorCode::DecodeFailed => BackendError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "sync_discontinuity",
+                        e.message,
+                    ),
+                })?;
+
+            let start_us = req.window_start_avr_us;
+            let end_us = req.window_end_avr_us;
+            let join_res = tokio::time::timeout(
+                Duration::from_secs(SYNC_DECODE_TIMEOUT_SECS),
+                tokio::task::spawn_blocking(move || {
+                    extract_8k_mono_reference(
+                        tap_snapshot,
+                        start_us,
+                        end_us,
+                        applied_hw_delay_us,
+                        air_flight_us,
+                        &drift_snapshot,
+                    )
+                }),
+            )
+            .await;
+
+            let extracted = match join_res {
+                Err(_) => {
+                    return Err(BackendError::new(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "sync_decode_timeout",
+                        "Reference audio extraction timed out",
+                    )
+                    .retryable());
+                }
+                Ok(Err(join_err)) => {
+                    return Err(BackendError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        format!("Reference extraction worker failed: {join_err}"),
+                    ));
+                }
+                Ok(Ok(Err(sync_err))) => {
+                    return Err(match sync_err.code {
+                        SyncRefErrorCode::InvalidWindow => BackendError::new(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_sync_window",
+                            sync_err.message,
+                        ),
+                        SyncRefErrorCode::Discontinuity => BackendError::new(
+                            StatusCode::CONFLICT,
+                            "sync_discontinuity",
+                            sync_err.message,
+                        ),
+                        SyncRefErrorCode::NotArmed => BackendError::new(
+                            StatusCode::CONFLICT,
+                            "sync_not_armed",
+                            sync_err.message,
+                        ),
+                        SyncRefErrorCode::DecodeTimeout => BackendError::new(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "sync_decode_timeout",
+                            sync_err.message,
+                        )
+                        .retryable(),
+                        SyncRefErrorCode::Busy => BackendError::new(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "sync_busy",
+                            sync_err.message,
+                        )
+                        .retryable(),
+                        SyncRefErrorCode::DecodeFailed => BackendError::new(
+                            StatusCode::CONFLICT,
+                            "sync_discontinuity",
+                            sync_err.message,
+                        ),
+                    });
+                }
+                Ok(Ok(Ok(ok))) => ok,
+            };
+
+            Ok(SyncReferenceResponse {
+                pcm_8k_le_i16: extracted.pcm_8k_le_i16,
+                ref_start_avr_us: extracted.ref_start_avr_us,
+                sample_rate_hz: extracted.sample_rate_hz,
+                barrier_seq: extracted.barrier_seq,
+                drift_edit_epoch: extracted.drift_edit_epoch,
+                applied_hw_delay_us: extracted.applied_hw_delay_us,
+                air_flight_us: extracted.air_flight_us,
+                output_mode: extracted.output_mode,
+                codec_family: extracted.codec_family,
             })
         })
     }
@@ -3624,8 +4641,9 @@ impl ControlPlaneBackend for RoomBackend {
                                 Some(t.to_string())
                             }
                         }
-                        None => prev_loc.and_then(|p| p.cec_device),
+                        None => prev_loc.as_ref().and_then(|p| p.cec_device.clone()),
                     },
+                    last_eld_monitor_name: prev_loc.and_then(|p| p.last_eld_monitor_name),
                 };
                 g.local_alsa_outputs
                     .retain(|l| l.client_id != cfg.client_id && l.device_id != cfg.device_id);
@@ -4061,6 +5079,7 @@ impl MultiRoomAvrBackend {
             disable_bitstream_edits: std::sync::RwLock::new(String::new()),
             client_bitstream_aware: std::sync::RwLock::new(HashMap::new()),
             total_room_count: std::sync::atomic::AtomicUsize::new(total_room_count),
+            rt_handle: std::sync::RwLock::new(tokio::runtime::Handle::try_current().ok()),
         });
 
         let mut room_map = HashMap::new();
@@ -4107,6 +5126,12 @@ impl MultiRoomAvrBackend {
         self.shared
             .disable_eac3_joc
             .store(disable, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn set_rt_handle(&self, handle: tokio::runtime::Handle) {
+        if let Ok(mut w) = self.shared.rt_handle.write() {
+            *w = Some(handle);
+        }
     }
 
     pub async fn apply_hdmi_runtime_config(
@@ -4312,6 +5337,7 @@ impl ControlPlaneBackend for MultiRoomAvrBackend {
                 eq_bypass: false,
                 upmix_mode: default_room_upmix_mode(),
                 hdmi_output_mode: avr_protocol::default_hdmi_output_mode(),
+                learned_hw_delays: BTreeMap::new(),
             };
             let keys_snapshot = self.shared.keys.read().await.clone();
             let rb = RoomBackend::from_record(record.clone(), self.shared.clone(), &keys_snapshot);
@@ -4848,6 +5874,55 @@ impl ControlPlaneBackend for MultiRoomAvrBackend {
                 auto_resume: req.auto_resume,
                 source: MaConfigSource::File.as_str().to_string(),
             })
+        })
+    }
+
+    fn set_sync_delay(
+        &self,
+        client_id: String,
+        session_id: String,
+        req: SetSyncDelayRequest,
+    ) -> BoxFuture<'_, Result<SetSyncDelayOkPayload, BackendError>> {
+        Box::pin(async move {
+            self.default_room()
+                .await
+                .set_sync_delay(client_id, session_id, req)
+                .await
+        })
+    }
+
+    fn delete_sync_delays(
+        &self,
+        key: Option<String>,
+    ) -> BoxFuture<'_, Result<DeleteSyncDelaysResponse, BackendError>> {
+        Box::pin(async move { self.default_room().await.delete_sync_delays(key).await })
+    }
+
+    fn arm_sync_reference(
+        &self,
+        client_id: String,
+        session_id: String,
+        req: ArmSyncReferenceRequest,
+    ) -> BoxFuture<'_, Result<ArmSyncReferenceOkPayload, BackendError>> {
+        Box::pin(async move {
+            self.default_room()
+                .await
+                .arm_sync_reference(client_id, session_id, req)
+                .await
+        })
+    }
+
+    fn get_sync_reference(
+        &self,
+        caller_client_id: String,
+        session_id: String,
+        req: SyncReferenceRequest,
+    ) -> BoxFuture<'_, Result<SyncReferenceResponse, BackendError>> {
+        Box::pin(async move {
+            self.default_room()
+                .await
+                .get_sync_reference(caller_client_id, session_id, req)
+                .await
         })
     }
 }

@@ -21,6 +21,11 @@ pub const UNCERTAINTY_FREEZE_US: i64 = 5_000;
 pub const RESYNC_DRIFT_THRESHOLD_US: i64 = 80_000;
 pub const RESYNC_SUSTAIN_MS: i64 = 1_000;
 pub const MAX_RESYNC_PER_30S: usize = 3;
+/// Maximum forward extrapolation past the last emitted point before `VideoDriftController` treats
+/// the audio pipeline as stalled instead of extrapolating linearly forever.
+pub const MAX_EMITTED_EXTRAPOLATION_US: i64 = 1_500_000;
+/// Drift ring capacity (`2_048` entries >= 21 s at 94 bursts/s DTS-HD).
+pub const DRIFT_RING_CAPACITY: usize = 2_048;
 
 /// Direct Form II Transposed `f64` biquad filter (zero heap allocations on hot path).
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -318,12 +323,13 @@ pub struct VideoDriftController {
     bitstream_mode: bool,
     last_clock_uncertainty_us: i64,
     last_timing_avr_us: i64,
+    drift_edit_epoch: u64,
 }
 
 impl Default for VideoDriftController {
     fn default() -> Self {
         Self {
-            ring: VecDeque::with_capacity(256),
+            ring: VecDeque::with_capacity(DRIFT_RING_CAPACITY),
             integral_ppm: 0.0,
             current_ppm: 0.0,
             last_drift_us: 0,
@@ -333,6 +339,7 @@ impl Default for VideoDriftController {
             bitstream_mode: false,
             last_clock_uncertainty_us: 0,
             last_timing_avr_us: 0,
+            drift_edit_epoch: 0,
         }
     }
 }
@@ -346,6 +353,11 @@ impl VideoDriftController {
         self.excessive_drift_since_us = None;
         self.last_clock_uncertainty_us = 0;
         self.last_timing_avr_us = 0;
+        self.drift_edit_epoch = self.drift_edit_epoch.wrapping_add(1);
+    }
+
+    pub fn drift_edit_epoch(&self) -> u64 {
+        self.drift_edit_epoch
     }
 
     pub fn set_bitstream_mode(&mut self, enabled: bool) {
@@ -365,14 +377,15 @@ impl VideoDriftController {
     }
 
     /// Clears only transient dwell / damped cached estimate after a discrete bitstream edit;
-    /// preserves persistent `record_emitted()` ring history.
+    /// preserves persistent `record_emitted()` ring history and bumps `drift_edit_epoch`.
     pub fn notify_discrete_edit(&mut self) {
         self.excessive_drift_since_us = None;
         self.last_drift_us = 0;
+        self.drift_edit_epoch = self.drift_edit_epoch.wrapping_add(1);
     }
 
     pub fn record_emitted(&mut self, t_mlp_avr_us: i64, media_pts_us: i64) {
-        if self.ring.len() >= 256 {
+        if self.ring.len() >= DRIFT_RING_CAPACITY {
             self.ring.pop_front();
         }
         self.ring.push_back(EmittedPtsPoint {
@@ -380,6 +393,52 @@ impl VideoDriftController {
             media_pts_us,
             rate_ppm: self.current_ppm,
         });
+    }
+
+    pub fn ring_len(&self) -> usize {
+        self.ring.len()
+    }
+
+    /// Inverse lookup mapping a decoded media timestamp (`pts_us`) to its expected acoustic arrival
+    /// time `t_mlp_avr_us` using the emitted ring history (for Phase 3 Auto-Sync reference alignment).
+    pub fn expected_mlp_avr_us_for_pts(&self, pts_us: i64) -> Option<i64> {
+        let first = self.ring.front()?;
+        let last = self.ring.back()?;
+        if pts_us <= first.media_pts_us {
+            let dpts = pts_us - first.media_pts_us;
+            let scale = 1.0 + first.rate_ppm * 1e-6;
+            return Some(first.t_mlp_avr_us + (dpts as f64 / scale).round() as i64);
+        }
+        if pts_us >= last.media_pts_us {
+            let dpts = pts_us - last.media_pts_us;
+            if dpts > MAX_EMITTED_EXTRAPOLATION_US {
+                return None;
+            }
+            let scale = 1.0 + last.rate_ppm * 1e-6;
+            return Some(last.t_mlp_avr_us + (dpts as f64 / scale).round() as i64);
+        }
+        for (a, b) in self.ring.iter().zip(self.ring.iter().skip(1)) {
+            if pts_us >= a.media_pts_us && pts_us <= b.media_pts_us {
+                let span = (b.media_pts_us - a.media_pts_us).max(1) as f64;
+                let frac = (pts_us - a.media_pts_us) as f64 / span;
+                let t = a.t_mlp_avr_us as f64 + frac * (b.t_mlp_avr_us - a.t_mlp_avr_us) as f64;
+                return Some(t.round() as i64);
+            }
+        }
+        None
+    }
+
+    /// Returns `true` if no emitted audio timestamp exists or the last recorded emission is older
+    /// than `max_age_us` relative to `now_avr_us`.
+    pub fn is_emitted_stale(&self, now_avr_us: i64, max_age_us: i64) -> bool {
+        match self.ring.back() {
+            Some(last) => now_avr_us.saturating_sub(last.t_mlp_avr_us) > max_age_us.max(0),
+            None => true,
+        }
+    }
+
+    pub fn last_emitted_avr_us(&self) -> Option<i64> {
+        self.ring.back().map(|p| p.t_mlp_avr_us)
     }
 
     pub fn audio_heard_pts_us(&self, visible_avr_us: i64) -> Option<i64> {
@@ -392,6 +451,9 @@ impl VideoDriftController {
         }
         if visible_avr_us >= last.t_mlp_avr_us {
             let dt = visible_avr_us - last.t_mlp_avr_us;
+            if dt > MAX_EMITTED_EXTRAPOLATION_US {
+                return None;
+            }
             let scale = 1.0 + last.rate_ppm * 1e-6;
             return Some(last.media_pts_us + (dt as f64 * scale).round() as i64);
         }
@@ -493,7 +555,7 @@ pub fn compute_room_timing_delays(profile: &RoomProfileResponse) -> (i64, i64) {
     let max_hw_us = profile
         .speakers
         .iter()
-        .map(|s| s.fixed_hw_delay_us.clamp(0, 250_000))
+        .map(|s| s.fixed_hw_delay_us.clamp(0, crate::timing::MAX_HW_DELAY_US))
         .max()
         .unwrap_or(0);
     let max_dist_m = profile
@@ -520,7 +582,8 @@ pub fn compute_room_timing_delays(profile: &RoomProfileResponse) -> (i64, i64) {
     (max_hw_us, max_air_flight_us)
 }
 
-/// Computes causal `t_dac_0` and `t_play_avr_us` + `LeadBreakdownUs` for `playback.ready`.
+/// Computes causal `t_dac_0` and `t_play_avr_us` + `LeadBreakdownUs` for `playback.ready`
+/// using the unified canonical timing law (effective hardware delay shifts `t_play_avr_us`, not `t_dac_0`).
 pub fn compute_causal_launch(
     now_avr_us: i64,
     decode_prime_us: i64,
@@ -530,19 +593,16 @@ pub fn compute_causal_launch(
     max_uncompensated_hw_us: i64,
     launch_margin_us: i64,
 ) -> (i64, i64, LeadBreakdownUs) {
-    let t_dac_0 = now_avr_us
-        + sendspin_buffer_us.max(0)
-        + max_uncompensated_hw_us.max(0)
-        + launch_margin_us.max(0);
-    let t_play_avr_us = t_dac_0 + dsp_group_delay_us.max(0) + max_air_flight_us.max(0);
-    let breakdown = LeadBreakdownUs {
+    let (t_dac_0, t_play_avr_us, breakdown, _) = crate::timing::compute_unified_causal_launch(
+        now_avr_us,
         decode_prime_us,
         dsp_group_delay_us,
+        max_uncompensated_hw_us,
         max_air_flight_us,
         sendspin_buffer_us,
-        max_uncompensated_hw_us,
+        0,
         launch_margin_us,
-    };
+    );
     (t_dac_0, t_play_avr_us, breakdown)
 }
 
@@ -575,7 +635,7 @@ impl PhysicalChannelState {
             .max(0);
         // Align faster hardware DACs to the slowest configured speaker so multi-speaker wavefronts
         // emerge coherently at the exact same AVR timestamp.
-        let hw_align_us = (max_hw_delay_us - config.fixed_hw_delay_us.clamp(0, 250_000)).max(0);
+        let hw_align_us = (max_hw_delay_us - config.fixed_hw_delay_us.clamp(0, crate::timing::MAX_HW_DELAY_US)).max(0);
         let total_align_us = geom_delay_us + hw_align_us;
         let align_samples = ((total_align_us as f64) * BUS_SAMPLE_RATE_HZ as f64 / 1_000_000.0)
             .round() as usize;

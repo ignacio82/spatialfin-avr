@@ -464,6 +464,7 @@ async fn phase_0d_hdmi_bitstream_hardware_gate() {
         bitstream_hw_delay_offset_us: 0,
         bitstream_preroll_ms: 300,
         cec_device: None,
+        last_eld_monitor_name: None,
     };
     let connected = mgr
         .connect_all(&[cfg], &hub, Arc::new(|_, _, _| {}))
@@ -488,6 +489,7 @@ async fn phase_0d_hdmi_bitstream_hardware_gate() {
             LocalAlsaOutputMode::Bitstream(eac3_cfg),
             1,
             Some(shared_drift.clone()),
+            0,
             9_000,
             12_000,
         )
@@ -639,6 +641,7 @@ async fn phase_0d_hdmi_bitstream_hardware_gate() {
             LocalAlsaOutputMode::Bitstream(thd_cfg),
             2,
             Some(shared_drift.clone()),
+            0,
             9_000,
             12_000,
         )
@@ -681,7 +684,7 @@ async fn phase_0d_hdmi_bitstream_hardware_gate() {
 
     // 4. Transition cleanly back to LPCM 7.1 and verify IEC 60958 PCM reset
     handle
-        .prepare_mode(LocalAlsaOutputMode::Lpcm, 3, None, 9_000, 12_000)
+        .prepare_mode(LocalAlsaOutputMode::Lpcm, 3, None, 0, 9_000, 12_000)
         .await
         .expect("Gate 0D: transition back from HBR bitstream to LPCM failed");
     mgr.disconnect_all().await;

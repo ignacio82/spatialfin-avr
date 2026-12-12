@@ -1,15 +1,213 @@
+use crate::runtime::PipelineHealthTracker;
 use avr_protocol::ssrf::{resolve_and_pin_url, SsrfPolicy};
 use avr_protocol::{RedactedSecret, BUS_SAMPLE_RATE_HZ};
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode};
 use rubato::{FftFixedInOut, Resampler};
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use url::Url;
 
 /// Forward-skip drain threshold (bytes): small forward seeks within this window drain the existing
 /// keep-alive HTTP response rather than issuing a new `Range` round-trip.
 pub const DEFAULT_RANGE_SKIP_THRESHOLD_BYTES: u64 = 256 * 1024;
+/// Initial HTTP Range chunk size during container probe and immediately after seeks (`64 KiB`).
+pub const PROBE_RANGE_CHUNK_BYTES: usize = 64 * 1024;
+/// Steady-state sequential HTTP Range chunk size (`1 MiB`, 4x fewer Range GETs than 256 KiB).
+pub const SEQUENTIAL_RANGE_CHUNK_BYTES: usize = 1024 * 1024;
+/// Per-request HTTP Range timeout (`4 s`).
+pub const INGEST_PER_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+/// Total wall-clock retry budget for one in-place HTTP Range read (`<= 4.5 s`).
+pub const INGEST_RETRY_BUDGET: Duration = Duration::from_millis(4_500);
+/// Backoff delays (ms) for up to 3 transient HTTP Range retries.
+pub const INGEST_RETRY_BACKOFF_MS: [u64; 3] = [150, 400, 800];
+/// Maximum consecutive `AVERROR_INVALIDDATA` packets skipped before flagging a fatal decode error.
+pub const MAX_CONSECUTIVE_CORRUPT_PACKETS: usize = 5;
+/// Demuxed compressed audio queue byte budget (`~3 MiB`, >= 4 s even at peak TrueHD Atmos).
+pub const DEMUX_QUEUE_MAX_BYTES: usize = 3 * 1024 * 1024;
+/// Demuxed compressed audio queue duration budget (`4 s`).
+pub const DEMUX_QUEUE_TARGET_US: i64 = 4_000_000;
+
+/// Structured fault classification preserved across FFmpeg's `i32` `AVIOContext` boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassifiedIngestError {
+    pub stage: &'static str,
+    pub code: &'static str,
+    pub retryable: bool,
+    pub message: String,
+}
+
+impl std::fmt::Display for ClassifiedIngestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}: {}", self.stage, self.code, self.message)
+    }
+}
+
+/// Classifies HTTP status codes for ingest retries and user-facing fault propagation.
+pub fn classify_http_status(status: StatusCode, context: &str) -> ClassifiedIngestError {
+    if status.is_redirection() {
+        ClassifiedIngestError {
+            stage: "ingest",
+            code: "ssrf_rejected",
+            retryable: false,
+            message: format!("url_rejected: HTTP redirect ({status}) is forbidden on {context}"),
+        }
+    } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        ClassifiedIngestError {
+            stage: "ingest",
+            code: "http_auth",
+            retryable: false,
+            message: format!("HTTP {status} authorization failure on {context}"),
+        }
+    } else if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
+        ClassifiedIngestError {
+            stage: "ingest",
+            code: "http_not_found",
+            retryable: false,
+            message: format!("HTTP {status} stream not found on {context}"),
+        }
+    } else if status.is_server_error()
+        || status == StatusCode::REQUEST_TIMEOUT
+        || status == StatusCode::TOO_MANY_REQUESTS
+    {
+        ClassifiedIngestError {
+            stage: "ingest",
+            code: "http_5xx",
+            retryable: true,
+            message: format!("Transient HTTP {status} on {context}"),
+        }
+    } else {
+        ClassifiedIngestError {
+            stage: "ingest",
+            code: "http_reset",
+            retryable: false,
+            message: format!("Unexpected HTTP status {status} on {context}"),
+        }
+    }
+}
+
+/// Parses an HTTP `Content-Range: bytes <start>-<end>/<total|*>` header into `(start, total)`.
+pub fn parse_content_range(header_val: &str) -> Option<(u64, Option<u64>)> {
+    let rest = header_val.trim().strip_prefix("bytes ")?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_s, _end_s) = range_part.split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        total_part.trim().parse::<u64>().ok()
+    };
+    Some((start, total))
+}
+
+/// Validates an HTTP Range response against Phase 1 safety invariants:
+/// - Rejects `3xx` redirects as `ssrf_rejected`.
+/// - Rejects `200 OK` when `offset > 0` (`206 Partial Content` is mandatory).
+/// - Validates `Content-Range` start byte matches `offset` when the header is present.
+/// - Treats `0` received bytes while `offset < content_length` as transient `http_truncated` (never EOF).
+pub fn validate_range_response(
+    offset: u64,
+    status: StatusCode,
+    content_range: Option<&str>,
+    body_len: usize,
+    known_content_length: Option<u64>,
+) -> Result<Option<u64>, ClassifiedIngestError> {
+    if status.is_redirection() {
+        return Err(classify_http_status(status, "Range read"));
+    }
+    if offset > 0 && status == StatusCode::OK {
+        return Err(ClassifiedIngestError {
+            stage: "ingest",
+            code: "http_truncated",
+            retryable: false,
+            message: format!(
+                "Server returned 200 OK instead of 206 Partial Content for non-zero Range offset {offset}"
+            ),
+        });
+    }
+    if status != StatusCode::PARTIAL_CONTENT && status != StatusCode::OK {
+        return Err(classify_http_status(status, "Range read"));
+    }
+
+    let mut discovered_total = known_content_length;
+    if let Some(cr) = content_range {
+        match parse_content_range(cr) {
+            Some((start, total)) => {
+                if start != offset {
+                    return Err(ClassifiedIngestError {
+                        stage: "ingest",
+                        code: "http_truncated",
+                        retryable: true,
+                        message: format!(
+                            "Content-Range start mismatch: requested offset {offset}, got {start} ({cr})"
+                        ),
+                    });
+                }
+                if total.is_some() {
+                    discovered_total = total;
+                }
+            }
+            None => {
+                return Err(ClassifiedIngestError {
+                    stage: "ingest",
+                    code: "http_truncated",
+                    retryable: true,
+                    message: format!("Malformed Content-Range header '{cr}'"),
+                });
+            }
+        }
+    }
+
+    if body_len == 0 && discovered_total.is_some_and(|cl| offset < cl) {
+        return Err(ClassifiedIngestError {
+            stage: "ingest",
+            code: "http_truncated",
+            retryable: true,
+            message: format!(
+                "Truncated HTTP Range response (0 bytes at offset {offset} < content_length {})",
+                discovered_total.unwrap_or(0)
+            ),
+        });
+    }
+
+    Ok(discovered_total)
+}
+
+/// Pure policy tolerating up to `MAX_CONSECUTIVE_CORRUPT_PACKETS` (5) consecutive
+/// `AVERROR_INVALIDDATA` packets before treating decode failure as fatal.
+#[derive(Debug, Default)]
+pub struct CorruptPacketResyncPolicy {
+    consecutive_errors: usize,
+    total_skipped: u64,
+}
+
+impl CorruptPacketResyncPolicy {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a corrupt packet; returns `true` if playback should skip and resync, or `false`
+    /// if the consecutive corrupt budget has been exceeded.
+    pub fn on_corrupt_packet(&mut self) -> bool {
+        self.consecutive_errors += 1;
+        if self.consecutive_errors <= MAX_CONSECUTIVE_CORRUPT_PACKETS {
+            self.total_skipped += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn on_valid_frame(&mut self) {
+        self.consecutive_errors = 0;
+    }
+
+    pub fn total_skipped(&self) -> u64 {
+        self.total_skipped
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum IngestPacket {
@@ -92,7 +290,8 @@ pub fn build_pinned_http_client(
 }
 
 /// Keep-alive HTTP Range reader enforcing Spec 0 §3 SSRF pinning, `X-Emby-Token` header auth,
-/// and zero redirects (rejects 3xx outright).
+/// zero redirects, strict `206` + `Content-Range` validation, adaptive `64 KiB -> 1 MiB` chunking,
+/// and bounded 3-attempt transient retries (`<= 4.5 s` total budget).
 pub struct HttpRangeIngestClient {
     url: Url,
     client: Client,
@@ -100,33 +299,63 @@ pub struct HttpRangeIngestClient {
     pub content_length: Option<u64>,
     pub current_offset: u64,
     pub skip_threshold_bytes: u64,
+    sequential_reads: u32,
+    health_tracker: Option<Arc<PipelineHealthTracker>>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    last_classified_error: Option<ClassifiedIngestError>,
 }
 
 impl HttpRangeIngestClient {
     pub async fn connect(cfg: RangeReaderConfig) -> Result<Self, String> {
+        Self::connect_with_health(cfg, None, None)
+            .await
+            .map_err(|e| e.message)
+    }
+
+    pub async fn connect_with_health(
+        cfg: RangeReaderConfig,
+        health_tracker: Option<Arc<PipelineHealthTracker>>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, ClassifiedIngestError> {
         let (url, addrs) = resolve_and_pin_url(&cfg.url, &cfg.ssrf_policy)
             .await
-            .map_err(|e| format!("{}: {}", e.code, e.message))?;
-        let client = build_pinned_http_client(&url, &addrs)?;
+            .map_err(|e| ClassifiedIngestError {
+                stage: "ingest",
+                code: "ssrf_rejected",
+                retryable: false,
+                message: format!("{}: {}", e.code, e.message),
+            })?;
+        let client = build_pinned_http_client(&url, &addrs).map_err(|msg| ClassifiedIngestError {
+            stage: "ingest",
+            code: "http_reset",
+            retryable: true,
+            message: msg,
+        })?;
 
-        let mut req = client.head(url.clone());
+        let mut req = client.head(url.clone()).timeout(INGEST_PER_REQUEST_TIMEOUT);
         if let Some(ref tok) = cfg.jellyfin_token {
             if !tok.is_empty() {
                 req = req.header("X-Emby-Token", tok.expose());
             }
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("HTTP HEAD failed: {e}"))?;
+        let resp = req.send().await.map_err(|e| {
+            let code = if e.is_timeout() {
+                "http_timeout"
+            } else {
+                "http_reset"
+            };
+            ClassifiedIngestError {
+                stage: "ingest",
+                code,
+                retryable: true,
+                message: format!("HTTP HEAD failed: {e}"),
+            }
+        })?;
         if resp.status().is_redirection() {
-            return Err(format!(
-                "url_rejected: HTTP redirect ({}) is forbidden on media ingest",
-                resp.status()
-            ));
+            return Err(classify_http_status(resp.status(), "media ingest HEAD"));
         }
         if !resp.status().is_success() && resp.status() != StatusCode::METHOD_NOT_ALLOWED {
-            return Err(format!("HTTP HEAD returned {}", resp.status()));
+            return Err(classify_http_status(resp.status(), "media ingest HEAD"));
         }
         let content_length = resp
             .headers()
@@ -141,11 +370,51 @@ impl HttpRangeIngestClient {
             content_length,
             current_offset: 0,
             skip_threshold_bytes: cfg.skip_threshold_bytes,
+            sequential_reads: 0,
+            health_tracker,
+            cancel_flag,
+            last_classified_error: None,
         })
     }
 
-    /// Reads `[offset, offset + len)` via HTTP `Range` request, rejecting any 3xx redirect.
-    pub async fn read_range(&mut self, offset: u64, len: usize) -> Result<Vec<u8>, String> {
+    pub fn set_health_and_cancel(
+        &mut self,
+        health_tracker: Option<Arc<PipelineHealthTracker>>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) {
+        self.health_tracker = health_tracker;
+        self.cancel_flag = cancel_flag;
+    }
+
+    pub fn last_classified_error(&self) -> Option<&ClassifiedIngestError> {
+        self.last_classified_error.as_ref()
+    }
+
+    /// Adaptive chunk size: starts at `64 KiB` for container probes and post-seek reads, then
+    /// ramps to `1 MiB` on sequential streaming to cut Range GET volume by 4x.
+    pub fn next_adaptive_chunk_size(&self) -> usize {
+        if self.sequential_reads >= 2 {
+            SEQUENTIAL_RANGE_CHUNK_BYTES
+        } else {
+            PROBE_RANGE_CHUNK_BYTES
+        }
+    }
+
+    pub fn reset_adaptive_chunk_for_seek(&mut self) {
+        self.sequential_reads = 0;
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel_flag
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Acquire))
+    }
+
+    async fn read_range_once(
+        &mut self,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, ClassifiedIngestError> {
         if len == 0 {
             return Ok(Vec::new());
         }
@@ -153,31 +422,136 @@ impl HttpRangeIngestClient {
         let mut req = self
             .client
             .get(self.url.clone())
+            .timeout(INGEST_PER_REQUEST_TIMEOUT)
             .header(reqwest::header::RANGE, format!("bytes={}-{}", offset, end));
         if let Some(ref tok) = self.jellyfin_token {
             if !tok.is_empty() {
                 req = req.header("X-Emby-Token", tok.expose());
             }
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("HTTP Range GET failed: {e}"))?;
-        if resp.status().is_redirection() {
-            return Err(format!(
-                "url_rejected: HTTP redirect ({}) is forbidden on media ingest",
-                resp.status()
-            ));
+        let resp = req.send().await.map_err(|e| ClassifiedIngestError {
+            stage: "ingest",
+            code: if e.is_timeout() {
+                "http_timeout"
+            } else {
+                "http_reset"
+            },
+            retryable: true,
+            message: format!("HTTP Range GET failed: {e}"),
+        })?;
+        let status = resp.status();
+        let content_range = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        if status.is_redirection()
+            || (status != StatusCode::PARTIAL_CONTENT && status != StatusCode::OK)
+            || (offset > 0 && status == StatusCode::OK)
+        {
+            validate_range_response(
+                offset,
+                status,
+                content_range.as_deref(),
+                0,
+                self.content_length,
+            )?;
         }
-        if resp.status() != StatusCode::PARTIAL_CONTENT && resp.status() != StatusCode::OK {
-            return Err(format!("Unexpected HTTP status {} on Range read", resp.status()));
+        let bytes = resp.bytes().await.map_err(|e| ClassifiedIngestError {
+            stage: "ingest",
+            code: if e.is_timeout() {
+                "http_timeout"
+            } else {
+                "http_reset"
+            },
+            retryable: true,
+            message: format!("HTTP body read failed: {e}"),
+        })?;
+        let updated_total = validate_range_response(
+            offset,
+            status,
+            content_range.as_deref(),
+            bytes.len(),
+            self.content_length,
+        )?;
+        if updated_total.is_some() {
+            self.content_length = updated_total;
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("HTTP body read failed: {e}"))?;
+        if offset == self.current_offset {
+            self.sequential_reads = self.sequential_reads.saturating_add(1);
+        } else {
+            self.sequential_reads = 0;
+        }
         self.current_offset = offset.saturating_add(bytes.len() as u64);
         Ok(bytes.to_vec())
+    }
+
+    /// Reads `[offset, offset + len)` via HTTP `Range` request with up to 3 transient retries
+    /// (`150/400/800 ms` backoff, `4 s` per-request timeout, `<= 4.5 s` total budget).
+    pub async fn read_range_classified(
+        &mut self,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, ClassifiedIngestError> {
+        let started = Instant::now();
+        let mut retry_idx = 0usize;
+        loop {
+            if self.is_cancelled() {
+                return Err(ClassifiedIngestError {
+                    stage: "ingest",
+                    code: "cancelled",
+                    retryable: false,
+                    message: "HTTP Range read cancelled".to_string(),
+                });
+            }
+            match self.read_range_once(offset, len).await {
+                Ok(data) => {
+                    self.last_classified_error = None;
+                    return Ok(data);
+                }
+                Err(err) => {
+                    let can_retry = err.retryable
+                        && retry_idx < INGEST_RETRY_BACKOFF_MS.len()
+                        && started.elapsed() < INGEST_RETRY_BUDGET;
+                    if !can_retry {
+                        self.last_classified_error = Some(err.clone());
+                        if let Some(ref h) = self.health_tracker {
+                            h.record_failed(err.stage, err.code, err.retryable);
+                        }
+                        return Err(err);
+                    }
+                    let backoff = Duration::from_millis(INGEST_RETRY_BACKOFF_MS[retry_idx]);
+                    retry_idx += 1;
+                    if let Some(ref h) = self.health_tracker {
+                        h.inc_http_retries();
+                        h.record_recovering(err.stage, err.code);
+                    }
+                    let remaining = INGEST_RETRY_BUDGET.saturating_sub(started.elapsed());
+                    let wait = backoff.min(remaining);
+                    let mut slept = Duration::ZERO;
+                    while slept < wait {
+                        if self.is_cancelled() {
+                            return Err(ClassifiedIngestError {
+                                stage: "ingest",
+                                code: "cancelled",
+                                retryable: false,
+                                message: "HTTP Range retry cancelled".to_string(),
+                            });
+                        }
+                        let step = Duration::from_millis(25).min(wait - slept);
+                        tokio::time::sleep(step).await;
+                        slept += step;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads `[offset, offset + len)` via HTTP `Range` request, rejecting any 3xx redirect.
+    pub async fn read_range(&mut self, offset: u64, len: usize) -> Result<Vec<u8>, String> {
+        self.read_range_classified(offset, len)
+            .await
+            .map_err(|e| e.message)
     }
 }
 
@@ -424,25 +798,58 @@ pub fn open_audio_source_stream_blocking(
     start_pts_us: i64,
     rt_handle: tokio::runtime::Handle,
 ) -> Result<Box<dyn AudioSourceStream>, String> {
-    let reader = rt_handle.block_on(HttpRangeIngestClient::connect(cfg))?;
+    open_audio_source_stream_blocking_with_health(
+        cfg,
+        codec_hint,
+        audio_stream_index,
+        start_pts_us,
+        rt_handle,
+        None,
+        None,
+    )
+    .map_err(|e| e.message)
+}
+
+/// Health-tracked variant of `open_audio_source_stream_blocking` that preserves structured
+/// `ClassifiedIngestError` provenance across open/probe/streaming.
+pub fn open_audio_source_stream_blocking_with_health(
+    cfg: RangeReaderConfig,
+    codec_hint: String,
+    audio_stream_index: i32,
+    start_pts_us: i64,
+    rt_handle: tokio::runtime::Handle,
+    health_tracker: Option<Arc<PipelineHealthTracker>>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+) -> Result<Box<dyn AudioSourceStream>, ClassifiedIngestError> {
+    let reader = rt_handle.block_on(HttpRangeIngestClient::connect_with_health(
+        cfg,
+        health_tracker.clone(),
+        cancel_flag.clone(),
+    ))?;
     #[cfg(feature = "ffmpeg-native")]
     {
-        match ffmpeg_decoder::FfmpegAudioDecoder::open(
+        ffmpeg_decoder::FfmpegAudioDecoder::open_with_health(
             reader,
             codec_hint,
             audio_stream_index,
             start_pts_us,
             rt_handle,
-        ) {
-            Ok(dec) => Ok(Box::new(dec)),
-            Err(e) => Err(e),
-        }
+            health_tracker,
+            cancel_flag,
+        )
+        .map(|dec| Box::new(dec) as Box<dyn AudioSourceStream>)
     }
     #[cfg(not(feature = "ffmpeg-native"))]
     {
-        let _ = audio_stream_index;
-        let dec = WavStreamDecoder::open(reader, codec_hint, start_pts_us, rt_handle)?;
-        Ok(Box::new(dec))
+        let _ = (audio_stream_index, health_tracker, cancel_flag);
+        WavStreamDecoder::open(reader, codec_hint, start_pts_us, rt_handle)
+            .map(|dec| Box::new(dec) as Box<dyn AudioSourceStream>)
+            .map_err(|msg| ClassifiedIngestError {
+                stage: "decode",
+                code: "decode_error",
+                retryable: false,
+                message: msg,
+            })
     }
 }
 
@@ -642,18 +1049,21 @@ impl AudioSourceStream for WavStreamDecoder {
 #[cfg(feature = "ffmpeg-native")]
 pub mod ffmpeg_decoder {
     use super::{
-        decide_seek_action, AudioSourceStream, BitstreamCodecParams, DecodedAudioChunk,
-        HttpRangeIngestClient, RawCompressedPacket, SeekAction, StreamingResampler48k,
-        DEFAULT_RANGE_SKIP_THRESHOLD_BYTES,
+        decide_seek_action, AudioSourceStream, BitstreamCodecParams, ClassifiedIngestError,
+        CorruptPacketResyncPolicy, DecodedAudioChunk, HttpRangeIngestClient, RawCompressedPacket,
+        SeekAction, StreamingResampler48k, DEFAULT_RANGE_SKIP_THRESHOLD_BYTES,
+        DEMUX_QUEUE_MAX_BYTES, DEMUX_QUEUE_TARGET_US,
     };
+    use crate::runtime::PipelineHealthTracker;
     use avr_protocol::BUS_SAMPLE_RATE_HZ;
     use ffmpeg_sys_next::*;
     use std::collections::VecDeque;
     use std::ffi::{c_char, c_int, c_void, CStr, CString};
     use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
 
     const AVIO_BUF_SIZE: usize = 64 * 1024;
-    const HTTP_READAHEAD_SIZE: usize = 256 * 1024;
     const SEEK_SET: c_int = 0;
     const SEEK_CUR: c_int = 1;
     const SEEK_END: c_int = 2;
@@ -665,10 +1075,11 @@ pub mod ffmpeg_decoder {
         cache_start: u64,
         pos: u64,
         content_length: Option<u64>,
+        last_error: Option<ClassifiedIngestError>,
     }
 
     impl AvioReaderState {
-        fn read_into(&mut self, dst: &mut [u8]) -> Result<usize, String> {
+        fn read_into(&mut self, dst: &mut [u8]) -> Result<usize, ClassifiedIngestError> {
             if let Some(len) = self.content_length {
                 if self.pos >= len {
                     return Ok(0);
@@ -677,19 +1088,32 @@ pub mod ffmpeg_decoder {
 
             let cache_end = self.cache_start.saturating_add(self.cache.len() as u64);
             if self.pos < self.cache_start || self.pos >= cache_end {
+                let chunk_sz = self.client.next_adaptive_chunk_size();
                 let want = match self.content_length {
-                    Some(len) => HTTP_READAHEAD_SIZE.min((len - self.pos) as usize),
-                    None => HTTP_READAHEAD_SIZE,
+                    Some(len) => chunk_sz.min((len - self.pos) as usize),
+                    None => chunk_sz,
                 };
                 if want == 0 {
                     return Ok(0);
                 }
-                let data = self.rt_handle.block_on(self.client.read_range(self.pos, want))?;
-                if data.is_empty() {
-                    return Ok(0);
+                match self
+                    .rt_handle
+                    .block_on(self.client.read_range_classified(self.pos, want))
+                {
+                    Ok(data) => {
+                        self.content_length = self.client.content_length;
+                        if data.is_empty() {
+                            return Ok(0);
+                        }
+                        self.cache_start = self.pos;
+                        self.cache = data;
+                        self.last_error = None;
+                    }
+                    Err(err) => {
+                        self.last_error = Some(err.clone());
+                        return Err(err);
+                    }
                 }
-                self.cache_start = self.pos;
-                self.cache = data;
             }
 
             let off = (self.pos - self.cache_start) as usize;
@@ -735,6 +1159,7 @@ pub mod ffmpeg_decoder {
                     self.pos = target_u64;
                     self.cache.clear();
                     self.cache_start = target_u64;
+                    self.client.reset_adaptive_chunk_for_seek();
                     target
                 }
             }
@@ -778,11 +1203,236 @@ pub mod ffmpeg_decoder {
         AVERROR_EXTERNAL
     }
 
-    /// Continuous in-process FFmpeg audio decoder using a custom SSRF-pinned `AVIOContext`.
-    pub struct FfmpegAudioDecoder {
+    /// Bounded demuxed compressed-audio queue shared between `spatialfin-demux` and `spatialfin-dsp-rt`.
+    struct DemuxQueueInner {
+        packets: VecDeque<RawCompressedPacket>,
+        buffered_bytes: usize,
+        buffered_us: i64,
+        eof: bool,
+        error: Option<ClassifiedIngestError>,
+        closed: bool,
+    }
+
+    struct DemuxQueue {
+        inner: Mutex<DemuxQueueInner>,
+        not_full: Condvar,
+        not_empty: Condvar,
+    }
+
+    impl DemuxQueue {
+        fn new() -> Self {
+            Self {
+                inner: Mutex::new(DemuxQueueInner {
+                    packets: VecDeque::new(),
+                    buffered_bytes: 0,
+                    buffered_us: 0,
+                    eof: false,
+                    error: None,
+                    closed: false,
+                }),
+                not_full: Condvar::new(),
+                not_empty: Condvar::new(),
+            }
+        }
+
+        fn push_packet(&self, pkt: RawCompressedPacket, stop: &AtomicBool) -> bool {
+            let pkt_bytes = pkt.data.len();
+            let pkt_dur = pkt.duration_us.max(0);
+            let mut g = self.inner.lock().unwrap();
+            while !g.closed
+                && !stop.load(Ordering::Acquire)
+                && (g.buffered_bytes >= DEMUX_QUEUE_MAX_BYTES
+                    || (g.buffered_us >= DEMUX_QUEUE_TARGET_US && g.packets.len() >= 16))
+            {
+                let (ng, _) = self
+                    .not_full
+                    .wait_timeout(g, std::time::Duration::from_millis(20))
+                    .unwrap();
+                g = ng;
+            }
+            if g.closed || stop.load(Ordering::Acquire) {
+                return false;
+            }
+            g.buffered_bytes = g.buffered_bytes.saturating_add(pkt_bytes);
+            g.buffered_us = g.buffered_us.saturating_add(pkt_dur);
+            g.packets.push_back(pkt);
+            self.not_empty.notify_one();
+            true
+        }
+
+        fn finish_eof(&self) {
+            let mut g = self.inner.lock().unwrap();
+            g.eof = true;
+            self.not_empty.notify_all();
+        }
+
+        fn finish_error(&self, err: ClassifiedIngestError) {
+            let mut g = self.inner.lock().unwrap();
+            g.error = Some(err);
+            self.not_empty.notify_all();
+        }
+
+        fn pop_packet(&self) -> Result<Option<RawCompressedPacket>, ClassifiedIngestError> {
+            let mut g = self.inner.lock().unwrap();
+            loop {
+                if let Some(pkt) = g.packets.pop_front() {
+                    g.buffered_bytes = g.buffered_bytes.saturating_sub(pkt.data.len());
+                    g.buffered_us = g.buffered_us.saturating_sub(pkt.duration_us.max(0));
+                    self.not_full.notify_one();
+                    return Ok(Some(pkt));
+                }
+                if let Some(ref err) = g.error {
+                    return Err(err.clone());
+                }
+                if g.eof || g.closed {
+                    return Ok(None);
+                }
+                g = self.not_empty.wait(g).unwrap();
+            }
+        }
+
+        fn close(&self) {
+            let mut g = self.inner.lock().unwrap();
+            g.closed = true;
+            self.not_full.notify_all();
+            self.not_empty.notify_all();
+        }
+    }
+
+    /// Owned libavformat demux state moved onto the dedicated `spatialfin-demux` background worker.
+    struct BackgroundDemuxState {
         fmt_ctx: *mut AVFormatContext,
         avio_ctx: *mut AVIOContext,
         opaque_ptr: *mut AvioReaderState,
+        pkt: *mut AVPacket,
+        stream_index: c_int,
+        time_base: AVRational,
+        base_start_pts_us: i64,
+        fallback_pts_us: i64,
+        codec_name: String,
+    }
+
+    unsafe impl Send for BackgroundDemuxState {}
+
+    impl Drop for BackgroundDemuxState {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.pkt.is_null() {
+                    av_packet_free(&mut self.pkt);
+                }
+                if !self.fmt_ctx.is_null() {
+                    avformat_close_input(&mut self.fmt_ctx);
+                }
+                if !self.avio_ctx.is_null() {
+                    av_freep(&mut (*self.avio_ctx).buffer as *mut _ as *mut c_void);
+                    avio_context_free(&mut self.avio_ctx);
+                }
+                if !self.opaque_ptr.is_null() {
+                    drop(Box::from_raw(self.opaque_ptr));
+                    self.opaque_ptr = ptr::null_mut();
+                }
+            }
+        }
+    }
+
+    fn run_background_demux_worker(
+        mut state: BackgroundDemuxState,
+        queue: Arc<DemuxQueue>,
+        stop: Arc<AtomicBool>,
+        health_tracker: Option<Arc<PipelineHealthTracker>>,
+    ) {
+        unsafe {
+            while !stop.load(Ordering::Acquire) {
+                let rd = av_read_frame(state.fmt_ctx, state.pkt);
+                if rd == AVERROR_EOF {
+                    queue.finish_eof();
+                    return;
+                }
+                if rd < 0 {
+                    let err = (*state.opaque_ptr)
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| ClassifiedIngestError {
+                            stage: "ingest",
+                            code: "http_reset",
+                            retryable: true,
+                            message: format!("av_read_frame error: {rd}"),
+                        });
+                    if let Some(ref h) = health_tracker {
+                        h.record_failed(err.stage, err.code, err.retryable);
+                    }
+                    queue.finish_error(err);
+                    return;
+                }
+                let is_target = (*state.pkt).stream_index == state.stream_index;
+                if !is_target {
+                    av_packet_unref(state.pkt);
+                    continue;
+                }
+                let pts_us = if (*state.pkt).pts != AV_NOPTS_VALUE {
+                    av_rescale_q(
+                        (*state.pkt).pts,
+                        state.time_base,
+                        AVRational {
+                            num: 1,
+                            den: 1_000_000,
+                        },
+                    ) - state.base_start_pts_us
+                } else if (*state.pkt).dts != AV_NOPTS_VALUE {
+                    av_rescale_q(
+                        (*state.pkt).dts,
+                        state.time_base,
+                        AVRational {
+                            num: 1,
+                            den: 1_000_000,
+                        },
+                    ) - state.base_start_pts_us
+                } else {
+                    state.fallback_pts_us
+                };
+                let duration_us = if (*state.pkt).duration > 0 {
+                    av_rescale_q(
+                        (*state.pkt).duration,
+                        state.time_base,
+                        AVRational {
+                            num: 1,
+                            den: 1_000_000,
+                        },
+                    )
+                } else {
+                    0
+                };
+                state.fallback_pts_us = pts_us.saturating_add(duration_us.max(0));
+                let data = if !(*state.pkt).data.is_null() && (*state.pkt).size > 0 {
+                    std::slice::from_raw_parts((*state.pkt).data, (*state.pkt).size as usize)
+                        .to_vec()
+                } else {
+                    Vec::new()
+                };
+                av_packet_unref(state.pkt);
+                if data.is_empty() {
+                    continue;
+                }
+                let is_major_sync = state.codec_name.eq_ignore_ascii_case("truehd")
+                    && crate::truehd_vbap::is_truehd_major_sync(&data);
+                let pkt = RawCompressedPacket {
+                    pts_us,
+                    duration_us,
+                    data,
+                    is_major_sync,
+                };
+                if !queue.push_packet(pkt, &stop) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Continuous in-process FFmpeg audio decoder fed by a single background demux worker (`4 s` / `3 MiB` queue).
+    pub struct FfmpegAudioDecoder {
+        demux_queue: Arc<DemuxQueue>,
+        demux_stop: Arc<AtomicBool>,
+        demux_thread: Option<std::thread::JoinHandle<()>>,
         codec_ctx: *mut AVCodecContext,
         pkt: *mut AVPacket,
         frame: *mut AVFrame,
@@ -801,13 +1451,14 @@ pub mod ffmpeg_decoder {
         resampler: Option<StreamingResampler48k>,
         pending_raw_truehd: Vec<(i64, Vec<u8>, bool)>,
         pending_raw_eac3: Vec<Vec<u8>>,
-        demux_eof: bool,
         eof_fed: bool,
         flushed: bool,
+        corrupt_policy: CorruptPacketResyncPolicy,
+        health_tracker: Option<Arc<PipelineHealthTracker>>,
     }
 
-    // SAFETY: `FfmpegAudioDecoder` owns all libav contexts exclusively and is moved onto a single
-    // dedicated `spatialfin-dsp-rt` thread (`AudioSourceStream: Send`).
+    // SAFETY: `FfmpegAudioDecoder` owns its codec context exclusively on `spatialfin-dsp-rt`
+    // while `BackgroundDemuxState` owns `AVFormatContext` exclusively on `spatialfin-demux`.
     unsafe impl Send for FfmpegAudioDecoder {}
 
     impl FfmpegAudioDecoder {
@@ -818,8 +1469,36 @@ pub mod ffmpeg_decoder {
             start_pts_us: i64,
             rt_handle: tokio::runtime::Handle,
         ) -> Result<Self, String> {
-            super::ffmpeg_native::init_ffmpeg()?;
+            Self::open_with_health(
+                client,
+                codec_hint,
+                requested_stream_index,
+                start_pts_us,
+                rt_handle,
+                None,
+                None,
+            )
+            .map_err(|e| e.message)
+        }
 
+        pub fn open_with_health(
+            mut client: HttpRangeIngestClient,
+            codec_hint: String,
+            requested_stream_index: i32,
+            start_pts_us: i64,
+            rt_handle: tokio::runtime::Handle,
+            health_tracker: Option<Arc<PipelineHealthTracker>>,
+            cancel_flag: Option<Arc<AtomicBool>>,
+        ) -> Result<Self, ClassifiedIngestError> {
+            super::ffmpeg_native::init_ffmpeg().map_err(|msg| ClassifiedIngestError {
+                stage: "decode",
+                code: "decode_error",
+                retryable: false,
+                message: msg,
+            })?;
+
+            let demux_stop = cancel_flag.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+            client.set_health_and_cancel(health_tracker.clone(), Some(demux_stop.clone()));
             let content_length = client.content_length;
             let state = Box::new(AvioReaderState {
                 client,
@@ -828,6 +1507,7 @@ pub mod ffmpeg_decoder {
                 cache_start: 0,
                 pos: 0,
                 content_length,
+                last_error: None,
             });
             let opaque_ptr = Box::into_raw(state);
 
@@ -835,7 +1515,12 @@ pub mod ffmpeg_decoder {
                 let io_buf = av_malloc(AVIO_BUF_SIZE) as *mut u8;
                 if io_buf.is_null() {
                     drop(Box::from_raw(opaque_ptr));
-                    return Err("av_malloc failed for AVIO buffer".to_string());
+                    return Err(ClassifiedIngestError {
+                        stage: "decode",
+                        code: "decode_error",
+                        retryable: false,
+                        message: "av_malloc failed for AVIO buffer".to_string(),
+                    });
                 }
                 let mut avio_ctx = avio_alloc_context(
                     io_buf,
@@ -849,7 +1534,12 @@ pub mod ffmpeg_decoder {
                 if avio_ctx.is_null() {
                     av_free(io_buf as *mut c_void);
                     drop(Box::from_raw(opaque_ptr));
-                    return Err("avio_alloc_context failed".to_string());
+                    return Err(ClassifiedIngestError {
+                        stage: "decode",
+                        code: "decode_error",
+                        retryable: false,
+                        message: "avio_alloc_context failed".to_string(),
+                    });
                 }
                 (*avio_ctx).seekable = AVIO_SEEKABLE_NORMAL as c_int;
 
@@ -858,7 +1548,12 @@ pub mod ffmpeg_decoder {
                     av_freep(&mut (*avio_ctx).buffer as *mut _ as *mut c_void);
                     avio_context_free(&mut avio_ctx);
                     drop(Box::from_raw(opaque_ptr));
-                    return Err("avformat_alloc_context failed".to_string());
+                    return Err(ClassifiedIngestError {
+                        stage: "decode",
+                        code: "decode_error",
+                        retryable: false,
+                        message: "avformat_alloc_context failed".to_string(),
+                    });
                 }
                 (*fmt_ctx).pb = avio_ctx;
                 (*fmt_ctx).flags |= AVFMT_FLAG_CUSTOM_IO as c_int;
@@ -869,15 +1564,25 @@ pub mod ffmpeg_decoder {
                 let v_proto = CString::new("file,pipe").unwrap();
                 av_dict_set(&mut fmt_opts, k_proto.as_ptr(), v_proto.as_ptr(), 0);
 
-                let open_ret = avformat_open_input(&mut fmt_ctx, ptr::null(), ptr::null(), &mut fmt_opts);
+                let open_ret =
+                    avformat_open_input(&mut fmt_ctx, ptr::null(), ptr::null(), &mut fmt_opts);
                 if !fmt_opts.is_null() {
                     av_dict_free(&mut fmt_opts);
                 }
                 if open_ret < 0 {
+                    let err = (*opaque_ptr)
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| ClassifiedIngestError {
+                            stage: "decode",
+                            code: "decode_error",
+                            retryable: false,
+                            message: format!("avformat_open_input failed: {open_ret}"),
+                        });
                     av_freep(&mut (*avio_ctx).buffer as *mut _ as *mut c_void);
                     avio_context_free(&mut avio_ctx);
                     drop(Box::from_raw(opaque_ptr));
-                    return Err(format!("avformat_open_input failed: {}", open_ret));
+                    return Err(err);
                 }
 
                 let cleanup_fail = |fmt_c: *mut *mut AVFormatContext,
@@ -892,8 +1597,17 @@ pub mod ffmpeg_decoder {
                 };
 
                 if avformat_find_stream_info(fmt_ctx, ptr::null_mut()) < 0 {
+                    let err = (*opaque_ptr)
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| ClassifiedIngestError {
+                            stage: "decode",
+                            code: "decode_error",
+                            retryable: false,
+                            message: "avformat_find_stream_info failed".to_string(),
+                        });
                     cleanup_fail(&mut fmt_ctx, &mut avio_ctx, opaque_ptr);
-                    return Err("avformat_find_stream_info failed".to_string());
+                    return Err(err);
                 }
 
                 let nb_streams = (*fmt_ctx).nb_streams as usize;
@@ -915,7 +1629,12 @@ pub mod ffmpeg_decoder {
                     );
                     if best < 0 {
                         cleanup_fail(&mut fmt_ctx, &mut avio_ctx, opaque_ptr);
-                        return Err("No audio stream found in media container".to_string());
+                        return Err(ClassifiedIngestError {
+                            stage: "decode",
+                            code: "codec_unsupported",
+                            retryable: false,
+                            message: "No audio stream found in media container".to_string(),
+                        });
                     }
                     best
                 };
@@ -932,7 +1651,12 @@ pub mod ffmpeg_decoder {
                 let decoder = avcodec_find_decoder((*codecpar).codec_id);
                 if decoder.is_null() {
                     cleanup_fail(&mut fmt_ctx, &mut avio_ctx, opaque_ptr);
-                    return Err("No FFmpeg decoder available for audio codec".to_string());
+                    return Err(ClassifiedIngestError {
+                        stage: "decode",
+                        code: "codec_unsupported",
+                        retryable: false,
+                        message: "No FFmpeg decoder available for audio codec".to_string(),
+                    });
                 }
 
                 let detected_codec = if !(*decoder).name.is_null() {
@@ -946,12 +1670,22 @@ pub mod ffmpeg_decoder {
                 let mut codec_ctx = avcodec_alloc_context3(decoder);
                 if codec_ctx.is_null() {
                     cleanup_fail(&mut fmt_ctx, &mut avio_ctx, opaque_ptr);
-                    return Err("avcodec_alloc_context3 failed".to_string());
+                    return Err(ClassifiedIngestError {
+                        stage: "decode",
+                        code: "decode_error",
+                        retryable: false,
+                        message: "avcodec_alloc_context3 failed".to_string(),
+                    });
                 }
                 if avcodec_parameters_to_context(codec_ctx, codecpar) < 0 {
                     avcodec_free_context(&mut codec_ctx);
                     cleanup_fail(&mut fmt_ctx, &mut avio_ctx, opaque_ptr);
-                    return Err("avcodec_parameters_to_context failed".to_string());
+                    return Err(ClassifiedIngestError {
+                        stage: "decode",
+                        code: "decode_error",
+                        retryable: false,
+                        message: "avcodec_parameters_to_context failed".to_string(),
+                    });
                 }
 
                 let mut dec_opts: *mut AVDictionary = ptr::null_mut();
@@ -965,14 +1699,24 @@ pub mod ffmpeg_decoder {
                 if open_dec < 0 {
                     avcodec_free_context(&mut codec_ctx);
                     cleanup_fail(&mut fmt_ctx, &mut avio_ctx, opaque_ptr);
-                    return Err(format!("avcodec_open2 failed: {}", open_dec));
+                    return Err(ClassifiedIngestError {
+                        stage: "decode",
+                        code: "codec_unsupported",
+                        retryable: false,
+                        message: format!("avcodec_open2 failed: {open_dec}"),
+                    });
                 }
 
                 let pkt = av_packet_alloc();
+                let demux_pkt = av_packet_alloc();
                 let frame = av_frame_alloc();
-                if pkt.is_null() || frame.is_null() {
+                if pkt.is_null() || demux_pkt.is_null() || frame.is_null() {
                     if !pkt.is_null() {
                         let mut p = pkt;
+                        av_packet_free(&mut p);
+                    }
+                    if !demux_pkt.is_null() {
+                        let mut p = demux_pkt;
                         av_packet_free(&mut p);
                     }
                     if !frame.is_null() {
@@ -981,7 +1725,12 @@ pub mod ffmpeg_decoder {
                     }
                     avcodec_free_context(&mut codec_ctx);
                     cleanup_fail(&mut fmt_ctx, &mut avio_ctx, opaque_ptr);
-                    return Err("Failed to allocate AVPacket/AVFrame".to_string());
+                    return Err(ClassifiedIngestError {
+                        stage: "decode",
+                        code: "decode_error",
+                        retryable: false,
+                        message: "Failed to allocate AVPacket/AVFrame".to_string(),
+                    });
                 }
 
                 let base_start_pts_us = if (*fmt_ctx).start_time != AV_NOPTS_VALUE {
@@ -1035,10 +1784,33 @@ pub mod ffmpeg_decoder {
                     channel_layout_u64: (*codecpar).channel_layout,
                     extradata,
                 };
-                Ok(Self {
+
+                let demux_queue = Arc::new(DemuxQueue::new());
+                let bg_state = BackgroundDemuxState {
                     fmt_ctx,
                     avio_ctx,
                     opaque_ptr,
+                    pkt: demux_pkt,
+                    stream_index: chosen_idx,
+                    time_base,
+                    base_start_pts_us,
+                    fallback_pts_us: clamped_start,
+                    codec_name: detected_codec.clone(),
+                };
+                let q_ref = demux_queue.clone();
+                let s_ref = demux_stop.clone();
+                let h_ref = health_tracker.clone();
+                let demux_thread = std::thread::Builder::new()
+                    .name("spatialfin-demux".to_string())
+                    .spawn(move || {
+                        run_background_demux_worker(bg_state, q_ref, s_ref, h_ref);
+                    })
+                    .ok();
+
+                Ok(Self {
+                    demux_queue,
+                    demux_stop,
+                    demux_thread,
                     codec_ctx,
                     pkt,
                     frame,
@@ -1057,9 +1829,10 @@ pub mod ffmpeg_decoder {
                     resampler: None,
                     pending_raw_truehd: Vec::new(),
                     pending_raw_eac3: Vec::new(),
-                    demux_eof: false,
                     eof_fed: false,
                     flushed: false,
+                    corrupt_policy: CorruptPacketResyncPolicy::new(),
+                    health_tracker,
                 })
             }
         }
@@ -1174,76 +1947,8 @@ pub mod ffmpeg_decoder {
 
             Ok((out, ch_count as u16, sample_rate))
         }
-        unsafe fn demux_from_avformat_only(&mut self) -> Result<Option<RawCompressedPacket>, String> {
-            if self.demux_eof {
-                return Ok(None);
-            }
-            loop {
-                let rd = av_read_frame(self.fmt_ctx, self.pkt);
-                if rd == AVERROR_EOF {
-                    self.demux_eof = true;
-                    return Ok(None);
-                }
-                if rd < 0 {
-                    return Err(format!("av_read_frame error: {}", rd));
-                }
-                let is_target = (*self.pkt).stream_index == self.stream_index;
-                if !is_target {
-                    av_packet_unref(self.pkt);
-                    continue;
-                }
-                let pts_us = if (*self.pkt).pts != AV_NOPTS_VALUE {
-                    av_rescale_q(
-                        (*self.pkt).pts,
-                        self.time_base,
-                        AVRational {
-                            num: 1,
-                            den: 1_000_000,
-                        },
-                    ) - self.base_start_pts_us
-                } else if (*self.pkt).dts != AV_NOPTS_VALUE {
-                    av_rescale_q(
-                        (*self.pkt).dts,
-                        self.time_base,
-                        AVRational {
-                            num: 1,
-                            den: 1_000_000,
-                        },
-                    ) - self.base_start_pts_us
-                } else {
-                    self.next_pts_us
-                };
-                let duration_us = if (*self.pkt).duration > 0 {
-                    av_rescale_q(
-                        (*self.pkt).duration,
-                        self.time_base,
-                        AVRational {
-                            num: 1,
-                            den: 1_000_000,
-                        },
-                    )
-                } else {
-                    0
-                };
-                let data = if !(*self.pkt).data.is_null() && (*self.pkt).size > 0 {
-                    std::slice::from_raw_parts((*self.pkt).data, (*self.pkt).size as usize)
-                        .to_vec()
-                } else {
-                    Vec::new()
-                };
-                av_packet_unref(self.pkt);
-                if data.is_empty() {
-                    continue;
-                }
-                let is_major_sync = self.codec_name.eq_ignore_ascii_case("truehd")
-                    && crate::truehd_vbap::is_truehd_major_sync(&data);
-                return Ok(Some(RawCompressedPacket {
-                    pts_us,
-                    duration_us,
-                    data,
-                    is_major_sync,
-                }));
-            }
+        fn pop_demuxed_packet(&mut self) -> Result<Option<RawCompressedPacket>, String> {
+            self.demux_queue.pop_packet().map_err(|e| e.to_string())
         }
     }
 
@@ -1271,7 +1976,7 @@ pub mod ffmpeg_decoder {
         ) -> Result<Vec<RawCompressedPacket>, String> {
             let mut total_bytes: usize = self.replay_queue.iter().map(|p| p.data.len()).sum();
             while self.replay_queue.len() < max_packets && total_bytes < max_bytes {
-                let Some(pkt) = (unsafe { self.demux_from_avformat_only()? }) else {
+                let Some(pkt) = self.pop_demuxed_packet()? else {
                     break;
                 };
                 total_bytes = total_bytes.saturating_add(pkt.data.len());
@@ -1290,7 +1995,7 @@ pub mod ffmpeg_decoder {
             if let Some(pkt) = self.replay_queue.pop_front() {
                 return Ok(Some(pkt));
             }
-            unsafe { self.demux_from_avformat_only() }
+            self.pop_demuxed_packet()
         }
 
         fn next_chunk_48k(&mut self) -> Result<Option<DecodedAudioChunk>, String> {
@@ -1299,6 +2004,7 @@ pub mod ffmpeg_decoder {
                 loop {
                     let rx_ret = avcodec_receive_frame(self.codec_ctx, self.frame);
                     if rx_ret == 0 {
+                        self.corrupt_policy.on_valid_frame();
                         let (mut raw_f32, chs, sr) = self.extract_frame_interleaved_f32()?;
                         self.channels = chs;
                         let nb_samples = raw_f32.len() / chs as usize;
@@ -1410,8 +2116,27 @@ pub mod ffmpeg_decoder {
                             }
                         }
                         return Ok(None);
+                    } else if rx_ret == AVERROR_INVALIDDATA {
+                        if self.corrupt_policy.on_corrupt_packet() {
+                            if let Some(ref h) = self.health_tracker {
+                                h.inc_decode_skips();
+                            }
+                            avcodec_flush_buffers(self.codec_ctx);
+                            self.pending_raw_truehd.clear();
+                            self.pending_raw_eac3.clear();
+                            continue;
+                        }
+                        if let Some(ref h) = self.health_tracker {
+                            h.record_failed("decode", "decode_error", false);
+                        }
+                        return Err(format!(
+                            "decode/decode_error: avcodec_receive_frame exceeded corrupt-packet limit ({rx_ret})"
+                        ));
                     } else if rx_ret != eagain_neg {
-                        return Err(format!("avcodec_receive_frame error: {}", rx_ret));
+                        if let Some(ref h) = self.health_tracker {
+                            h.record_failed("decode", "decode_error", false);
+                        }
+                        return Err(format!("decode/decode_error: avcodec_receive_frame error: {rx_ret}"));
                     }
 
                     if self.eof_fed {
@@ -1447,8 +2172,27 @@ pub mod ffmpeg_decoder {
                             av_packet_unref(self.pkt);
                             if tx_ret == eagain_neg {
                                 self.replay_queue.push_front(raw_pkt);
+                            } else if tx_ret == AVERROR_INVALIDDATA {
+                                if self.corrupt_policy.on_corrupt_packet() {
+                                    if let Some(ref h) = self.health_tracker {
+                                        h.inc_decode_skips();
+                                    }
+                                    avcodec_flush_buffers(self.codec_ctx);
+                                    self.pending_raw_truehd.clear();
+                                    self.pending_raw_eac3.clear();
+                                    continue;
+                                }
+                                if let Some(ref h) = self.health_tracker {
+                                    h.record_failed("decode", "decode_error", false);
+                                }
+                                return Err(format!(
+                                    "decode/decode_error: avcodec_send_packet exceeded corrupt-packet limit ({tx_ret})"
+                                ));
                             } else if tx_ret < 0 {
-                                return Err(format!("avcodec_send_packet error: {}", tx_ret));
+                                if let Some(ref h) = self.health_tracker {
+                                    h.record_failed("decode", "decode_error", false);
+                                }
+                                return Err(format!("decode/decode_error: avcodec_send_packet error: {tx_ret}"));
                             } else {
                                 if self.codec_name.eq_ignore_ascii_case("truehd") {
                                     self.pending_raw_truehd.push((
@@ -1475,6 +2219,11 @@ pub mod ffmpeg_decoder {
 
     impl Drop for FfmpegAudioDecoder {
         fn drop(&mut self) {
+            self.demux_stop.store(true, Ordering::SeqCst);
+            self.demux_queue.close();
+            if let Some(h) = self.demux_thread.take() {
+                let _ = h.join();
+            }
             unsafe {
                 if !self.pkt.is_null() {
                     av_packet_free(&mut self.pkt);
@@ -1484,17 +2233,6 @@ pub mod ffmpeg_decoder {
                 }
                 if !self.codec_ctx.is_null() {
                     avcodec_free_context(&mut self.codec_ctx);
-                }
-                if !self.fmt_ctx.is_null() {
-                    avformat_close_input(&mut self.fmt_ctx);
-                }
-                if !self.avio_ctx.is_null() {
-                    av_freep(&mut (*self.avio_ctx).buffer as *mut _ as *mut c_void);
-                    avio_context_free(&mut self.avio_ctx);
-                }
-                if !self.opaque_ptr.is_null() {
-                    drop(Box::from_raw(self.opaque_ptr));
-                    self.opaque_ptr = ptr::null_mut();
                 }
             }
         }

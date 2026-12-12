@@ -261,6 +261,48 @@ pub struct SessionStopOkPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionReleasedPayload {
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaybackAudioInterruptedPayload {
+    pub barrier_seq: u64,
+    pub stage: String,
+    pub code: String,
+    pub retryable: bool,
+    pub recovering: bool,
+    pub recovery_budget_ms: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaybackAudioRecoveredPayload {
+    pub barrier_seq: u64,
+    pub stage: String,
+    pub elapsed_ms: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipelineRecoveryCounters {
+    #[serde(default)]
+    pub http_retries: u64,
+    #[serde(default)]
+    pub decode_skips: u64,
+    #[serde(default)]
+    pub alsa_xruns: u64,
+    #[serde(default)]
+    pub alsa_reopens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomFaultEvent {
+    pub ts_us: i64,
+    pub barrier_seq: u64,
+    pub stage: String,
+    pub code: String,
+    pub retryable: bool,
+    #[serde(default)]
+    pub recovered: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -301,6 +343,84 @@ pub struct LeadBreakdownUs {
     pub launch_margin_us: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LearnedHardwareDelay {
+    pub delay_us: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eld_monitor_name: Option<String>,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncDelayBudget {
+    pub decode_prime_us: i64,
+    pub dsp_group_delay_us: i64,
+    pub effective_hw_delay_us: i64,
+    pub max_air_flight_us: i64,
+    pub sendspin_buffer_us: i64,
+    pub actual_preroll_us: i64,
+    pub launch_margin_us: i64,
+    pub total_lead_us: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetSyncDelayRequest {
+    pub delay_us: i64,
+    pub persist: bool,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetSyncDelayOkPayload {
+    pub applied_delay_us: i64,
+    pub delay_key: String,
+    pub persisted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteSyncDelaysResponse {
+    pub deleted_count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArmSyncReferenceRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArmSyncReferenceOkPayload {
+    pub armed_until_avr_us: i64,
+    pub barrier_seq: u64,
+    pub mode: String,
+    pub codec_family: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncReferenceRequest {
+    pub window_start_avr_us: i64,
+    pub window_end_avr_us: i64,
+    pub barrier_seq: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncReferenceResponse {
+    pub pcm_8k_le_i16: Vec<u8>,
+    pub ref_start_avr_us: i64,
+    pub sample_rate_hz: u32,
+    pub barrier_seq: u64,
+    pub drift_edit_epoch: u64,
+    pub applied_hw_delay_us: i64,
+    pub air_flight_us: i64,
+    pub output_mode: String,
+    pub codec_family: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlaybackReadyOkPayload {
     pub barrier_seq: u64,
@@ -310,6 +430,12 @@ pub struct PlaybackReadyOkPayload {
     pub codec_active: String,
     pub renderer_mode: String,
     pub active_decode_chain: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_budget_us: Option<SyncDelayBudget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hw_delay_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -604,6 +730,20 @@ pub struct TelemetrySessionPayload {
     pub upmix_mode: String,
     pub ma_zone_state: String,
     pub speakers: Vec<SpeakerTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_health: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fault_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fault_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_counters: Option<PipelineRecoveryCounters>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_budget_us: Option<SyncDelayBudget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hw_delay_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -881,6 +1021,22 @@ pub struct AvrStatusResponse {
     pub ma_zone_state: String,
     pub speakers: Vec<SpeakerTelemetry>,
     pub connected_endpoints: Vec<ConnectedEndpointStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_health: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_counters: Option<PipelineRecoveryCounters>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_faults: Vec<RoomFaultEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_budget_us: Option<SyncDelayBudget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hw_delay_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_key: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub learned_hw_delays: BTreeMap<String, LearnedHardwareDelay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_degraded: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

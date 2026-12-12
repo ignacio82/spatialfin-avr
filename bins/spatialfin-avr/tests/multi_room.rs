@@ -1121,12 +1121,11 @@ async fn hdmi_output_mode_persists_preserves_local_output_bitstream_fields_and_g
 
     let mut saw_mode_broadcast = false;
     while let Ok(env) = rx.try_recv() {
-        if env.msg_type == "room.state_changed" {
-            if env.payload.get("hdmi_output_mode").and_then(|v| v.as_str())
+        if env.msg_type == "room.state_changed"
+            && env.payload.get("hdmi_output_mode").and_then(|v| v.as_str())
                 == Some("prefer_bitstream")
-            {
-                saw_mode_broadcast = true;
-            }
+        {
+            saw_mode_broadcast = true;
         }
     }
     assert!(
@@ -1231,6 +1230,7 @@ fn legacy_avr_state_json_migrates_hdmi_defaults_and_causal_launch_accounts_for_b
             bitstream_hw_delay_offset_us: 0,
             bitstream_preroll_ms: 0,
             cec_device: None,
+            last_eld_monitor_name: None,
         },
     );
     let mut legacy_json = serde_json::to_value(&seed_state).unwrap();
@@ -1272,11 +1272,14 @@ fn legacy_avr_state_json_migrates_hdmi_defaults_and_causal_launch_accounts_for_b
         effective_bitstream_hw_delay_us,
         40_000,
     );
+    // Under Phase 2 unified causal launch law:
+    // t_dac_0 = now + decode_prime + max(sendspin_buf, preroll + 50ms) + launch_margin
+    // t_play_avr_us = t_dac_0 + dsp_group_delay_us + effective_hw_delay_us + max_air_flight_us
+    assert_eq!(t_dac_0, now_us + 40_000 + sendspin_buf_us + 40_000);
     assert_eq!(
-        t_dac_0,
-        now_us + sendspin_buf_us + effective_bitstream_hw_delay_us + 40_000
+        t_play_avr_us,
+        t_dac_0 + effective_bitstream_hw_delay_us + 9_000
     );
-    assert_eq!(t_play_avr_us, t_dac_0 + 9_000);
     assert_eq!(breakdown.dsp_group_delay_us, 0);
     assert_eq!(breakdown.max_uncompensated_hw_us, effective_bitstream_hw_delay_us);
 
@@ -1284,7 +1287,7 @@ fn legacy_avr_state_json_migrates_hdmi_defaults_and_causal_launch_accounts_for_b
     let large_preroll_us = 700_000_i64;
     let expanded_buf_us = avr_protocol::DEFAULT_SENDSPIN_BUFFER_US.max(large_preroll_us + 50_000);
     assert_eq!(expanded_buf_us, 750_000);
-    let (t_dac_large, _, breakdown_large) = compute_causal_launch(
+    let (t_dac_large, t_play_large, breakdown_large) = compute_causal_launch(
         now_us,
         40_000,
         0,
@@ -1294,9 +1297,10 @@ fn legacy_avr_state_json_migrates_hdmi_defaults_and_causal_launch_accounts_for_b
         40_000,
     );
     assert_eq!(breakdown_large.sendspin_buffer_us, 750_000);
+    assert_eq!(t_dac_large, now_us + 40_000 + 750_000 + 40_000);
     assert_eq!(
-        t_dac_large,
-        now_us + 750_000 + effective_bitstream_hw_delay_us + 40_000
+        t_play_large,
+        t_dac_large + effective_bitstream_hw_delay_us + 9_000
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);

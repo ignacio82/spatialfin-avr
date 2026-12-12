@@ -5,13 +5,13 @@ use crate::http::{
 use crate::{
     clock_boottime_us, validate_calibration_center_snap, validate_calibration_lip_sync_chirp,
     validate_hello_request, validate_playback_load, validate_session_start,
-    CalibrationCenterSnapPayload, CalibrationLipSyncChirpPayload, ClockPingOkPayload,
+    ArmSyncReferenceRequest, CalibrationCenterSnapPayload, CalibrationLipSyncChirpPayload, ClockPingOkPayload,
     ClockPingRequest, HelloRequest,
     PlaybackLoadRequest, PlaybackPauseRequest, PlaybackReadyRequest, PlaybackStallRequest,
     PlaybackVideoTimingPayload, RoomSetEqBypassRequest, RoomSetUpmixModeRequest,
     RoomSetVolumeRequest, RpcErrorPayload, SessionHeartbeatPayload, SessionStartRequest,
-    SessionStopRequest, WsEnvelope, MAX_VISUALIZER_OBSERVERS, MAX_WS_FRAME_BYTES,
-    MAX_WS_OBSERVERS, PROTOCOL_VERSION,
+    SessionStopRequest, SetSyncDelayRequest, WsEnvelope, MAX_VISUALIZER_OBSERVERS,
+    MAX_WS_FRAME_BYTES, MAX_WS_OBSERVERS, PROTOCOL_VERSION,
 };
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -729,6 +729,48 @@ async fn dispatch_text_frame(
                 env.id,
                 env.session_id,
                 backend.set_upmix_mode(req).await,
+            ))
+        }
+        "room.set_sync_delay" => {
+            let sid = env.session_id.clone().unwrap_or_default();
+            let req: SetSyncDelayRequest = match serde_json::from_value(env.payload) {
+                Ok(r) => r,
+                Err(e) => {
+                    return Some(rpc_err(
+                        env.id,
+                        env.session_id,
+                        "invalid_request",
+                        format!("Invalid room.set_sync_delay payload: {e}"),
+                        false,
+                    ));
+                }
+            };
+            Some(map_backend_res(
+                env.id,
+                env.session_id,
+                backend.set_sync_delay(client_id.to_string(), sid, req).await,
+            ))
+        }
+        "room.arm_sync_reference" => {
+            let sid = env.session_id.clone().unwrap_or_default();
+            let req: ArmSyncReferenceRequest = match serde_json::from_value(env.payload) {
+                Ok(r) => r,
+                Err(e) => {
+                    return Some(rpc_err(
+                        env.id,
+                        env.session_id,
+                        "invalid_request",
+                        format!("Invalid room.arm_sync_reference payload: {e}"),
+                        false,
+                    ));
+                }
+            };
+            Some(map_backend_res(
+                env.id,
+                env.session_id,
+                backend
+                    .arm_sync_reference(client_id.to_string(), sid, req)
+                    .await,
             ))
         }
         "calibration.center_snap" => {

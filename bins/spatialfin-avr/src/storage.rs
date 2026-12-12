@@ -2,13 +2,16 @@ use crate::dsp::RoomEqProfile;
 use crate::local_alsa::LocalAlsaOutputConfig;
 use crate::sendspin_ws::SendspinWsEndpointConfig;
 use avr_protocol::auth::PairedClientRecord;
-use avr_protocol::{LcrScreenPlane, RoomProfileResponse, RoomSpeakerConfig};
+use avr_protocol::{LcrScreenPlane, LearnedHardwareDelay, RoomProfileResponse, RoomSpeakerConfig};
 use base64::Engine;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_ROOM_ID: &str = "room-default";
 
@@ -44,6 +47,8 @@ pub struct PersistedRoomRecord {
     pub upmix_mode: String,
     #[serde(default = "default_room_hdmi_output_mode")]
     pub hdmi_output_mode: String,
+    #[serde(default)]
+    pub learned_hw_delays: BTreeMap<String, LearnedHardwareDelay>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -92,6 +97,7 @@ pub struct PersistedSendspinKeys {
 
 pub struct AvrStorage {
     root: PathBuf,
+    storage_degraded: AtomicBool,
 }
 
 impl AvrStorage {
@@ -101,9 +107,16 @@ impl AvrStorage {
         fs::create_dir_all(root.join("calibrations/backup"))?;
         fs::create_dir_all(root.join("calibrations/draft"))?;
         fs::create_dir_all(root.join("tmp"))?;
-        let storage = Self { root };
+        let storage = Self {
+            root,
+            storage_degraded: AtomicBool::new(false),
+        };
         storage.sweep_orphaned_temps();
         Ok(storage)
+    }
+
+    pub fn is_storage_degraded(&self) -> bool {
+        self.storage_degraded.load(Ordering::Acquire)
     }
 
     pub fn temp_dir(&self) -> PathBuf {
@@ -125,11 +138,66 @@ impl AvrStorage {
 
     pub fn load_or_init_state(&self, default_room_name: &str) -> std::io::Result<PersistedAvrState> {
         let path = self.root.join("avr_state.json");
+        let bak_path = self.root.join("avr_state.json.bak");
         if path.exists() {
             let raw = fs::read_to_string(&path)?;
-            if let Ok(parsed) = serde_json::from_str::<PersistedAvrState>(&raw) {
-                return Ok(parsed);
+            match serde_json::from_str::<PersistedAvrState>(&raw) {
+                Ok(parsed) => return Ok(parsed),
+                Err(primary_err) => {
+                    let unix_ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let corrupt_path = self.root.join(format!("avr_state.json.corrupt.{unix_ts}"));
+                    // Atomically rename (never copy) the corrupt primary file out of the way.
+                    let _ = fs::rename(&path, &corrupt_path);
+                    tracing::error!(
+                        "Primary avr_state.json failed JSON validation ({primary_err}); moved corrupt file to {}",
+                        corrupt_path.display()
+                    );
+                    if bak_path.exists() {
+                        if let Ok(bak_raw) = fs::read_to_string(&bak_path) {
+                            if let Ok(bak_parsed) = serde_json::from_str::<PersistedAvrState>(&bak_raw) {
+                                self.storage_degraded.store(true, Ordering::Release);
+                                let restored_bytes = serde_json::to_vec_pretty(&bak_parsed)
+                                    .map_err(std::io::Error::other)?;
+                                atomic_write_0600(&path, &restored_bytes)?;
+                                tracing::warn!(
+                                    "Recovered AVR state automatically from avr_state.json.bak (storage_degraded=true)"
+                                );
+                                return Ok(bak_parsed);
+                            }
+                        }
+                    }
+                    // Fail closed when both primary and .bak are corrupt/missing so pairings are
+                    // never silently wiped on restart.
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "avr_state.json is corrupt (moved to {}) and no valid avr_state.json.bak is available: {primary_err}",
+                            corrupt_path.display()
+                        ),
+                    ));
+                }
             }
+        }
+        if bak_path.exists() {
+            if let Ok(bak_raw) = fs::read_to_string(&bak_path) {
+                if let Ok(bak_parsed) = serde_json::from_str::<PersistedAvrState>(&bak_raw) {
+                    self.storage_degraded.store(true, Ordering::Release);
+                    let restored_bytes =
+                        serde_json::to_vec_pretty(&bak_parsed).map_err(std::io::Error::other)?;
+                    atomic_write_0600(&path, &restored_bytes)?;
+                    tracing::warn!(
+                        "Primary avr_state.json missing; restored state from avr_state.json.bak (storage_degraded=true)"
+                    );
+                    return Ok(bak_parsed);
+                }
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "avr_state.json is missing and avr_state.json.bak failed validation",
+            ));
         }
         let server_id = format!("avr-{}", uuid::Uuid::new_v4().simple());
         let default_profile = default_room_profile(default_room_name);
@@ -150,6 +218,7 @@ impl AvrStorage {
                 eq_bypass: false,
                 upmix_mode: default_room_upmix_mode(),
                 hdmi_output_mode: default_room_hdmi_output_mode(),
+                learned_hw_delays: BTreeMap::new(),
             }],
         };
         self.save_state(&state)?;
@@ -194,6 +263,7 @@ impl AvrStorage {
                 eq_bypass: false,
                 upmix_mode: default_room_upmix_mode(),
                 hdmi_output_mode: default_room_hdmi_output_mode(),
+                learned_hw_delays: BTreeMap::new(),
             });
             state.schema_version = state.schema_version.max(2);
             dirty = true;
@@ -322,8 +392,17 @@ impl AvrStorage {
 
     pub fn save_state(&self, state: &PersistedAvrState) -> std::io::Result<()> {
         let path = self.root.join("avr_state.json");
+        let bak_path = self.root.join("avr_state.json.bak");
         let bytes = serde_json::to_vec_pretty(state)
             .map_err(std::io::Error::other)?;
+        // Rotate the previously verified last-known-good primary state into `avr_state.json.bak`.
+        if path.exists() {
+            if let Ok(prev_raw) = fs::read(&path) {
+                if serde_json::from_slice::<PersistedAvrState>(&prev_raw).is_ok() {
+                    let _ = atomic_write_0600(&bak_path, &prev_raw);
+                }
+            }
+        }
         atomic_write_0600(&path, &bytes)
     }
 

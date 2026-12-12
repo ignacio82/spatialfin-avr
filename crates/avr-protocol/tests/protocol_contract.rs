@@ -1,20 +1,23 @@
 use avr_protocol::ssrf::SsrfPolicy;
 use avr_protocol::{
     all_canonical_codec_tokens, validate_calibration_bundle_delay, validate_calibration_chime,
-    validate_hello_request, validate_playback_load, validate_session_start, AvrStatusResponse,
+    validate_hello_request, validate_playback_load, validate_session_start,
+    ArmSyncReferenceOkPayload, ArmSyncReferenceRequest, AvrStatusResponse,
     CalibrationApplyRequest, CalibrationBundleResponse, CalibrationCenterSnapPayload,
     CalibrationChimeRequest, CalibrationLipSyncChirpPayload, CalibrationRevertResponse,
     CalibrationSweepStartRequest, CalibrationSweepUploadResponse, ClockPingOkPayload,
-    ClockPingRequest, DecoderFallbackPayload, HelloOkPayload, HelloRequest, HttpErrorResponse,
+    ClockPingRequest, DecoderFallbackPayload, DeleteSyncDelaysResponse, HelloOkPayload,
+    HelloRequest, HttpErrorResponse,
     LocalOutputsDiscoverResponse, MaStateChangedPayload, PairClaimRequest, PairClaimResponse,
-    PairPinResponse,
+    PairPinResponse, PlaybackAudioInterruptedPayload, PlaybackAudioRecoveredPayload,
     PlaybackLoadRequest, PlaybackPauseRequest, PlaybackReadyOkPayload, PlaybackReadyRequest,
     PlaybackResyncRequiredPayload, PlaybackStallRequest, PlaybackVideoTimingPayload,
     RoomControlsUpdateRequest, RoomProfileResponse, RoomProfileUpdatedPayload,
     RoomSetEqBypassRequest, RoomSetUpmixModeRequest, RoomSetVolumeRequest,
     RoomStateChangedPayload, RpcErrorPayload,
     SessionHeartbeatPayload, SessionReleasedPayload, SessionStartOkPayload, SessionStartRequest,
-    SessionStopRequest, SpeakerDegradedPayload, SpeakerRestoredPayload, TelemetrySessionPayload,
+    SessionStopRequest, SetSyncDelayOkPayload, SetSyncDelayRequest, SpeakerDegradedPayload,
+    SpeakerRestoredPayload, TelemetrySessionPayload,
     TelemetryVisualizerPayload, WsEnvelope,
 };
 use serde::Deserialize;
@@ -132,6 +135,15 @@ fn all_spec0_manifest_fixtures_roundtrip_and_validate() {
                 let _: PlaybackResyncRequiredPayload = serde_json::from_value(payload_val).unwrap();
                 None
             }
+            "playback_audio_interrupted" => {
+                let _: PlaybackAudioInterruptedPayload =
+                    serde_json::from_value(payload_val).unwrap();
+                None
+            }
+            "playback_audio_recovered" => {
+                let _: PlaybackAudioRecoveredPayload = serde_json::from_value(payload_val).unwrap();
+                None
+            }
             "room_set_volume_req" => {
                 let _: RoomSetVolumeRequest = serde_json::from_value(payload_val).unwrap();
                 None
@@ -142,6 +154,26 @@ fn all_spec0_manifest_fixtures_roundtrip_and_validate() {
             }
             "room_set_upmix_mode_req" => {
                 let _: RoomSetUpmixModeRequest = serde_json::from_value(payload_val).unwrap();
+                None
+            }
+            "room_set_sync_delay_req" => {
+                let _: SetSyncDelayRequest = serde_json::from_value(payload_val).unwrap();
+                None
+            }
+            "room_set_sync_delay_ok" => {
+                let _: SetSyncDelayOkPayload = serde_json::from_value(payload_val).unwrap();
+                None
+            }
+            "sync_delays_delete_ok" => {
+                let _: DeleteSyncDelaysResponse = serde_json::from_value(payload_val).unwrap();
+                None
+            }
+            "room_arm_sync_reference_req" => {
+                let _: ArmSyncReferenceRequest = serde_json::from_value(payload_val).unwrap();
+                None
+            }
+            "room_arm_sync_reference_ok" => {
+                let _: ArmSyncReferenceOkPayload = serde_json::from_value(payload_val).unwrap();
                 None
             }
             "room_state_changed" => {

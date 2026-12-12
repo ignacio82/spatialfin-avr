@@ -1158,6 +1158,13 @@
                 <option value="prefer_bitstream">Prefer Bitstream (IEC 61937)</option>
               </select>
             </div>
+            <div class="field" style="gap: 2px;">
+              <label>Sync Delay</label>
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <span id="sync-delay-summary" class="muted">Default (0 ms)</span>
+                <button id="ctrl-reset-sync-delays" type="button" class="btn btn-sm">Reset Learned Delays</button>
+              </div>
+            </div>
           </div>
 
           <div class="form-row" style="justify-content: space-between;">
@@ -2300,6 +2307,19 @@
           $('ctrl-hdmi-mode').value = st.hdmi_output_mode;
         }
 
+        const syncSummaryEl = $('sync-delay-summary');
+        if (syncSummaryEl) {
+          const learnedCount = Object.keys(st.learned_hw_delays || {}).length;
+          if (st.delay_budget_us) {
+            const hwMs = ((st.delay_budget_us.effective_hw_delay_us || 0) / 1000).toFixed(1);
+            const src = st.hw_delay_source || 'default';
+            const keyPart = st.delay_key ? ` · ${st.delay_key}` : '';
+            syncSummaryEl.textContent = `${hwMs} ms (${src}${keyPart}) · ${learnedCount} learned`;
+          } else {
+            syncSummaryEl.textContent = learnedCount > 0 ? `${learnedCount} learned format delay(s)` : 'Default (0 ms)';
+          }
+        }
+
         const eps = st.connected_endpoints || [];
         $('connected-endpoints-summary').textContent = eps.length
           ? 'Endpoints: ' + eps.map((e) => `${e.name} (${e.channel_count}ch, ${e.online ? 'online' : 'offline'})`).join(', ')
@@ -3380,6 +3400,20 @@
 
       $('ctrl-hdmi-mode').addEventListener('change', (e) => {
         sendRoomControls({ hdmi_output_mode: e.target.value });
+      });
+
+      $('ctrl-reset-sync-delays')?.addEventListener('click', async () => {
+        if (!state.selectedRoomId) return;
+        try {
+          const { data } = await api('/api/v1/room/sync-delays', {
+            method: 'DELETE',
+            roomId: state.selectedRoomId,
+          });
+          toast(`Cleared ${data.deleted_count ?? 0} learned delay(s)`, 'success');
+          await refreshStatus();
+        } catch (err) {
+          toast(err.message || 'Failed resetting learned delays', 'error');
+        }
       });
 
       $('ctrl-cec-down').addEventListener('click', () => {

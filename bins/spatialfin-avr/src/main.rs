@@ -199,7 +199,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let storage = AvrStorage::open(cfg.data_dir.clone())?;
-    let persisted = storage.load_or_init_state(&cfg.room_name)?;
+    let persisted = match storage.load_or_init_state(&cfg.room_name) {
+        Ok(state) => {
+            if storage.is_storage_degraded() {
+                warn!("AVR started in degraded-storage mode after recovering from avr_state.json.bak");
+            }
+            state
+        }
+        Err(err) => {
+            tracing::error!("Fatal AVR state load failure (failing closed): {err}");
+            return Err(err.into());
+        }
+    };
     let keys = Arc::new(RwLock::new(storage.load_or_init_sendspin_keys()?));
 
     let auth = AuthManager::new(
@@ -254,6 +265,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ma_state,
     )?;
     backend.set_disable_eac3_joc(cfg.disable_eac3_joc);
+    backend.set_rt_handle(tokio::runtime::Handle::current());
     backend
         .apply_hdmi_runtime_config(cfg.cec_device.clone(), cfg.disable_bitstream_edits.clone())
         .await;

@@ -1,3 +1,4 @@
+pub mod auto_sync_ref;
 pub mod calibration_audio;
 pub mod calibration_tier1;
 pub mod calibration_tier2;
@@ -17,6 +18,7 @@ pub mod sendspin;
 pub mod sendspin_ws;
 pub mod spatial;
 pub mod storage;
+pub mod timing;
 pub mod tls;
 pub mod truehd_vbap;
 pub mod visualizer;

@@ -157,24 +157,22 @@ pub fn detect_stream_object_audio(
                     continue;
                 }
                 extractor.push_bytes(pkt);
-                for frame_res in extractor.by_ref() {
-                    if let Ok(frame) = frame_res {
-                        if let Ok(au) = parser.parse(&frame) {
-                            if let Some(ref ms) = au.major_sync_info {
-                                if ms.substreams >= 4 {
-                                    return true;
-                                }
-                            }
-                        } else if frame.is_major_sync() {
-                            // `Extractor` already verified the FBA syncword and 16-bit major-sync CRC.
-                            let raw = frame.as_ref();
-                            if raw.len() > 21
-                                && raw[4..8] == [0xF8, 0x72, 0x6F, 0xBA]
-                                && (raw[20] >> 4) >= 4
-                                && (raw[21] & 0x80) != 0
-                            {
+                for frame in extractor.by_ref().flatten() {
+                    if let Ok(au) = parser.parse(&frame) {
+                        if let Some(ref ms) = au.major_sync_info {
+                            if ms.substreams >= 4 {
                                 return true;
                             }
+                        }
+                    } else if frame.is_major_sync() {
+                        // `Extractor` already verified the FBA syncword and 16-bit major-sync CRC.
+                        let raw = frame.as_ref();
+                        if raw.len() > 21
+                            && raw[4..8] == [0xF8, 0x72, 0x6F, 0xBA]
+                            && (raw[20] >> 4) >= 4
+                            && (raw[21] & 0x80) != 0
+                        {
+                            return true;
                         }
                     }
                 }
@@ -244,6 +242,30 @@ pub fn eac3_first_syncframe_blocks(data: &[u8]) -> u8 {
     }
 }
 
+/// Pure accumulator tracking the first packet PTS inside a multi-unit TrueHD MAT burst (24 access
+/// units per MAT frame) so the emitted burst is stamped with the *first* unit's PTS rather than
+/// the last unit's PTS (eliminating ~19 ms TrueHD lip-sync bias).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FirstPacketBurstPtsTracker {
+    pending_first_pts_us: Option<i64>,
+}
+
+impl FirstPacketBurstPtsTracker {
+    pub fn on_packet_in(&mut self, pts_us: i64) {
+        if self.pending_first_pts_us.is_none() {
+            self.pending_first_pts_us = Some(pts_us);
+        }
+    }
+
+    pub fn take_for_emitted_burst(&mut self, fallback_pts_us: i64) -> i64 {
+        self.pending_first_pts_us.take().unwrap_or(fallback_pts_us)
+    }
+
+    pub fn reset(&mut self) {
+        self.pending_first_pts_us = None;
+    }
+}
+
 /// Returns `true` for codecs where `spdifenc` is sensitive to upstream burst assembly and requires
 /// grouping independent + dependent packets cleanly, or `truehd` MAT reset at major syncs.
 #[cfg(feature = "ffmpeg-native")]
@@ -285,6 +307,7 @@ pub mod ffmpeg_spdif {
         pending_eac3_group: Vec<u8>,
         pending_eac3_pts_us: i64,
         pending_eac3_blocks: u8,
+        burst_pts_tracker: FirstPacketBurstPtsTracker,
         next_packet_idx: i64,
         out_bursts: VecDeque<(i64, Vec<u8>)>,
     }
@@ -303,6 +326,7 @@ pub mod ffmpeg_spdif {
                 pending_eac3_group: Vec::new(),
                 pending_eac3_pts_us: 0,
                 pending_eac3_blocks: 0,
+                burst_pts_tracker: FirstPacketBurstPtsTracker::default(),
                 next_packet_idx: 0,
                 out_bursts: VecDeque::new(),
             };
@@ -474,6 +498,7 @@ pub mod ffmpeg_spdif {
         pub fn reset_at_major_sync(&mut self) -> Result<(), String> {
             self.pending_eac3_group.clear();
             self.pending_eac3_blocks = 0;
+            self.burst_pts_tracker.reset();
             self.teardown_muxer();
             self.open_muxer()
         }
@@ -482,6 +507,7 @@ pub mod ffmpeg_spdif {
             if bytes.is_empty() || self.out_ctx.is_null() {
                 return Ok(());
             }
+            self.burst_pts_tracker.on_packet_in(pts_us);
             unsafe {
                 if av_new_packet(self.pkt, bytes.len() as c_int) < 0 {
                     return Err("av_new_packet failed".to_string());
@@ -501,7 +527,8 @@ pub mod ffmpeg_spdif {
                 avio_flush(self.avio_ctx);
                 let emitted = std::mem::take(&mut (*self.opaque_ptr).staging);
                 if !emitted.is_empty() {
-                    self.out_bursts.push_back((pts_us, emitted));
+                    let burst_pts = self.burst_pts_tracker.take_for_emitted_burst(pts_us);
+                    self.out_bursts.push_back((burst_pts, emitted));
                 }
             }
             Ok(())
@@ -724,11 +751,11 @@ mod tests {
             // Bit layout:
             //   00 000 01110 00000 00000001 0 00000000 00000 -> 37 bits -> 5 bytes
             let emdf_body: [u8; 5] = [
-                0b00_000_011,
-                0b10_00000_0,
-                0b0000001_0,
-                0b00000000,
-                0b00000_000,
+                0b0000_0011,
+                0b1000_0000,
+                0b0000_0010,
+                0b0000_0000,
+                0b0000_0000,
             ];
             let mut emdf = Vec::with_capacity(4 + emdf_body.len());
             emdf.push(0x58);

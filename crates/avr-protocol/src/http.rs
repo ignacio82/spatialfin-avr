@@ -4,25 +4,27 @@ use crate::{
     validate_calibration_center_snap, validate_calibration_chime,
     validate_local_output_pair_request, validate_local_output_probe_chime,
     validate_noise_provision_request, validate_room_name, validate_speaker_pair_request,
-    validate_speaker_probe_chime, AvrStatusResponse, CalibrationApplyRequest,
+    validate_speaker_probe_chime, ArmSyncReferenceOkPayload, ArmSyncReferenceRequest,
+    AvrStatusResponse, CalibrationApplyRequest,
     CalibrationApplyResponse, CalibrationBundleResponse, CalibrationCenterSnapOkPayload,
     CalibrationCenterSnapPayload, CalibrationChimeRequest, CalibrationLipSyncChirpOkPayload,
     CalibrationLipSyncChirpPayload, CalibrationRevertResponse, CalibrationSweepAbortResponse,
     CalibrationSweepStartRequest, CalibrationSweepStartResponse, CalibrationSweepUploadMetadata,
     CalibrationSweepUploadResponse, ClientRevokeResponse, CreateRoomRequest, DeleteRoomResponse,
-    HealthResponse, HelloOkPayload, HelloRequest, HttpErrorResponse, LocalOutputPairRequest,
-    LocalOutputProbeChimeRequest, LocalOutputsDiscoverResponse, MusicAssistantSettingsRequest,
-    MusicAssistantSettingsResponse, NoiseEndpointProvisionRequest, NoiseEndpointProvisionResponse,
-    PairClaimRequest, PairClaimResponse, PairPinResponse, PairedClientsResponse,
-    PlaybackLoadOkPayload, PlaybackLoadRequest, PlaybackPauseOkPayload, PlaybackPauseRequest,
-    PlaybackReadyOkPayload, PlaybackReadyRequest, PlaybackStallRequest,
+    DeleteSyncDelaysResponse, HealthResponse, HelloOkPayload, HelloRequest, HttpErrorResponse,
+    LocalOutputPairRequest, LocalOutputProbeChimeRequest, LocalOutputsDiscoverResponse,
+    MusicAssistantSettingsRequest, MusicAssistantSettingsResponse, NoiseEndpointProvisionRequest,
+    NoiseEndpointProvisionResponse, PairClaimRequest, PairClaimResponse, PairPinResponse,
+    PairedClientsResponse, PlaybackLoadOkPayload, PlaybackLoadRequest, PlaybackPauseOkPayload,
+    PlaybackPauseRequest, PlaybackReadyOkPayload, PlaybackReadyRequest, PlaybackStallRequest,
     PlaybackVideoTimingPayload, RoomControlsUpdateRequest, RoomProfileResponse,
     RoomSetEqBypassOkPayload, RoomSetEqBypassRequest, RoomSetUpmixModeOkPayload,
     RoomSetUpmixModeRequest, RoomSetVolumeOkPayload, RoomSetVolumeRequest, RoomSummary,
     RoomsListResponse, SessionHeartbeatPayload, SessionStartOkPayload, SessionStartRequest,
-    SessionStopOkPayload, SessionStopRequest, SpeakerPairRequest, SpeakerPairResponse,
-    SpeakerProbeChimeRequest, SpeakerUnpairResponse, SpeakersDiscoverResponse,
-    SpeakersListResponse, UpdateRoomRequest, WsEnvelope, WsTicketResponse,
+    SessionStopOkPayload, SessionStopRequest, SetSyncDelayOkPayload, SetSyncDelayRequest,
+    SpeakerPairRequest, SpeakerPairResponse, SpeakerProbeChimeRequest, SpeakerUnpairResponse,
+    SpeakersDiscoverResponse, SpeakersListResponse, SyncReferenceRequest, SyncReferenceResponse,
+    UpdateRoomRequest, WsEnvelope, WsTicketResponse,
     MAX_MULTIPART_UPLOAD_BYTES, PROTOCOL_VERSION,
 };
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, Request, State};
@@ -417,6 +419,64 @@ pub trait ControlPlaneBackend: Send + Sync {
             ))
         })
     }
+
+    // Phase 2: Per-output/mode/codec learned hardware sync delays
+    fn set_sync_delay(
+        &self,
+        _client_id: String,
+        _session_id: String,
+        _req: SetSyncDelayRequest,
+    ) -> BoxFuture<'_, Result<SetSyncDelayOkPayload, BackendError>> {
+        Box::pin(async {
+            Err(BackendError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_implemented",
+                "room.set_sync_delay not implemented",
+            ))
+        })
+    }
+    fn delete_sync_delays(
+        &self,
+        _key: Option<String>,
+    ) -> BoxFuture<'_, Result<DeleteSyncDelaysResponse, BackendError>> {
+        Box::pin(async {
+            Err(BackendError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_implemented",
+                "DELETE /api/v1/room/sync-delays not implemented",
+            ))
+        })
+    }
+
+    // Phase 3: Tone-free in-player live Auto-Sync
+    fn arm_sync_reference(
+        &self,
+        _client_id: String,
+        _session_id: String,
+        _req: ArmSyncReferenceRequest,
+    ) -> BoxFuture<'_, Result<ArmSyncReferenceOkPayload, BackendError>> {
+        Box::pin(async {
+            Err(BackendError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_implemented",
+                "room.arm_sync_reference not implemented",
+            ))
+        })
+    }
+    fn get_sync_reference(
+        &self,
+        _caller_client_id: String,
+        _session_id: String,
+        _req: SyncReferenceRequest,
+    ) -> BoxFuture<'_, Result<SyncReferenceResponse, BackendError>> {
+        Box::pin(async {
+            Err(BackendError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_implemented",
+                "POST /api/v1/sessions/{session_id}/sync-reference not implemented",
+            ))
+        })
+    }
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -437,6 +497,14 @@ pub struct RoomQuery {
     pub room_id: Option<String>,
     #[serde(default)]
     pub visualizer: bool,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct SyncDelaysDeleteQuery {
+    #[serde(default)]
+    pub room_id: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
 }
 
 pub fn extract_room_id(headers: &HeaderMap, query: &RoomQuery) -> Option<String> {
@@ -543,6 +611,11 @@ pub fn build_router(state: Arc<ControlPlaneState>) -> Router {
         .route("/api/v1/clients/{client_id}", delete(revoke_client_handler))
         .route("/api/v1/status", get(status_handler))
         .route("/api/v1/room/controls", post(room_controls_handler))
+        .route("/api/v1/room/sync-delays", delete(delete_sync_delays_handler))
+        .route(
+            "/api/v1/sessions/{session_id}/sync-reference",
+            post(sync_reference_handler),
+        )
         .route("/api/v1/room/profile", get(get_room_profile_handler).put(put_room_profile_handler))
         .route(
             "/api/v1/settings/music-assistant",
@@ -612,7 +685,17 @@ pub fn build_router(state: Arc<ControlPlaneState>) -> Router {
             HeaderName::from_static("x-avr-room-id"),
             HeaderName::from_static("x-avr-local-admin"),
         ]))
-        .expose_headers(ExposeHeaders::list([header::ETAG]))
+        .expose_headers(ExposeHeaders::list([
+            header::ETAG,
+            HeaderName::from_static("x-ref-start-avr-us"),
+            HeaderName::from_static("x-ref-sample-rate-hz"),
+            HeaderName::from_static("x-barrier-seq"),
+            HeaderName::from_static("x-drift-edit-epoch"),
+            HeaderName::from_static("x-applied-hw-delay-us"),
+            HeaderName::from_static("x-air-flight-us"),
+            HeaderName::from_static("x-output-mode"),
+            HeaderName::from_static("x-codec-family"),
+        ]))
         .max_age(Duration::from_secs(600));
 
     let allowed_arc = Arc::new(cors_origins);
@@ -1005,6 +1088,92 @@ async fn status_handler(
         Err(resp) => return resp,
     };
     Json(backend.status().await).into_response()
+}
+
+async fn delete_sync_delays_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Query(query): Query<SyncDelaysDeleteQuery>,
+) -> Response {
+    if let Err(resp) = authorize_headers(&state, &headers).await {
+        return resp;
+    }
+    let room_id = query
+        .room_id
+        .as_deref()
+        .or_else(|| headers.get("X-Avr-Room-Id").and_then(|v| v.to_str().ok()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let backend = match resolve_backend_for_room(&state, room_id).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let key = query
+        .key
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty());
+    match backend.delete_sync_delays(key).await {
+        Ok(ok) => Json(ok).into_response(),
+        Err(err) => err.into_http_response(),
+    }
+}
+
+async fn sync_reference_handler(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Query(query): Query<RoomQuery>,
+    Json(req): Json<SyncReferenceRequest>,
+) -> Response {
+    let caller_id = match authorize_headers(&state, &headers).await {
+        Ok(cid) => cid,
+        Err(resp) => return resp,
+    };
+    let backend = match resolve_backend_for_room(&state, extract_room_id(&headers, &query)).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    match backend.get_sync_reference(caller_id, session_id, req).await {
+        Ok(slice) => {
+            let mut resp = (StatusCode::OK, slice.pcm_8k_le_i16).into_response();
+            let h = resp.headers_mut();
+            h.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            h.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            );
+            if let Ok(v) = HeaderValue::from_str(&slice.ref_start_avr_us.to_string()) {
+                h.insert(HeaderName::from_static("x-ref-start-avr-us"), v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&slice.sample_rate_hz.to_string()) {
+                h.insert(HeaderName::from_static("x-ref-sample-rate-hz"), v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&slice.barrier_seq.to_string()) {
+                h.insert(HeaderName::from_static("x-barrier-seq"), v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&slice.drift_edit_epoch.to_string()) {
+                h.insert(HeaderName::from_static("x-drift-edit-epoch"), v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&slice.applied_hw_delay_us.to_string()) {
+                h.insert(HeaderName::from_static("x-applied-hw-delay-us"), v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&slice.air_flight_us.to_string()) {
+                h.insert(HeaderName::from_static("x-air-flight-us"), v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&slice.output_mode) {
+                h.insert(HeaderName::from_static("x-output-mode"), v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&slice.codec_family) {
+                h.insert(HeaderName::from_static("x-codec-family"), v);
+            }
+            resp
+        }
+        Err(err) => err.into_http_response(),
+    }
 }
 
 async fn get_room_profile_handler(

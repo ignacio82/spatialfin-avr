@@ -270,7 +270,7 @@ pub fn decide_hdmi_output_route(input: &HdmiRouteInput) -> HdmiRouteDecision {
             reason: "hybrid_room_requires_lpcm",
         };
     }
-    if input.stream.sample_rate_hz == 0 || input.stream.sample_rate_hz % 48_000 != 0 {
+    if input.stream.sample_rate_hz == 0 || !input.stream.sample_rate_hz.is_multiple_of(48_000) {
         return HdmiRouteDecision {
             mode: HdmiRouteMode::LpcmDsp,
             reason: "sample_rate_requires_lpcm",

@@ -292,6 +292,8 @@ pub struct LocalAlsaOutputConfig {
     pub bitstream_preroll_ms: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cec_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_eld_monitor_name: Option<String>,
 }
 
 /// Computes an output channel remap vector `out_map[alsa_ch] = Option<src_idx>` mapping the
@@ -845,7 +847,208 @@ fn probe_local_alsa_chime_blocking(
 
 use crate::dsp::VideoDriftController;
 use crate::hdmi_routing::AlsaBitstreamConfig;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
+
+/// ALSA reopen backoff schedule (3 attempts: 100 ms, 300 ms, 600 ms).
+pub const ALSA_REOPEN_BACKOFF_MS: [u64; 3] = [100, 300, 600];
+/// Window for counting repeated ALSA XRUNs that force a full PCM reopen.
+pub const ALSA_XRUN_WINDOW_US: i64 = 5_000_000;
+/// Threshold of XRUNs inside `ALSA_XRUN_WINDOW_US` that triggers a PCM close+reopen.
+pub const ALSA_XRUN_REOPEN_THRESHOLD: usize = 3;
+
+/// Returns `true` when an ALSA `prepare_mode` error reflects a deterministic hardware/format
+/// capability rejection (`EINVAL`/`ENOTSUP`/rate mismatch) that should latch session-wide
+/// bitstream downgrade rather than a transient I/O error.
+pub fn is_deterministic_alsa_capability_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("einval")
+        || lower.contains("invalid argument")
+        || lower.contains("enotsup")
+        || lower.contains("eopnotsupp")
+        || lower.contains("not supported")
+        || lower.contains("rate mismatch")
+        || lower.contains("set_format")
+        || lower.contains("set_channels")
+        || lower.contains("set_rate")
+        || lower.contains("requires numeric card,device")
+}
+
+/// Pure, lock-free-friendly tracker for ALSA XRUN bursts and bounded reopen attempts.
+#[derive(Debug, Default)]
+pub struct AlsaRecoveryTracker {
+    recent_xruns_us: VecDeque<i64>,
+    consecutive_reopen_failures: usize,
+}
+
+impl AlsaRecoveryTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records an XRUN at `now_us` and returns `true` if `>= 3` XRUNs occurred within the last 5 s.
+    pub fn record_xrun(&mut self, now_us: i64) -> bool {
+        while self
+            .recent_xruns_us
+            .front()
+            .is_some_and(|&t| now_us.saturating_sub(t) > ALSA_XRUN_WINDOW_US)
+        {
+            self.recent_xruns_us.pop_front();
+        }
+        self.recent_xruns_us.push_back(now_us);
+        self.recent_xruns_us.len() >= ALSA_XRUN_REOPEN_THRESHOLD
+    }
+
+    pub fn recent_xrun_count(&self, now_us: i64) -> usize {
+        self.recent_xruns_us
+            .iter()
+            .filter(|&&t| now_us.saturating_sub(t) <= ALSA_XRUN_WINDOW_US)
+            .count()
+    }
+
+    pub fn reset_xruns(&mut self) {
+        self.recent_xruns_us.clear();
+    }
+
+    pub fn reset_failures(&mut self) {
+        self.consecutive_reopen_failures = 0;
+    }
+
+    /// Returns the backoff delay (ms) for the next reopen attempt, or `None` if 3 attempts are exhausted.
+    pub fn next_reopen_backoff_ms(&mut self) -> Option<u64> {
+        let idx = self.consecutive_reopen_failures;
+        if idx < ALSA_REOPEN_BACKOFF_MS.len() {
+            self.consecutive_reopen_failures += 1;
+            Some(ALSA_REOPEN_BACKOFF_MS[idx])
+        } else {
+            None
+        }
+    }
+}
+
+/// Shared hardware-commit proof-of-progress telemetry for a local ALSA output thread.
+#[derive(Debug)]
+pub struct LocalAlsaHealthState {
+    pub client_id: String,
+    pub device_id: String,
+    frames_committed_to_hw: AtomicU64,
+    last_hw_commit_us: AtomicI64,
+    xrun_count: AtomicU32,
+    reopen_count: AtomicU32,
+    pcm_healthy: AtomicBool,
+    has_queued_audio: AtomicBool,
+    is_closed: AtomicBool,
+    last_error: std::sync::Mutex<Option<String>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalAlsaHealthSnapshot {
+    pub client_id: String,
+    pub device_id: String,
+    pub frames_committed_to_hw: u64,
+    pub last_hw_commit_us: i64,
+    pub xrun_count: u32,
+    pub reopen_count: u32,
+    pub pcm_healthy: bool,
+    pub has_queued_audio: bool,
+    pub is_closed: bool,
+    pub last_error: Option<String>,
+}
+
+impl LocalAlsaHealthState {
+    pub fn new(client_id: impl Into<String>, device_id: impl Into<String>) -> Self {
+        Self {
+            client_id: client_id.into(),
+            device_id: device_id.into(),
+            frames_committed_to_hw: AtomicU64::new(0),
+            last_hw_commit_us: AtomicI64::new(0),
+            xrun_count: AtomicU32::new(0),
+            reopen_count: AtomicU32::new(0),
+            pcm_healthy: AtomicBool::new(true),
+            has_queued_audio: AtomicBool::new(false),
+            is_closed: AtomicBool::new(true),
+            last_error: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn record_hw_commit(&self, frames: u64, now_avr_us: i64) {
+        self.frames_committed_to_hw
+            .fetch_add(frames, Ordering::Relaxed);
+        self.last_hw_commit_us.store(now_avr_us, Ordering::Release);
+        self.pcm_healthy.store(true, Ordering::Release);
+        self.is_closed.store(false, Ordering::Release);
+    }
+
+    pub fn record_xrun(&self) -> u32 {
+        self.xrun_count.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn record_reopen(&self) -> u32 {
+        self.reopen_count.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn set_closed(&self, closed: bool) {
+        self.is_closed.store(closed, Ordering::Release);
+    }
+
+    pub fn set_has_queued_audio(&self, has_queued: bool) {
+        self.has_queued_audio.store(has_queued, Ordering::Release);
+    }
+
+    pub fn mark_faulted(&self, err: impl Into<String>) {
+        self.pcm_healthy.store(false, Ordering::Release);
+        if let Ok(mut g) = self.last_error.lock() {
+            *g = Some(err.into());
+        }
+    }
+
+    pub fn mark_healthy(&self) {
+        self.pcm_healthy.store(true, Ordering::Release);
+        if let Ok(mut g) = self.last_error.lock() {
+            *g = None;
+        }
+    }
+
+    /// Returns `true` when the ALSA output should emit an online heartbeat.
+    /// Suppresses heartbeats whenever PCM is faulted or closed with queued audio waiting.
+    pub fn should_emit_online_heartbeat(&self) -> bool {
+        if !self.pcm_healthy.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.is_closed.load(Ordering::Acquire) && self.has_queued_audio.load(Ordering::Acquire) {
+            return false;
+        }
+        true
+    }
+
+    /// Returns `true` if PCM is unhealthy or has committed no hardware frames for `> max_stall_us`
+    /// while playback is active past `t_dac_0`.
+    pub fn is_stalled_during_playback(&self, now_avr_us: i64, max_stall_us: i64) -> bool {
+        if !self.pcm_healthy.load(Ordering::Acquire) {
+            return true;
+        }
+        let last_commit = self.last_hw_commit_us.load(Ordering::Acquire);
+        if last_commit == 0 {
+            return true;
+        }
+        now_avr_us.saturating_sub(last_commit) > max_stall_us.max(0)
+    }
+
+    pub fn snapshot(&self) -> LocalAlsaHealthSnapshot {
+        LocalAlsaHealthSnapshot {
+            client_id: self.client_id.clone(),
+            device_id: self.device_id.clone(),
+            frames_committed_to_hw: self.frames_committed_to_hw.load(Ordering::Relaxed),
+            last_hw_commit_us: self.last_hw_commit_us.load(Ordering::Acquire),
+            xrun_count: self.xrun_count.load(Ordering::Relaxed),
+            reopen_count: self.reopen_count.load(Ordering::Relaxed),
+            pcm_healthy: self.pcm_healthy.load(Ordering::Acquire),
+            has_queued_audio: self.has_queued_audio.load(Ordering::Acquire),
+            is_closed: self.is_closed.load(Ordering::Acquire),
+            last_error: self.last_error.lock().ok().and_then(|g| g.clone()),
+        }
+    }
+}
 
 /// Lock-free status shared between `alsa-{client_id}` and `spatialfin-dsp-rt` / `RoomBackend`.
 #[repr(u8)]
@@ -854,6 +1057,7 @@ pub enum LocalAlsaBitstreamStatus {
     Idle = 0,
     Active = 1,
     Failed = 2,
+    FailedTransient = 3,
 }
 
 impl LocalAlsaBitstreamStatus {
@@ -861,6 +1065,7 @@ impl LocalAlsaBitstreamStatus {
         match v {
             1 => Self::Active,
             2 => Self::Failed,
+            3 => Self::FailedTransient,
             _ => Self::Idle,
         }
     }
@@ -873,14 +1078,45 @@ pub enum LocalAlsaOutputMode {
     Bitstream(AlsaBitstreamConfig),
 }
 
+/// Computes exact warm-LPCM padding (`> 0` frames) or lead trim (`< 0` frames) so block 0 lands
+/// on the HDMI wire at `play_at_us` identically to a cold start.
+pub fn compute_warm_lpcm_padding_or_trim_frames(
+    play_at_us: i64,
+    now_us: i64,
+    current_ring_delay_frames: i64,
+    sample_rate_hz: u32,
+) -> i64 {
+    let rate = sample_rate_hz.max(1) as i64;
+    let ring_delay_us = (current_ring_delay_frames.max(0).saturating_mul(1_000_000)) / rate;
+    let ring_tail_us = now_us.saturating_add(ring_delay_us);
+    let delta_us = play_at_us.saturating_sub(ring_tail_us);
+    (delta_us.saturating_mul(rate)) / 1_000_000
+}
+
+/// Computes the canonical acoustic MLP timestamp for a local ALSA LPCM block anchored to `snd_pcm_delay`.
+pub fn compute_lpcm_mlp_anchor_us(
+    now_anchor_us: i64,
+    snd_delay_us: i64,
+    dsp_group_delay_us: i64,
+    effective_hw_delay_us: i64,
+    max_air_flight_us: i64,
+) -> i64 {
+    now_anchor_us
+        .saturating_add(snd_delay_us.max(0))
+        .saturating_add(dsp_group_delay_us.max(0))
+        .saturating_add(effective_hw_delay_us.clamp(0, crate::timing::MAX_HW_DELAY_US))
+        .saturating_add(max_air_flight_us.max(0))
+}
+
 pub enum LocalAlsaCommand {
     PrepareMode {
         mode: LocalAlsaOutputMode,
         clear_seq: u64,
         shared_drift: Option<Arc<std::sync::Mutex<VideoDriftController>>>,
+        dsp_group_delay_us: i64,
         max_air_flight_us: i64,
-        effective_bitstream_hw_delay_us: i64,
-        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+        effective_hw_delay_us: i64,
+        reply: tokio::sync::oneshot::Sender<Result<bool, String>>,
     },
     BitstreamBurst {
         clear_seq: u64,
@@ -896,6 +1132,7 @@ pub struct LocalAlsaHandle {
     pub cmd_tx: tokio::sync::mpsc::Sender<LocalAlsaCommand>,
     pub bitstream_status: Arc<AtomicU8>,
     pub clear_seq: Arc<AtomicU64>,
+    pub health: Arc<LocalAlsaHealthState>,
 }
 
 impl LocalAlsaHandle {
@@ -903,18 +1140,25 @@ impl LocalAlsaHandle {
         LocalAlsaBitstreamStatus::from_u8(self.bitstream_status.load(Ordering::Acquire))
     }
 
+    pub fn health(&self) -> &Arc<LocalAlsaHealthState> {
+        &self.health
+    }
+
     pub fn bump_clear_seq(&self, seq: u64) {
         self.clear_seq.store(seq, Ordering::Release);
     }
 
+    /// Switches/prepares the local ALSA handle and returns `Ok(was_warm)` (`true` if an identical
+    /// already-open LPCM or Bitstream PCM handle was reused without closing/reopening).
     pub async fn prepare_mode(
         &self,
         mode: LocalAlsaOutputMode,
         clear_seq: u64,
         shared_drift: Option<Arc<std::sync::Mutex<VideoDriftController>>>,
+        dsp_group_delay_us: i64,
         max_air_flight_us: i64,
-        effective_bitstream_hw_delay_us: i64,
-    ) -> Result<(), String> {
+        effective_hw_delay_us: i64,
+    ) -> Result<bool, String> {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         self.clear_seq.store(clear_seq, Ordering::Release);
         self.cmd_tx
@@ -922,8 +1166,9 @@ impl LocalAlsaHandle {
                 mode,
                 clear_seq,
                 shared_drift,
+                dsp_group_delay_us,
                 max_air_flight_us,
-                effective_bitstream_hw_delay_us,
+                effective_hw_delay_us,
                 reply: reply_tx,
             })
             .await
@@ -940,9 +1185,10 @@ impl LocalAlsaHandle {
         mode: LocalAlsaOutputMode,
         clear_seq: u64,
         shared_drift: Option<Arc<std::sync::Mutex<VideoDriftController>>>,
+        dsp_group_delay_us: i64,
         max_air_flight_us: i64,
-        effective_bitstream_hw_delay_us: i64,
-    ) -> Result<(), String> {
+        effective_hw_delay_us: i64,
+    ) -> Result<bool, String> {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         self.clear_seq.store(clear_seq, Ordering::Release);
         self.cmd_tx
@@ -950,8 +1196,9 @@ impl LocalAlsaHandle {
                 mode,
                 clear_seq,
                 shared_drift,
+                dsp_group_delay_us,
                 max_air_flight_us,
-                effective_bitstream_hw_delay_us,
+                effective_hw_delay_us,
                 reply: reply_tx,
             })
             .map_err(|_| "Local ALSA thread command channel closed".to_string())?;
@@ -1330,6 +1577,22 @@ impl LocalAlsaOutputManager {
         self.handles.lock().await.get(client_id).cloned()
     }
 
+    pub async fn all_handles(&self) -> Vec<LocalAlsaHandle> {
+        self.handles.lock().await.values().cloned().collect()
+    }
+
+    pub async fn all_healthy_for_outputs(&self, outputs: &[LocalAlsaOutputConfig]) -> bool {
+        let handles = self.handles.lock().await;
+        if handles.len() != outputs.len() {
+            return false;
+        }
+        outputs.iter().all(|o| {
+            handles
+                .get(&o.client_id)
+                .is_some_and(|h| h.health.snapshot().pcm_healthy)
+        })
+    }
+
     pub async fn connect_all(
         &self,
         outputs: &[LocalAlsaOutputConfig],
@@ -1363,10 +1626,15 @@ impl LocalAlsaOutputManager {
                 let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<LocalAlsaCommand>(128);
                 let bitstream_status = Arc::new(AtomicU8::new(LocalAlsaBitstreamStatus::Idle as u8));
                 let clear_seq = Arc::new(AtomicU64::new(hub.current_clear_seq()));
+                let health = Arc::new(LocalAlsaHealthState::new(
+                    out.client_id.clone(),
+                    out.device_id.clone(),
+                ));
                 let handle = LocalAlsaHandle {
                     cmd_tx,
                     bitstream_status: bitstream_status.clone(),
                     clear_seq: clear_seq.clone(),
+                    health: health.clone(),
                 };
                 handle_map.insert(out.client_id.clone(), handle);
 
@@ -1385,6 +1653,7 @@ impl LocalAlsaOutputManager {
                             cmd_rx,
                             bitstream_status,
                             clear_seq,
+                            health,
                             hb_cb,
                             ready_tx,
                             shutdown_rx,
@@ -1454,6 +1723,7 @@ fn run_local_alsa_thread(
     mut cmd_rx: tokio::sync::mpsc::Receiver<LocalAlsaCommand>,
     bitstream_status: Arc<AtomicU8>,
     clear_seq_atomic: Arc<AtomicU64>,
+    health: Arc<LocalAlsaHealthState>,
     on_heartbeat: Arc<dyn Fn(String, i64, u32) + Send + Sync>,
     ready_tx: tokio::sync::oneshot::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
@@ -1475,6 +1745,13 @@ fn run_local_alsa_thread(
             buf_frames: usize,
             keepalive_phase: bool,
             logged_first_nonzero: bool,
+            shared_drift: Option<Arc<std::sync::Mutex<VideoDriftController>>>,
+            dsp_group_delay_us: i64,
+            effective_hw_delay_us: i64,
+            max_air_flight_us: i64,
+            smoothed_delay_frames: Option<f64>,
+            aligned_first_block: bool,
+            drift_block_counter: u64,
         },
         Bitstream {
             pcm: PCM,
@@ -1525,12 +1802,19 @@ fn run_local_alsa_thread(
     info!("Local ALSA thread ready: client_id={} device={}", cfg.client_id, cfg.device_id);
 
     let mut active_pcm = ActivePcm::Closed;
-    let mut lpcm_queue: VecDeque<(i64, u32, Vec<u8>)> = VecDeque::new();
+    let mut lpcm_queue: VecDeque<(i64, i64, u32, Vec<u8>)> = VecDeque::new();
     let mut bs_queue: VecDeque<(i64, i64, AlsaBitstreamConfig, Vec<u8>)> = VecDeque::new();
+    let mut saved_lpcm_drift: Option<Arc<std::sync::Mutex<VideoDriftController>>> = None;
+    let mut saved_lpcm_dsp_delay_us: i64 = 0;
+    let mut saved_lpcm_hw_delay_us: i64 = cfg.fixed_hw_delay_us.clamp(0, crate::timing::MAX_HW_DELAY_US);
+    let mut saved_lpcm_air_flight_us: i64 = 9_000;
     let mut min_valid_clear_seq = clear_seq_atomic.load(Ordering::Acquire);
     let mut last_hb = Instant::now();
+    let mut recovery = AlsaRecoveryTracker::new();
 
-    let close_active = |active: &mut ActivePcm, bs_status: &AtomicU8| {
+    let close_active = |active: &mut ActivePcm,
+                        bs_status: &AtomicU8,
+                        health_ref: &LocalAlsaHealthState| {
         let prev = std::mem::replace(active, ActivePcm::Closed);
         if let ActivePcm::Bitstream {
             pcm,
@@ -1547,12 +1831,18 @@ fn run_local_alsa_thread(
             let _ = pcm.drop();
             drop(pcm);
         }
+        health_ref.set_closed(true);
         bs_status.store(LocalAlsaBitstreamStatus::Idle as u8, Ordering::Release);
     };
 
     while !*shutdown_rx.borrow() {
+        health.set_closed(matches!(active_pcm, ActivePcm::Closed));
+        health.set_has_queued_audio(!lpcm_queue.is_empty() || !bs_queue.is_empty());
         if last_hb.elapsed() >= Duration::from_millis(200) {
-            on_heartbeat(cfg.client_id.clone(), 0, 0);
+            if health.should_emit_online_heartbeat() {
+                let xruns = health.snapshot().xrun_count;
+                on_heartbeat(cfg.client_id.clone(), 0, xruns);
+            }
             last_hb = Instant::now();
         }
 
@@ -1563,8 +1853,9 @@ fn run_local_alsa_thread(
                     mode,
                     clear_seq,
                     shared_drift,
+                    dsp_group_delay_us,
                     max_air_flight_us,
-                    effective_bitstream_hw_delay_us,
+                    effective_hw_delay_us,
                     reply,
                 }) => {
                     lpcm_queue.clear();
@@ -1574,26 +1865,56 @@ fn run_local_alsa_thread(
 
                     match mode {
                         LocalAlsaOutputMode::Closed => {
-                            close_active(&mut active_pcm, &bitstream_status);
-                            let _ = reply.send(Ok(()));
+                            close_active(&mut active_pcm, &bitstream_status, &health);
+                            let _ = reply.send(Ok(false));
                         }
                         LocalAlsaOutputMode::Lpcm => {
+                            saved_lpcm_drift = shared_drift.clone();
+                            saved_lpcm_dsp_delay_us = dsp_group_delay_us;
+                            saved_lpcm_hw_delay_us = effective_hw_delay_us;
+                            saved_lpcm_air_flight_us = max_air_flight_us;
                             if let ActivePcm::Lpcm {
                                 ref pcm,
                                 ref mut logged_first_nonzero,
+                                shared_drift: ref mut sd,
+                                dsp_group_delay_us: ref mut dgd,
+                                effective_hw_delay_us: ref mut ehd,
+                                max_air_flight_us: ref mut maf,
+                                smoothed_delay_frames: ref mut sdf,
+                                aligned_first_block: ref mut afb,
+                                drift_block_counter: ref mut dbc,
                                 ..
                             } = active_pcm
                             {
-                                let _ = pcm.drop();
-                                let res = pcm
-                                    .prepare()
-                                    .map_err(|e| format!("ALSA LPCM prepare failed: {e}"));
+                                let keep_running = matches!(pcm.state(), alsa::pcm::State::Running)
+                                    && pcm.delay().unwrap_or(0) <= 6_720;
+                                let res = if keep_running {
+                                    Ok(true)
+                                } else {
+                                    let _ = pcm.drop();
+                                    pcm.prepare()
+                                        .map(|()| true)
+                                        .map_err(|e| format!("ALSA LPCM prepare failed: {e}"))
+                                };
                                 *logged_first_nonzero = false;
+                                *sd = shared_drift;
+                                *dgd = dsp_group_delay_us;
+                                *ehd = effective_hw_delay_us;
+                                *maf = max_air_flight_us;
+                                *sdf = None;
+                                *afb = false;
+                                *dbc = 0;
+                                if res.is_ok() {
+                                    health.mark_healthy();
+                                    recovery.reset_failures();
+                                } else if let Err(ref e) = res {
+                                    health.mark_faulted(e.clone());
+                                }
                                 bitstream_status
                                     .store(LocalAlsaBitstreamStatus::Idle as u8, Ordering::Release);
                                 let _ = reply.send(res);
                             } else {
-                                close_active(&mut active_pcm, &bitstream_status);
+                                close_active(&mut active_pcm, &bitstream_status, &health);
                                 match open_lpcm_alsa_pcm(&cfg) {
                                     Ok((pcm, use_s32, remap)) => {
                                         let buf_frames = pcm
@@ -1608,10 +1929,21 @@ fn run_local_alsa_thread(
                                             buf_frames,
                                             keepalive_phase: false,
                                             logged_first_nonzero: false,
+                                            shared_drift,
+                                            dsp_group_delay_us,
+                                            effective_hw_delay_us,
+                                            max_air_flight_us,
+                                            smoothed_delay_frames: None,
+                                            aligned_first_block: false,
+                                            drift_block_counter: 0,
                                         };
-                                        let _ = reply.send(Ok(()));
+                                        health.set_closed(false);
+                                        health.mark_healthy();
+                                        recovery.reset_failures();
+                                        let _ = reply.send(Ok(false));
                                     }
                                     Err(e) => {
+                                        health.mark_faulted(e.clone());
                                         let _ = reply.send(Err(e));
                                     }
                                 }
@@ -1634,31 +1966,35 @@ fn run_local_alsa_thread(
                                         Ok(()) => {
                                             *sd = shared_drift;
                                             *maf = max_air_flight_us;
-                                            *ehd = effective_bitstream_hw_delay_us;
+                                            *ehd = effective_hw_delay_us;
                                             *sdf = None;
+                                            health.mark_healthy();
+                                            recovery.reset_failures();
                                             bitstream_status.store(
                                                 LocalAlsaBitstreamStatus::Active as u8,
                                                 Ordering::Release,
                                             );
-                                            let _ = reply.send(Ok(()));
+                                            let _ = reply.send(Ok(true));
                                             continue;
                                         }
                                         Err(_) => {
-                                            close_active(&mut active_pcm, &bitstream_status);
+                                            close_active(&mut active_pcm, &bitstream_status, &health);
                                         }
                                     }
                                 } else {
-                                    close_active(&mut active_pcm, &bitstream_status);
+                                    close_active(&mut active_pcm, &bitstream_status, &health);
                                 }
                             } else {
-                                close_active(&mut active_pcm, &bitstream_status);
+                                close_active(&mut active_pcm, &bitstream_status, &health);
                             }
 
                             let Some((card_idx, dev_idx)) = card_dev else {
-                                let _ = reply.send(Err(format!(
+                                let err = format!(
                                     "ALSA bitstream requires numeric card,device id (got '{}')",
                                     cfg.device_id
-                                )));
+                                );
+                                health.mark_faulted(err.clone());
+                                let _ = reply.send(Err(err));
                                 continue;
                             };
                             match open_bitstream_alsa_pcm(card_idx, dev_idx, hdmi_ordinal, target_cfg)
@@ -1669,19 +2005,23 @@ fn run_local_alsa_thread(
                                         config: target_cfg,
                                         shared_drift,
                                         max_air_flight_us,
-                                        effective_bitstream_hw_delay_us,
+                                        effective_bitstream_hw_delay_us: effective_hw_delay_us,
                                         card_idx,
                                         dev_idx,
                                         hdmi_ordinal,
                                         smoothed_delay_frames: None,
                                     };
+                                    health.set_closed(false);
+                                    health.mark_healthy();
+                                    recovery.reset_failures();
                                     bitstream_status.store(
                                         LocalAlsaBitstreamStatus::Active as u8,
                                         Ordering::Release,
                                     );
-                                    let _ = reply.send(Ok(()));
+                                    let _ = reply.send(Ok(false));
                                 }
                                 Err(e) => {
+                                    health.mark_faulted(e.clone());
                                     bitstream_status.store(
                                         LocalAlsaBitstreamStatus::Idle as u8,
                                         Ordering::Release,
@@ -1718,13 +2058,14 @@ fn run_local_alsa_thread(
         loop {
             match frame_rx.try_recv() {
                 Ok(SendspinWireFrame::AudioChunk {
+                    pts_us,
                     play_at_avr_us,
                     channels,
                     pcm_s24le,
                     ..
                 }) => {
                     if !is_bitstream_active {
-                        lpcm_queue.push_back((play_at_avr_us, channels, pcm_s24le));
+                        lpcm_queue.push_back((pts_us, play_at_avr_us, channels, pcm_s24le));
                     }
                 }
                 Ok(SendspinWireFrame::StreamClear { seq }) => {
@@ -1737,7 +2078,7 @@ fn run_local_alsa_thread(
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                     hub.unregister_peer(&cfg.client_id);
-                    close_active(&mut active_pcm, &bitstream_status);
+                    close_active(&mut active_pcm, &bitstream_status, &health);
                     return;
                 }
             }
@@ -1747,6 +2088,9 @@ fn run_local_alsa_thread(
                 ActivePcm::Lpcm {
                     pcm,
                     logged_first_nonzero,
+                    smoothed_delay_frames,
+                    aligned_first_block,
+                    drift_block_counter,
                     ..
                 } => {
                     // Keep an already-running HDMI LPCM link continuously clocked across
@@ -1759,6 +2103,9 @@ fn run_local_alsa_thread(
                         let _ = pcm.prepare();
                     }
                     *logged_first_nonzero = false;
+                    *smoothed_delay_frames = None;
+                    *aligned_first_block = false;
+                    *drift_block_counter = 0;
                 }
                 ActivePcm::Bitstream {
                     pcm,
@@ -1807,11 +2154,16 @@ fn run_local_alsa_thread(
                         }
                         Err(e) => {
                             warn!("ALSA bitstream avail_update XRUN/error: {} (recovering)", e);
-                            if pcm.try_recover(e, true).is_err() {
-                                warn!("ALSA bitstream avail_update recovery failed; latching Failed");
-                                close_active(&mut active_pcm, &bitstream_status);
-                                bitstream_status
-                                    .store(LocalAlsaBitstreamStatus::Failed as u8, Ordering::Release);
+                            health.record_xrun();
+                            let force_reopen = recovery.record_xrun(clock_boottime_us());
+                            if force_reopen || pcm.try_recover(e, true).is_err() {
+                                warn!("ALSA bitstream avail_update recovery failed; latching FailedTransient");
+                                health.mark_faulted(format!("ALSA bitstream avail_update failed: {e}"));
+                                close_active(&mut active_pcm, &bitstream_status, &health);
+                                bitstream_status.store(
+                                    LocalAlsaBitstreamStatus::FailedTransient as u8,
+                                    Ordering::Release,
+                                );
                                 continue;
                             }
                             *smoothed_delay_frames = None;
@@ -1858,6 +2210,7 @@ fn run_local_alsa_thread(
                                 match io.writei(slice) {
                                     Ok(n) => {
                                         frames_written += n;
+                                        health.record_hw_commit(n as u64, clock_boottime_us());
                                         if frames_written >= total_frames {
                                             write_ok = true;
                                             break;
@@ -1865,6 +2218,8 @@ fn run_local_alsa_thread(
                                     }
                                     Err(e) => {
                                         warn!("ALSA bitstream writei error (attempt {}): {}", attempt + 1, e);
+                                        health.record_xrun();
+                                        let _ = recovery.record_xrun(clock_boottime_us());
                                         if attempt < 3 && pcm.try_recover(e, true).is_ok() {
                                             *smoothed_delay_frames = None;
                                             continue;
@@ -1875,6 +2230,7 @@ fn run_local_alsa_thread(
                             }
                             Err(e) => {
                                 warn!("ALSA bitstream io_i16 error (attempt {}): {}", attempt + 1, e);
+                                health.record_xrun();
                                 if attempt < 3 && pcm.try_recover(e, true).is_ok() {
                                     *smoothed_delay_frames = None;
                                     continue;
@@ -1884,9 +2240,12 @@ fn run_local_alsa_thread(
                         }
                     }
                     if !write_ok {
-                        close_active(&mut active_pcm, &bitstream_status);
-                        bitstream_status
-                            .store(LocalAlsaBitstreamStatus::Failed as u8, Ordering::Release);
+                        health.mark_faulted("ALSA bitstream writei failed");
+                        close_active(&mut active_pcm, &bitstream_status, &health);
+                        bitstream_status.store(
+                            LocalAlsaBitstreamStatus::FailedTransient as u8,
+                            Ordering::Release,
+                        );
                     }
                 } else {
                     std::thread::sleep(Duration::from_millis(3));
@@ -1894,27 +2253,48 @@ fn run_local_alsa_thread(
             }
             ActivePcm::Closed => {
                 if !lpcm_queue.is_empty() {
-                    match open_lpcm_alsa_pcm(&cfg) {
-                        Ok((pcm, use_s32, remap)) => {
-                            let buf_frames = pcm
-                                .hw_params_current()
-                                .ok()
-                                .and_then(|h| h.get_buffer_size().ok())
-                                .unwrap_or(7_680) as usize;
-                            active_pcm = ActivePcm::Lpcm {
-                                pcm,
-                                use_s32,
-                                remap,
-                                buf_frames,
-                                keepalive_phase: false,
-                                logged_first_nonzero: false,
-                            };
+                    if let Some(backoff_ms) = recovery.next_reopen_backoff_ms() {
+                        std::thread::sleep(Duration::from_millis(backoff_ms));
+                        health.record_reopen();
+                        match open_lpcm_alsa_pcm(&cfg) {
+                            Ok((pcm, use_s32, remap)) => {
+                                let buf_frames = pcm
+                                    .hw_params_current()
+                                    .ok()
+                                    .and_then(|h| h.get_buffer_size().ok())
+                                    .unwrap_or(7_680) as usize;
+                                active_pcm = ActivePcm::Lpcm {
+                                    pcm,
+                                    use_s32,
+                                    remap,
+                                    buf_frames,
+                                    keepalive_phase: false,
+                                    logged_first_nonzero: false,
+                                    shared_drift: saved_lpcm_drift.clone(),
+                                    dsp_group_delay_us: saved_lpcm_dsp_delay_us,
+                                    effective_hw_delay_us: saved_lpcm_hw_delay_us,
+                                    max_air_flight_us: saved_lpcm_air_flight_us,
+                                    smoothed_delay_frames: None,
+                                    aligned_first_block: false,
+                                    drift_block_counter: 0,
+                                };
+                                health.set_closed(false);
+                                health.mark_healthy();
+                                recovery.reset_failures();
+                                recovery.reset_xruns();
+                            }
+                            Err(e) => {
+                                warn!("LPCM open/reopen attempt failed on '{}': {}", cfg.device_id, e);
+                                health.mark_faulted(e);
+                            }
                         }
-                        Err(e) => {
-                            warn!("Lazy LPCM open failed on '{}': {}", cfg.device_id, e);
-                            lpcm_queue.clear();
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
+                    } else {
+                        health.mark_faulted(format!(
+                            "ALSA LPCM reopen attempts exhausted on '{}'",
+                            cfg.device_id
+                        ));
+                        lpcm_queue.clear();
+                        std::thread::sleep(Duration::from_millis(50));
                     }
                 } else {
                     std::thread::sleep(Duration::from_millis(4));
@@ -1927,11 +2307,26 @@ fn run_local_alsa_thread(
                 buf_frames,
                 keepalive_phase,
                 logged_first_nonzero,
+                shared_drift,
+                dsp_group_delay_us,
+                effective_hw_delay_us,
+                max_air_flight_us,
+                smoothed_delay_frames,
+                aligned_first_block,
+                drift_block_counter,
             } => {
-                if let Some((play_at_us, src_ch, _)) = lpcm_queue.front() {
+                if let Some((_, play_at_us, src_ch, _)) = lpcm_queue.front() {
                     let pcm_primed = matches!(pcm.state(), alsa::pcm::State::Running)
                         || pcm.delay().unwrap_or(0) > 0;
-                    let target_ring_lead_us: i64 = if pcm_primed { 120_000 } else { 4_000 };
+                    let target_ring_lead_us: i64 = if pcm_primed && *aligned_first_block {
+                        120_000
+                    } else if pcm_primed {
+                        // On warm block 0, let the ring drain to <= 60 ms of play_at_us so exact
+                        // padding frames fit cleanly inside the DMA ring without overrun.
+                        60_000
+                    } else {
+                        4_000
+                    };
                     let wait_us = *play_at_us - clock_boottime_us() - target_ring_lead_us;
                     if wait_us > 2_000 {
                         // If DMA is already running while waiting for a future scheduled block,
@@ -1972,8 +2367,9 @@ fn run_local_alsa_thread(
                     let src_channels = (*src_ch).max(1) as usize;
                     let frames = lpcm_queue
                         .front()
-                        .map(|(_, c, b)| b.len() / ((*c).max(1) as usize * 3))
+                        .map(|(_, _, c, b)| b.len() / ((*c).max(1) as usize * 3))
                         .unwrap_or(0);
+                    let mut force_lpcm_reopen = false;
                     match pcm.avail_update() {
                         Ok(avail) if (avail as usize) < frames => {
                             std::thread::sleep(Duration::from_millis(2));
@@ -1981,11 +2377,90 @@ fn run_local_alsa_thread(
                         }
                         Err(e) => {
                             warn!("ALSA LPCM avail_update error on '{}': {} (recovering)", cfg.device_id, e);
-                            let _ = pcm.try_recover(e, true);
+                            health.record_xrun();
+                            if recovery.record_xrun(clock_boottime_us())
+                                || pcm.try_recover(e, true).is_err()
+                            {
+                                force_lpcm_reopen = true;
+                            }
                         }
                         Ok(_) => {}
                     }
-                    let (_, _, pcm_s24le) = lpcm_queue.pop_front().unwrap();
+                    if force_lpcm_reopen {
+                        close_active(&mut active_pcm, &bitstream_status, &health);
+                        continue;
+                    }
+                    let (pts_us, block_play_at_us, _, pcm_s24le) = lpcm_queue.pop_front().unwrap();
+                    let dst_ch = remap.len().max(1);
+
+                    // Warm LPCM block 0 phase alignment from `pcm.delay()` so sample 0 hits the
+                    // wire at `play_at_us` identically to cold starts (trimming lead frames if late).
+                    let mut trim_lead_frames: usize = 0;
+                    if !*aligned_first_block {
+                        *aligned_first_block = true;
+                        if matches!(pcm.state(), alsa::pcm::State::Running) {
+                            let cur_delay = pcm.delay().unwrap_or(0).max(0) as i64;
+                            let delta_frames = compute_warm_lpcm_padding_or_trim_frames(
+                                block_play_at_us,
+                                clock_boottime_us(),
+                                cur_delay,
+                                BUS_SAMPLE_RATE_HZ,
+                            );
+                            if delta_frames > 0 {
+                                let avail_pad = pcm
+                                    .avail_update()
+                                    .unwrap_or(0)
+                                    .max(0)
+                                    .saturating_sub(frames as alsa::pcm::Frames)
+                                    as usize;
+                                let pad_frames = (delta_frames as usize).min(avail_pad).min(4_800);
+                                if pad_frames > 0 {
+                                    if *use_s32 {
+                                        let zeros = vec![0i32; pad_frames * dst_ch];
+                                        if let Ok(io) = pcm.io_i32() {
+                                            let _ = io.writei(&zeros);
+                                        }
+                                    } else {
+                                        let zeros = vec![0i16; pad_frames * dst_ch];
+                                        if let Ok(io) = pcm.io_i16() {
+                                            let _ = io.writei(&zeros);
+                                        }
+                                    }
+                                }
+                            } else if delta_frames < 0 {
+                                trim_lead_frames = (-delta_frames) as usize;
+                            }
+                        }
+                    }
+
+                    // Pre-write hardware-clock-anchored LPCM MLP timestamp into VideoDriftController.
+                    let now_anchor_us = clock_boottime_us();
+                    let raw_delay = pcm.delay().unwrap_or(0).max(0) as f64;
+                    let delay_frames = match *smoothed_delay_frames {
+                        Some(prev) => prev * 0.3 + raw_delay * 0.7,
+                        None => raw_delay,
+                    };
+                    *smoothed_delay_frames = Some(delay_frames);
+                    let snd_delay_us =
+                        (delay_frames * 1_000_000.0 / BUS_SAMPLE_RATE_HZ as f64).round() as i64;
+                    let cur_blk = *drift_block_counter;
+                    *drift_block_counter = cur_blk.wrapping_add(1);
+                    if pts_us >= 0 && (cur_blk % 5 == 0) {
+                        if let Some(ref sd) = shared_drift {
+                            if let Ok(mut d) = sd.lock() {
+                                let t_mlp_avr_us = compute_lpcm_mlp_anchor_us(
+                                    now_anchor_us,
+                                    snd_delay_us,
+                                    *dsp_group_delay_us,
+                                    *effective_hw_delay_us,
+                                    *max_air_flight_us,
+                                );
+                                d.record_emitted(t_mlp_avr_us, pts_us);
+                            }
+                        }
+                    }
+
+                    let mut write_failed_err: Option<String> = None;
                     if *use_s32 {
                         let s32 = pack_s24le_to_alsa_s32(&pcm_s24le, src_channels, remap);
                         if !*logged_first_nonzero {
@@ -1998,19 +2473,39 @@ fn run_local_alsa_thread(
                                 );
                             }
                         }
-                        match pcm.io_i32() {
-                            Ok(io) => {
-                                if let Err(e) = io.writei(&s32) {
-                                    warn!("ALSA LPCM writei(s32) error on '{}': {}", cfg.device_id, e);
-                                    let _ = pcm.try_recover(e, true);
-                                    if let Err(e2) = io.writei(&s32) {
-                                        warn!("ALSA LPCM writei(s32) retry failed on '{}': {}", cfg.device_id, e2);
+                        let total_frames = s32.len() / dst_ch;
+                        let mut frames_written = trim_lead_frames.min(total_frames);
+                        let mut attempts = 0usize;
+                        while frames_written < total_frames && attempts < 4 {
+                            attempts += 1;
+                            match pcm.io_i32() {
+                                Ok(io) => {
+                                    let slice = &s32[frames_written * dst_ch..];
+                                    match io.writei(slice) {
+                                        Ok(n) => {
+                                            frames_written += n;
+                                            health.record_hw_commit(n as u64, clock_boottime_us());
+                                        }
+                                        Err(e) => {
+                                            warn!("ALSA LPCM writei(s32) error on '{}': {}", cfg.device_id, e);
+                                            health.record_xrun();
+                                            if recovery.record_xrun(clock_boottime_us())
+                                                || pcm.try_recover(e, true).is_err()
+                                            {
+                                                write_failed_err = Some(format!("ALSA LPCM writei(s32) failed: {e}"));
+                                                break;
+                                            }
+                                        }
                                     }
                                 }
+                                Err(e) => {
+                                    write_failed_err = Some(format!("ALSA LPCM io_i32 failed: {e}"));
+                                    break;
+                                }
                             }
-                            Err(e) => {
-                                warn!("ALSA LPCM io_i32 error on '{}': {}", cfg.device_id, e);
-                            }
+                        }
+                        if frames_written < total_frames && write_failed_err.is_none() {
+                            write_failed_err = Some("ALSA LPCM writei(s32) incomplete".to_string());
                         }
                     } else {
                         let s16 = pack_s24le_to_alsa_s16(&pcm_s24le, src_channels, remap);
@@ -2024,20 +2519,44 @@ fn run_local_alsa_thread(
                                 );
                             }
                         }
-                        match pcm.io_i16() {
-                            Ok(io) => {
-                                if let Err(e) = io.writei(&s16) {
-                                    warn!("ALSA LPCM writei(s16) error on '{}': {}", cfg.device_id, e);
-                                    let _ = pcm.try_recover(e, true);
-                                    if let Err(e2) = io.writei(&s16) {
-                                        warn!("ALSA LPCM writei(s16) retry failed on '{}': {}", cfg.device_id, e2);
+                        let total_frames = s16.len() / dst_ch;
+                        let mut frames_written = trim_lead_frames.min(total_frames);
+                        let mut attempts = 0usize;
+                        while frames_written < total_frames && attempts < 4 {
+                            attempts += 1;
+                            match pcm.io_i16() {
+                                Ok(io) => {
+                                    let slice = &s16[frames_written * dst_ch..];
+                                    match io.writei(slice) {
+                                        Ok(n) => {
+                                            frames_written += n;
+                                            health.record_hw_commit(n as u64, clock_boottime_us());
+                                        }
+                                        Err(e) => {
+                                            warn!("ALSA LPCM writei(s16) error on '{}': {}", cfg.device_id, e);
+                                            health.record_xrun();
+                                            if recovery.record_xrun(clock_boottime_us())
+                                                || pcm.try_recover(e, true).is_err()
+                                            {
+                                                write_failed_err = Some(format!("ALSA LPCM writei(s16) failed: {e}"));
+                                                break;
+                                            }
+                                        }
                                     }
                                 }
-                            }
-                            Err(e) => {
-                                warn!("ALSA LPCM io_i16 error on '{}': {}", cfg.device_id, e);
+                                Err(e) => {
+                                    write_failed_err = Some(format!("ALSA LPCM io_i16 failed: {e}"));
+                                    break;
+                                }
                             }
                         }
+                        if frames_written < total_frames && write_failed_err.is_none() {
+                            write_failed_err = Some("ALSA LPCM writei(s16) incomplete".to_string());
+                        }
+                    }
+                    if let Some(err) = write_failed_err {
+                        warn!("ALSA LPCM forcing reopen on '{}': {}", cfg.device_id, err);
+                        close_active(&mut active_pcm, &bitstream_status, &health);
                     }
                 } else {
                     // Queue is empty (e.g. during 12s post-chime HDMI warm window): feed 10 ms
@@ -2079,7 +2598,7 @@ fn run_local_alsa_thread(
     }
 
     hub.unregister_peer(&cfg.client_id);
-    close_active(&mut active_pcm, &bitstream_status);
+    close_active(&mut active_pcm, &bitstream_status, &health);
 }
 
 #[cfg(test)]
